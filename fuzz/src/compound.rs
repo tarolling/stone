@@ -1670,8 +1670,8 @@ impl Generator {
             Ty::Map(Key::Str, Box::new(Ty::Int)),
             Ty::Set(Key::Int),
         ];
-        for i in 0..self.types.len() {
-            let ty = match self.types[i] {
+        for (i, def) in self.types.iter().enumerate() {
+            let ty = match def {
                 TypeDef::Struct { .. } => Ty::Struct(i),
                 TypeDef::Enum { .. } => Ty::Enum(i),
             };

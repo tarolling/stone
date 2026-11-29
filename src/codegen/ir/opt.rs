@@ -989,10 +989,9 @@ fn eliminate(function: &mut Function) {
             }
         }
     }
-    for b in 0..count {
+    for (b, block) in function.blocks.iter_mut().enumerate() {
         // a block never reached keeps every check
         let mut facts = entry_facts(b, &outs).unwrap_or_default();
-        let block = &mut function.blocks[b];
         let (insts, spans) = (
             std::mem::take(&mut block.insts),
             std::mem::take(&mut block.spans),

@@ -730,7 +730,7 @@ fn build_writes_ptx_for_each_gpu_beside_the_program() {
     let _ = std::fs::remove_file(&ptx);
     let exe_arg = exe.to_str().unwrap();
     let (output, _) = stone_with(
-        &["build", "-o", exe_arg],
+        &["build", "--target", gpu_target(), "-o", exe_arg],
         &[("STONE_GPU_DEVICES", OsStr::new("sm_75,sm_90"))],
         "gpu_kernels",
         "a = [1.0, 2.0]\nb = [0.5, 0.25]\nprint(a * 2.0 + b)\nprint([1, 2] * 3)\n",
@@ -770,7 +770,13 @@ fn build_compiles_the_kernels_of_each_gpu_to_a_cubin() {
     let cubin = dir.join("gpu_cubin.sm_75.cubin");
     let _ = std::fs::remove_file(&cubin);
     let (output, _) = stone_with(
-        &["build", "-o", exe.to_str().unwrap()],
+        &[
+            "build",
+            "--target",
+            gpu_target(),
+            "-o",
+            exe.to_str().unwrap(),
+        ],
         &[("STONE_GPU_DEVICES", OsStr::new("sm_75"))],
         "gpu_cubin",
         "a = [1.0, 2.0]\nb = [0.5, 0.25]\nprint(a * 2.0 + b)\n",
@@ -1128,7 +1134,13 @@ fn build_rejects_a_gpu_it_cannot_generate_code_for() {
     let exe = dir.join("gpu_amd");
     let _ = std::fs::remove_file(&exe);
     let (output, _) = stone_with(
-        &["build", "-o", exe.to_str().unwrap()],
+        &[
+            "build",
+            "--target",
+            gpu_target(),
+            "-o",
+            exe.to_str().unwrap(),
+        ],
         &[("STONE_GPU_DEVICES", OsStr::new("gfx1100"))],
         "gpu_amd",
         "print(1)\n",
@@ -1140,7 +1152,7 @@ fn build_rejects_a_gpu_it_cannot_generate_code_for() {
     );
     assert!(!exe.exists());
     let (output, _) = stone_with(
-        &["build"],
+        &["build", "--target", gpu_target()],
         &[("STONE_GPU_DEVICES", OsStr::new("sm_75,cuda"))],
         "gpu_unknown",
         "print(1)\n",
@@ -1198,6 +1210,16 @@ fn host_target() -> &'static str {
         "aarch64-linux"
     } else {
         "x86_64-linux"
+    }
+}
+
+/// Returns the `--target` name a GPU test builds for: the host's, except on macOS, whose
+/// programs never carry GPU code, where it is `aarch64-linux`.
+fn gpu_target() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "aarch64-linux"
+    } else {
+        host_target()
     }
 }
 

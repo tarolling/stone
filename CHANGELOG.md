@@ -18,6 +18,15 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
   storing and loading `out[i]` on every turn, and in `for j in range(i + 1, n)`, `bodies[i]`'s
   velocity stays in registers while each turn updates `bodies[j]`. Loops summing into one
   element ran about one and a half times as fast in a test.
+- An `assert` is a fact the compiler uses: after `assert a.len() == b.len()`, a loop over `a`
+  reads `b[i]` with no index check, after `assert x >= 0.0`, `math.sqrt(x)` skips its domain
+  check, and an assert that earlier code already proves, such as `assert i < n` in
+  `for i in range(n)`, costs nothing. Subtracting an index from a bound, as `xs[n - 1 - i]`, is
+  proven in range too.
+- The asserts a function starts with are its preconditions. The editor shows them when
+  hovering the function, and a new lint, `broken_precondition` (`W0016`), warns about a call
+  whose constant arguments always fail one, such as `average(10, 0)` of a function that starts
+  with `assert count > 0`.
 
 ## [0.4.7] - 2026-11-19
 

@@ -12,12 +12,12 @@ since stone copies values.
 1. **Inventory before writing.** Read the whole Python program and list what it uses that stone
    lacks (see "Not in stone" in the stone guide): classes with inheritance, exceptions, closures
    that change what they capture (a lambda copies the variables it reads), comprehensions, values inside f-string format specs (`{x:.{p}f}`), default and keyword arguments,
-   sets, and values whose type varies (a variable that is
+   and values whose type varies (a variable that is
    sometimes `None`, a name reused for an int and then a float, or a list that mixes types). Find
    arithmetic that could pass 64 bits, such as products in hashes and random number generators,
    and check that every intermediate value stays below 2^63, or the result will wrap. Decide how each will be translated
    before converting anything. If something cannot be translated (threads, third-party
-   libraries, TLS, or on Windows, networking and subprocesses), say so up front and ask whether to
+   libraries, TLS, or on Windows, Unix sockets), say so up front and ask whether to
    continue.
 2. **Choose the types.** Write down a stone signature for every function: each parameter's type
    and the return type. A value that may be missing becomes `option[T]`; a value that is one of

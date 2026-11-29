@@ -17,13 +17,16 @@
 //! the second `x > 0` is a [`Lint::RepeatedCondition`] and `print(x)` a
 //! [`Lint::UnreachableCode`].
 
-use crate::ast::{CompOp, Constant, Expr, ExprKind, Mod, Operator, Stmt, StmtKind};
+use crate::ast::{
+    CompOp, Constant, Expr, ExprKind, Mod, Operator, Stmt, StmtKind, is_lambda, is_test,
+};
 use crate::checker::{Analysis, RESULT, Type};
 use crate::constant::ConstValue;
 use crate::diagnostic::Diagnostic;
 use crate::explain::Lint;
 use crate::project::SourceMap;
 use crate::span::{Pos, Span};
+use std::collections::HashMap;
 
 /// Returns a warning for each piece of `module` a lint of this walk finds, given the checker's
 /// `analysis` of it, which must have found no errors, and the files it came from, for the code
@@ -31,12 +34,17 @@ use crate::span::{Pos, Span};
 ///
 /// For example, a program `x = 1\nx == 2\n` gets `this comparison's value is never used` at the
 /// `x == 2`, suggesting `x = 2`.
-pub fn find(module: &Mod, analysis: &Analysis, sources: &SourceMap) -> Vec<Diagnostic> {
+pub fn find<'a>(
+    module: &'a Mod,
+    analysis: &'a Analysis,
+    sources: &'a SourceMap,
+) -> Vec<Diagnostic> {
     let Mod::Module { body } = module;
     let mut finder = Finder {
         analysis,
         sources,
         found: vec![],
+        preconditions: preconditions_of(body),
     };
     finder.block(body);
     finder.found
@@ -46,15 +54,57 @@ struct Finder<'a> {
     analysis: &'a Analysis,
     sources: &'a SourceMap,
     found: Vec<Diagnostic>,
+    /// The parameters and preconditions of each function that has any, by its linked name.
+    preconditions: HashMap<String, Precondition<'a>>,
+}
+
+/// What a function asks of its arguments: its parameters' names and the tests of the asserts
+/// its body starts with ([`crate::ast::preconditions`]).
+struct Precondition<'a> {
+    params: Vec<&'a str>,
+    tests: Vec<&'a Expr>,
+}
+
+/// Returns the preconditions of every function of `body`, a module's top level, and of every
+/// function of its `impl` blocks, by linked name, such as `root` and `Box.make`. Lambdas and
+/// tests are left out, since nothing calls them by name.
+fn preconditions_of(body: &[Stmt]) -> HashMap<String, Precondition<'_>> {
+    let mut found = HashMap::new();
+    for stmt in body {
+        let (owner, functions) = match &stmt.kind {
+            StmtKind::FunctionDef { .. } => (None, std::slice::from_ref(stmt)),
+            StmtKind::ImplDef { name, methods, .. } => (Some(name.as_str()), &methods[..]),
+            _ => continue,
+        };
+        for function in functions {
+            let StmtKind::FunctionDef {
+                name, args, body, ..
+            } = &function.kind
+            else {
+                continue;
+            };
+            if is_lambda(name) || is_test(name) {
+                continue;
+            }
+            let tests = crate::ast::preconditions(body);
+            if tests.is_empty() {
+                continue;
+            }
+            let key = match owner {
+                Some(owner) => format!("{owner}.{name}"),
+                None => name.to_string(),
+            };
+            let params = args.args.iter().map(|arg| arg.arg.as_str()).collect();
+            found.insert(key, Precondition { params, tests });
+        }
+    }
+    found
 }
 
 impl Finder<'_> {
     /// Returns the source text `span` covers, if it is in a file of the program.
     fn text(&self, span: Span) -> Option<&str> {
-        let source = &self.sources.file(span.file).source;
-        let start = offset(source, span.start)?;
-        let end = offset(source, span.end)?;
-        source.get(start..end)
+        self.sources.text(span)
     }
 
     /// Returns `span` cut at the end of its first line, so a statement of several lines is
@@ -283,10 +333,11 @@ impl Finder<'_> {
             }
             ExprKind::Dict { keys, .. } => self.duplicate_keys(keys, "key", "map"),
             ExprKind::Set { elts } => self.duplicate_keys(elts, "element", "set"),
-            ExprKind::Call { args, .. } => {
+            ExprKind::Call { func, args, .. } => {
                 if let [arg] = args.as_slice() {
                     self.identity_conversion(inner, arg);
                 }
+                self.broken_precondition(inner, func, args);
             }
             _ => {}
         });
@@ -387,6 +438,54 @@ impl Finder<'_> {
         self.warn(warning);
     }
 
+    /// Reports a call whose constant arguments make an assert its callee starts with fail, such
+    /// as `root(-1)` of a `root` that starts with `assert n >= 0`, so the call fails whenever it
+    /// runs. An assert that reads an argument that is not constant is passed over, and the first
+    /// that fails is reported.
+    fn broken_precondition(&mut self, call: &Expr, func: &Expr, args: &[Expr]) {
+        let (key, receiver) = match self.analysis.methods.get(&call.span) {
+            // a call through a bound may call any of several functions
+            Some(method) if method.implementations.is_some() => return,
+            Some(method) => (method.function.as_str(), method.receiver),
+            None => match &func.kind {
+                ExprKind::Name { id, .. } if !self.analysis.indirect_calls.contains(&call.span) => {
+                    (id.as_str(), false)
+                }
+                _ => return,
+            },
+        };
+        let Some(precondition) = self.preconditions.get(key) else {
+            return;
+        };
+        let params = &precondition.params[usize::from(receiver)..];
+        if params.len() != args.len() {
+            return;
+        }
+        let values: Vec<Option<ConstValue>> = args.iter().map(|arg| self.constant(arg)).collect();
+        let constants = &self.analysis.constants;
+        let mut lookup = |name: &str, _: Span| match params.iter().position(|p| *p == name) {
+            Some(i) => Some(values[i].clone().ok_or(())),
+            None => constants.get(name).cloned().map(Ok),
+        };
+        let broken = precondition.tests.iter().find(|test| {
+            matches!(
+                crate::constant::evaluate(test, &mut lookup),
+                Ok(ConstValue::Bool(false))
+            )
+        });
+        let Some(test) = broken else {
+            return;
+        };
+        let shown = self.text(test.span).unwrap_or("an assertion").to_string();
+        let callee = self.text(func.span).unwrap_or(key).to_string();
+        let message =
+            format!("this call always fails the assertion '{shown}' at the start of '{callee}'");
+        let warning = Lint::BrokenPrecondition
+            .warning(call.span, message)
+            .with_label(test.span, "which these arguments never pass");
+        self.warn(warning);
+    }
+
     /// Returns the value of `expr` if it is a constant: literals, constants, and operations on
     /// them, as `const` values are worked out.
     fn constant(&self, expr: &Expr) -> Option<ConstValue> {
@@ -452,22 +551,6 @@ impl Finder<'_> {
         }
         self.warn(warning);
     }
-}
-
-/// Returns the byte offset of `pos` in `source`, if it is there.
-///
-/// For example, in `"ab\ncd"`, line 2, column 2 is at offset 4.
-fn offset(source: &str, pos: Pos) -> Option<usize> {
-    let mut line_start = 0;
-    for _ in 1..pos.line {
-        line_start += source.get(line_start..)?.find('\n')? + 1;
-    }
-    let line = source.get(line_start..)?;
-    let col: usize = line
-        .char_indices()
-        .nth(pos.col - 1)
-        .map_or(line.len(), |(i, _)| i);
-    Some(line_start + col)
 }
 
 /// Returns whether `stmt` defines something rather than runs, so that its place in a block does
@@ -908,6 +991,43 @@ mod tests {
         );
         let different = "fn f(x: int):\n    if x > 0:\n        print(1)\n    elif x > 1:\n        print(2)\n\nf(1)\n";
         assert_eq!(ids(different), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_call_that_always_breaks_a_precondition_is_reported() {
+        let source = "const below = -2\n\
+                      fn root(n: int, m: int) -> int:\n    assert n >= 0\n    assert n < m, \"too big\"\n    ret n\n\
+                      fn late(n: int) -> int:\n    print(n)\n    assert n > 0\n    ret n\n\
+                      struct Box:\n    w: int\n\
+                      impl Box:\n    fn make(w: int) -> Box:\n        assert w > 0\n        ret Box(w=w)\n    \
+                      fn grow(self, by: int) -> Box:\n        assert by >= 1\n        ret Box(w=self.w + by)\n\
+                      x = args().len()\n\
+                      print(root(-1, 5), root(below, x), root(3, 5), root(x, 2), root(4, 4))\n\
+                      print(late(0))\n\
+                      b = Box.make(0)\n\
+                      print(b.grow(0), b.grow(x))\n";
+        let found = found(source);
+        let ids: Vec<&str> = found.iter().map(|(id, ..)| id.as_str()).collect();
+        assert_eq!(ids, ["W0016"; 5], "{found:?}");
+        assert_eq!(
+            found[0].1,
+            "this call always fails the assertion 'n >= 0' at the start of 'root'"
+        );
+        assert_eq!(found[0].2, 20);
+        let shown: Vec<&str> = found
+            .iter()
+            .map(|(_, message, ..)| message.as_str())
+            .collect();
+        assert!(shown[1].contains("'n >= 0'"), "{shown:?}");
+        assert!(shown[2].contains("'n < m'"), "{shown:?}");
+        assert!(
+            shown[3].contains("'w > 0' at the start of 'Box.make'"),
+            "{shown:?}"
+        );
+        assert!(
+            shown[4].contains("'by >= 1' at the start of 'b.grow'"),
+            "{shown:?}"
+        );
     }
 
     #[test]

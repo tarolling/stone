@@ -213,6 +213,17 @@ static PRELUDE_FILE: LazyLock<SourceFile> = LazyLock::new(|| SourceFile {
 });
 
 impl SourceMap {
+    /// Returns the source text `span` covers, if it lies within its file.
+    ///
+    /// For example, in a file `x = ab + 1`, the span from line 1, column 5 to column 7 covers
+    /// `ab`.
+    pub fn text(&self, span: Span) -> Option<&str> {
+        let source = &self.file(span.file).source;
+        let start = offset(source, span.start)?;
+        let end = offset(source, span.end)?;
+        source.get(start..end)
+    }
+
     /// Returns the file `id` names, which is the prelude for [`FileId::PRELUDE`], or the entry
     /// file if there is no such file.
     pub fn file(&self, id: FileId) -> &SourceFile {
@@ -2575,4 +2586,20 @@ impl<'a> Rewriter<'a> {
             }
         }
     }
+}
+
+/// Returns the byte offset of `pos` in `source`, if it is there.
+///
+/// For example, in `"ab\ncd"`, line 2, column 2 is at offset 4.
+fn offset(source: &str, pos: Pos) -> Option<usize> {
+    let mut line_start = 0;
+    for _ in 1..pos.line {
+        line_start += source.get(line_start..)?.find('\n')? + 1;
+    }
+    let line = source.get(line_start..)?;
+    let col: usize = line
+        .char_indices()
+        .nth(pos.col - 1)
+        .map_or(line.len(), |(i, _)| i);
+    Some(line_start + col)
 }

@@ -908,6 +908,10 @@ pub struct Analysis {
     pub references: Vec<Reference>,
     /// The span of each function's whole definition, from `fn` to the end of its body.
     pub functions: HashMap<String, Span>,
+    /// The span of the test of each `assert` a function's body starts with, its preconditions
+    /// ([`crate::ast::preconditions`]), by the function's linked name, for each function that has
+    /// any. For example, `fn root(n: int) -> int:` followed by `assert n >= 0` has `n >= 0`'s.
+    pub preconditions: HashMap<String, Vec<Span>>,
     /// The variants of every enum the program defines.
     pub enums: Enums,
     /// The fields of every struct the program defines.
@@ -1679,6 +1683,8 @@ struct Inference {
     function: Option<FunctionScope>,
     loop_depth: usize,
     function_spans: HashMap<String, Span>,
+    /// The span of each precondition's test, by function (see [`Analysis::preconditions`]).
+    preconditions: HashMap<String, Vec<Span>>,
     /// The span of the call an expression statement makes, if it is one, which is the only place
     /// a method that changes its receiver may be called.
     statement_call: Option<Span>,
@@ -5902,6 +5908,13 @@ impl Inference {
         let (params, ret) = (info.params.clone(), info.ret.clone());
         let ret_written = info.ret_written;
         let captures = &args.args[..args.captures.min(args.args.len())];
+        let tests: Vec<Span> = crate::ast::preconditions(body)
+            .iter()
+            .map(|test| test.span)
+            .collect();
+        if !tests.is_empty() && !is_lambda(name) {
+            self.preconditions.insert(name.to_string(), tests);
+        }
 
         self.function = Some(FunctionScope {
             name: name.to_string(),
@@ -11673,6 +11686,7 @@ impl Inference {
         // a written type can be read more than once
         analysis.references.dedup();
         analysis.functions = self.function_spans;
+        analysis.preconditions = self.preconditions;
         analysis.methods = self.methods;
         self.diagnostics
             .sort_by_key(|d| (d.span.file, d.span.start));

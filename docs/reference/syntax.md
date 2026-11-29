@@ -186,6 +186,26 @@ comma, `assert n > 0, "n is {n}"`, must be a `str` and replaces the sides
 (`assertion failed: n is -1`), and is evaluated only if the test fails. Each side runs once, left
 then right, and `assert` works anywhere a statement does.
 
+The asserts a function's body starts with are its preconditions, what must hold of its
+arguments, so stone has no `requires` keyword:
+
+```stone
+fn take(xs: list[int], n: int) -> int:
+    assert n <= xs.len()
+    s = 0
+    for i in range(n):
+        s += xs[i]
+    ret s
+
+print(take([1, 2, 3], 2))
+```
+
+The compiler uses what each assert proves: past `assert n <= xs.len()`, `xs[i]` for `i` in
+`range(n)` needs no index check, and an assert that earlier code already proves is dropped. Hovering
+a function in the editor shows its preconditions with its signature, and `stone check` warns
+about a call whose constant arguments break one (`warning[W0016]`), such as `take(xs, -1)` of a
+function that starts with `assert n >= 0`.
+
 A test block, `test "description":` plus a block, holds code that checks the code around it,
 usually with `assert`:
 

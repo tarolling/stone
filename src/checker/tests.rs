@@ -57,6 +57,7 @@ fn every_example_and_test_program_checks_cleanly() {
     // programs that test what a lint warns about on purpose, such as `t = t` keeping a string
     // alive, with the lint each gets
     const DELIBERATE: &[(&str, &str)] = &[
+        ("assert_fail_message.stn", "W0016"),
         ("conversions.stn", "W0009"),
         ("maps.stn", "W0013"),
         ("memory_lists.stn", "W0012"),

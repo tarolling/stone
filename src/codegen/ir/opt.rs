@@ -2626,4 +2626,60 @@ mod tests {
         );
         assert_eq!(count(&f, is_register_copy).0, 1, "{f}");
     }
+
+    #[test]
+    fn a_leading_assert_proves_the_reads_that_follow() {
+        for (assertion, body) in [
+            (
+                "assert a.len() == b.len()",
+                "for i in range(a.len()):\n        s += a[i] * b[i]",
+            ),
+            (
+                "assert a.len() == b.len(), \"lengths differ\"",
+                "for i in range(a.len()):\n        s += a[i] * b[i]",
+            ),
+            (
+                "assert n <= a.len()",
+                "for i in range(n):\n        s += a[i]",
+            ),
+            (
+                "assert b.len() >= a.len()",
+                "for i in range(a.len()):\n        s += b[i]",
+            ),
+        ] {
+            let f = optimized(
+                &format!(
+                    "fn f(a: list[int], b: list[int], n: int) -> int:\n    {assertion}\n    \
+                     s = 0\n    {body}\n    ret s\n"
+                ),
+                "f",
+            );
+            assert_eq!(count(&f, is_checked_read).0, 0, "{assertion}: {f}");
+        }
+    }
+
+    #[test]
+    fn an_assert_the_facts_prove_is_removed() {
+        for (params, body) in [
+            (
+                "n: int",
+                "for i in range(n):\n        assert i < n\n        s += i",
+            ),
+            ("n: int", "if n > 3:\n        assert n >= 0\n        s = n"),
+            (
+                "x: float",
+                "assert x >= 0.0\n    if math.sqrt(x) > 1.0:\n        s = 1",
+            ),
+        ] {
+            let f = optimized(
+                &format!("use math\nfn f({params}) -> int:\n    s = 0\n    {body}\n    ret s\n"),
+                "f",
+            );
+            let text = f.to_string();
+            // only the float's assert is not proven, since nothing is known about `x`
+            let kept = text.contains(crate::stdlib::ASSERTION_FAILED);
+            assert_eq!(kept, params.starts_with('x'), "{body}: {text}");
+            assert!(!text.contains("math domain error"), "{body}: {text}");
+        }
+    }
 }

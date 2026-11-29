@@ -474,3 +474,39 @@ fn half(total: int) -> int:
 
 print(half(10))
 ```
+
+(w0016)=
+## W0016: a call that always fails an assert its function starts with
+
+Name: `broken_precondition`
+
+The `assert` statements a function's body starts with are its preconditions: what must hold of
+its arguments for a call to go on. A call whose arguments are constants that make one of them
+false fails whenever it runs, with `assertion failed` at the assert. An assert that reads an
+argument that is not a constant is not checked here, and an assert after another statement of
+the body is not a precondition. It is a warning rather than an error since the call may never
+run.
+
+The compiler also learns from preconditions: after `assert n <= xs.len()`, reading `xs[i]` for
+`i` in `range(n)` needs no index check, so a precondition costs one comparison per call and may
+save one per turn of a loop.
+
+This program warns with W0016:
+
+```stone
+fn average(total: int, count: int) -> int:
+    assert count > 0
+    ret total / count
+
+print(average(10, 0))
+```
+
+This one is fixed:
+
+```stone
+fn average(total: int, count: int) -> int:
+    assert count > 0
+    ret total / count
+
+print(average(10, 2))
+```

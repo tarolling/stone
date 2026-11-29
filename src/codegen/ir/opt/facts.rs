@@ -419,8 +419,37 @@ impl State {
                             BinOp::Add => (l1 + k1 + l2 + k2, h1 + k1 + h2 + k2),
                             _ => (l1 + k1 - (h2 + k2), h1 + k1 - (l2 + k2)),
                         };
+                        // `a - b` against `a` by `b`'s range, and against zero by what is known
+                        // of `a - b`, so `(n - 1) - i` is from 0 to `n - 1` when `i` is at most
+                        // `n - 1`; only when the exact result is an int, or it may wrap
+                        let fits = low >= i64::MIN as i128 && high <= i64::MAX as i128;
+                        let related = match (op, lhs, rhs) {
+                            (BinOp::Sub, Operand::Reg(a), Operand::Reg(b))
+                                if fits && a != dst && b != dst =>
+                            {
+                                let (a, b) = (Term::Reg(a), Term::Reg(b));
+                                Some((a, l2, h2, self.shortest(a, b), self.shortest(b, a)))
+                            }
+                            _ => None,
+                        };
                         self.kill(dst);
                         self.bound(dst, low, high);
+                        if let Some((a, l2, h2, above, below)) = related {
+                            let d = Term::Reg(dst);
+                            // d - a is -b
+                            if useful(l2) {
+                                self.add(d, a, -l2);
+                            }
+                            if useful(h2) {
+                                self.add(a, d, h2);
+                            }
+                            if let Some(c) = above.filter(|&c| useful(c)) {
+                                self.add(d, Term::Zero, c);
+                            }
+                            if let Some(c) = below.filter(|&c| useful(c)) {
+                                self.add(Term::Zero, d, c);
+                            }
+                        }
                     }
                 }
             }
@@ -1197,6 +1226,38 @@ mod tests {
         });
         assert_eq!(state.range(r(80)), (1, 1), "{:?}", state.bounds);
         assert!(state.holds(r(80), r(15), 0), "{:?}", state.bounds);
+    }
+
+    #[test]
+    fn subtracting_a_vreg_keeps_what_is_known_about_both() {
+        let mut state = State::default();
+        // v1 from 0 to 100, v2 from 0 to v1
+        state.add(r(1), Term::Zero, 100);
+        state.add(Term::Zero, r(1), 0);
+        state.add(Term::Zero, r(2), 0);
+        state.add(r(2), r(1), 0);
+        state.step(&Inst::Binary {
+            op: BinOp::Sub,
+            dst: VReg(3),
+            lhs: Operand::Reg(VReg(1)),
+            rhs: Operand::Reg(VReg(2)),
+        });
+        // v1 - v2 is never negative, and never more than v1
+        assert!(state.holds(Term::Zero, r(3), 0), "{:?}", state.bounds);
+        assert!(state.holds(r(3), r(1), 0), "{:?}", state.bounds);
+    }
+
+    #[test]
+    fn subtracting_a_vreg_that_may_wrap_knows_nothing() {
+        let mut state = State::default();
+        state.add(r(2), r(1), 0);
+        state.step(&Inst::Binary {
+            op: BinOp::Sub,
+            dst: VReg(3),
+            lhs: Operand::Reg(VReg(1)),
+            rhs: Operand::Reg(VReg(2)),
+        });
+        assert!(!state.holds(Term::Zero, r(3), 0), "{:?}", state.bounds);
     }
 
     #[test]

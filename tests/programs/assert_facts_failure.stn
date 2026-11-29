@@ -1,0 +1,12 @@
+// an assert the optimizer learns from still fails where it is written, showing both sides
+
+fn dot(a: list[int], b: list[int]) -> int:
+    assert a.len() == b.len()
+    s = 0
+    for i in range(a.len()):
+        s += a[i] * b[i]
+    ret s
+
+print(dot([1, 2], [3, 4]))
+print(dot([1, 2, 3], [4, 5, 6, 7]))
+print("never")

@@ -107,6 +107,26 @@ fn hover_shows_a_function_signature() {
 }
 
 #[test]
+fn hover_shows_the_asserts_a_function_starts_with() {
+    let doc = doc(
+        "struct Box:\n    w: int\nimpl Box:\n    fn grow(self, by: int) -> Box:\n        \
+         assert by >= 1\n        ret Box(w=self.w + by)\n\
+         fn take(xs: list[int], n: int) -> int:\n    assert n >= 0\n    \
+         assert n <= xs.len(), \"too few\"\n    print(n)\n    assert n > 1\n    ret xs[n]\n\
+         b = Box(w=1).grow(2)\nprint(take([1, 2], 1), b.w)\n",
+    );
+    assert_eq!(
+        hover_text(&doc, at(14, 7)).unwrap(),
+        "```stone\nfn take(xs: list[int], n: int) -> int\n    assert n >= 0\n    \
+         assert n <= xs.len()\n```"
+    );
+    assert_eq!(
+        hover_text(&doc, at(13, 14)).unwrap(),
+        "```stone\nfn Box.grow(self, by: int) -> Box\n    assert by >= 1\n```"
+    );
+}
+
+#[test]
 fn hover_shows_variables_with_their_kind() {
     let doc = doc(SOURCE);
     assert_eq!(

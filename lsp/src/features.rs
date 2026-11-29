@@ -975,8 +975,24 @@ fn hover_at(doc: &Document, position: Position) -> Option<Hover> {
         let symbol = &doc.analysis.symbols[symbol];
         let text = &doc.sources.file(symbol.span.file).source;
         let comment = doc_comment(text, symbol);
+        let mut code = signature(&doc.analysis, symbol);
+        // a function shows the asserts it starts with, its preconditions, as written
+        let function = match symbol.kind {
+            StoneSymbolKind::Function => Some(symbol.name.clone()),
+            StoneSymbolKind::Method => Some(
+                doc.analysis
+                    .method_function(symbol_index(&doc.analysis, symbol)),
+            ),
+            _ => None,
+        };
+        let tests = function.and_then(|f| doc.analysis.preconditions.get(&f));
+        for test in tests.into_iter().flatten() {
+            if let Some(text) = doc.sources.text(*test) {
+                code.push_str(&format!("\n    assert {text}"));
+            }
+        }
         return Some(Hover {
-            contents: markdown(&signature(&doc.analysis, symbol), comment.as_deref()),
+            contents: markdown(&code, comment.as_deref()),
             range: Some(doc.index.range(span)),
         });
     }

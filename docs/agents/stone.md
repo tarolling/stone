@@ -547,7 +547,10 @@ it and assign the result where 'add' is called
 - Recursion is limited to 1000 nested calls.
 - `assert test` and `assert test, "message"` work as in Python, anywhere: a failed comparison
   shows both sides (`assertion failed: [1, 2] == [1, 3]`), and the message must be a `str`
-  (`assert n > 0, "n is {n}"`), evaluated only on failure.
+  (`assert n > 0, "n is {n}"`), evaluated only on failure. Write a function's preconditions
+  as the asserts its body starts with (`assert n <= xs.len()`), never as a comment: the
+  compiler then drops index checks they prove, and `stone check` warns about a call with
+  constant arguments that breaks one.
 - Tests are top-level `test "description":` blocks, not `test_` functions, which `stone test
   [PATH...]` runs (`--filter TEXT` for some, `--build` to run them compiled); `stone run` and
   `stone build` skip them. A test cannot read a global (even through a function it calls), so

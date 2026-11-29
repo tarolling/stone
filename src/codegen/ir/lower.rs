@@ -6585,6 +6585,35 @@ impl<'a> Lowerer<'a> {
         let right_ty = self.type_of(right)?;
         let lhs = self.expr_flat(left)?;
         let result = self.fresh();
+        let done = self.new_block();
+        // a number or bool compared branches on the comparison itself, which tells the
+        // optimizer that it holds on the way on, as an `if` does
+        let scalar = |ty: &Type| matches!(ty, Type::Int | Type::Float | Type::Bool);
+        if !op.is_membership() && scalar(&left_ty) && scalar(&right_ty) {
+            let rhs = self.expr_flat(right)?;
+            let cond = Cond::of(op).ok_or("'in' is not a comparison of two values")?;
+            let outer = std::mem::replace(&mut self.span, test.span);
+            self.terminate(Terminator::CmpBranch {
+                cond,
+                float: right_ty == Type::Float,
+                lhs: lhs[0],
+                rhs: rhs[0],
+                then: done,
+                otherwise: failed,
+            });
+            self.span = outer;
+            self.start(failed);
+            self.fail_assertion(
+                test.span,
+                Some((&left_ty, &lhs)),
+                Some((crate::stdlib::comparison_text(op), &right_ty, &rhs)),
+            );
+            self.stop_assertion(test.span);
+            self.start(done);
+            self.jump(pass);
+            self.start(pass);
+            return Ok(());
+        }
         let rhs = if op.is_membership() {
             let held = self.container(right, &right_ty, &[])?;
             let outer = std::mem::replace(&mut self.span, test.span);
@@ -6609,7 +6638,6 @@ impl<'a> Lowerer<'a> {
             self.span = outer;
             rhs
         };
-        let done = self.new_block();
         self.terminate(Terminator::Branch {
             cond: Operand::Reg(result),
             then: done,

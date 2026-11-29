@@ -336,7 +336,11 @@ The facts are inferred, as types are, never written as refinement types or regio
 a small, decidable kind (bounds between ints and lengths, signs of floats) so building stays fast.
 A proof the compiler gets wrong would be unsafe, so a build with `STONE_VERIFY_FACTS` set keeps
 every check it removed, failing with `compiler bug` if one would fail, and the golden programs and
-the fuzzer run that way. `STONE_STATS` counts the checks, counting, and allocation a program still
+the fuzzer run that way. A programmer can add facts too, with no new syntax: an `assert` is a
+check like any other, so what it tests holds after it, and the asserts a function starts with
+are its contract. `assert a.len() == b.len()` before a loop over `a` proves every `b[i]` in it,
+an assert the facts already prove costs nothing, and `stone check` warns about a call whose
+constant arguments always break one, so stone needs no `requires` keyword. `STONE_STATS` counts the checks, counting, and allocation a program still
 does, so each step shows what it removed. A list the function never changes cannot change
 while it runs, rows included, so a loop nest over the rows of a list of lists (`matmul`) tests
 their lengths once before it and runs a copy with no checks. The same facts, with products of an

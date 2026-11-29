@@ -184,6 +184,7 @@ pub enum Lint {
     DuplicateKey,
     RepeatedCondition,
     AlwaysFails,
+    BrokenPrecondition,
 }
 
 /// The name a `[lints]` table gives every lint at once, as `warnings = "deny"`, and that
@@ -227,6 +228,7 @@ impl Lint {
         Lint::DuplicateKey,
         Lint::RepeatedCondition,
         Lint::AlwaysFails,
+        Lint::BrokenPrecondition,
     ];
 
     /// Returns the id as written, such as `W0004` for [`Lint::LostChange`].
@@ -2397,6 +2399,40 @@ print(half(10))
     ret total / 2
 
 print(half(10))
+"#,
+        )],
+    },
+    LintExplanation {
+        lint: Lint::BrokenPrecondition,
+        id: "W0016",
+        name: "broken_precondition",
+        title: r#"a call that always fails an assert its function starts with"#,
+        text: r#"The `assert` statements a function's body starts with are its preconditions: what must hold of
+its arguments for a call to go on. A call whose arguments are constants that make one of them
+false fails whenever it runs, with `assertion failed` at the assert. An assert that reads an
+argument that is not a constant is not checked here, and an assert after another statement of
+the body is not a precondition. It is a warning rather than an error since the call may never
+run.
+
+The compiler also learns from preconditions: after `assert n <= xs.len()`, reading `xs[i]` for
+`i` in `range(n)` needs no index check, so a precondition costs one comparison per call and may
+save one per turn of a loop."#,
+        failing: &[(
+            r#"main.stn"#,
+            r#"fn average(total: int, count: int) -> int:
+    assert count > 0
+    ret total / count
+
+print(average(10, 0))
+"#,
+        )],
+        fixed: &[(
+            r#"main.stn"#,
+            r#"fn average(total: int, count: int) -> int:
+    assert count > 0
+    ret total / count
+
+print(average(10, 2))
 "#,
         )],
     },

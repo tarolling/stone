@@ -1,0 +1,42 @@
+// asserts at the start of a function tell the compiler what holds after them, so the checks
+// they prove go, and an assert that what came before proves goes too
+use math
+
+fn dot(a: list[int], b: list[int]) -> int:
+    assert a.len() == b.len()
+    s = 0
+    for i in range(a.len()):
+        s += a[i] * b[i]
+    ret s
+
+fn head_sum(xs: list[int], n: int) -> int:
+    assert n <= xs.len()
+    s = 0
+    for i in range(n):
+        assert i < n
+        s += xs[i]
+    ret s
+
+fn reversed_sum(xs: list[int], n: int) -> int:
+    assert n >= 0
+    assert n <= xs.len()
+    s = 0
+    for i in range(n):
+        s = s * 10 + xs[n - 1 - i]
+    ret s
+
+fn root(x: float) -> float:
+    assert x >= 0.0
+    ret math.sqrt(x)
+
+fn flagged(on: bool, n: int) -> int:
+    assert on == (n > 0)
+    assert n != 0
+    ret 100 / n
+
+print(dot([1, 2, 3], [4, 5, 6]))
+print(head_sum([1, 2, 3, 4], 3))
+print(reversed_sum([1, 2, 3, 4], 4))
+print(root(2.25))
+print(root(0.0))
+print(flagged(true, 7))

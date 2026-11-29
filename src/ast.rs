@@ -360,6 +360,29 @@ impl Expr {
     }
 }
 
+/// Returns the tests of the `assert` statements a function's body starts with, which are its
+/// preconditions: what must hold of its arguments for a call to go on.
+///
+/// For example, the body of
+///
+/// ```text
+/// fn take(xs: list[int], n: int) -> list[int]:
+///     assert n >= 0
+///     assert n <= xs.len(), "too few"
+///     print(n)
+///     assert n > 1
+/// ```
+///
+/// gives `n >= 0` and `n <= xs.len()`, but not `n > 1`, which comes after another statement.
+pub fn preconditions(body: &[Stmt]) -> Vec<&Expr> {
+    body.iter()
+        .map_while(|stmt| match &stmt.kind {
+            StmtKind::Assert { test, .. } => Some(&**test),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Returns the name of the function linking makes of the lambda at `span`, such as
 /// `lambda.2.14` for one starting at line 2, column 14, which no written name can be.
 pub fn lambda_name(span: Span) -> String {

@@ -1,0 +1,51 @@
+// slots a loop changes in place, kept in registers from its start to its end
+struct Body:
+    x: float
+    v: float
+    mass: float
+
+// bodies[i] is apart from every bodies[j], and the last j loop runs no turns at all
+fn pull(bodies: list[Body]) -> list[Body]:
+    n = bodies.len()
+    for i in range(n):
+        for j in range(i + 1, n):
+            d = bodies[i].x - bodies[j].x
+            bodies[i].v -= d * bodies[j].mass
+            bodies[j].v += d * bodies[i].mass
+    ret bodies
+
+// a sum into one element, while the loop reads another list
+fn row_sums(m: list[list[int]]) -> list[int]:
+    n = m.len()
+    out = []
+    for i in range(n):
+        out.append(0)
+    for i in range(n):
+        row = m[i]
+        for j in range(row.len()):
+            out[i] += row[j] * row[j]
+    ret out
+
+// slots at constant places
+fn tally(xs: list[int]) -> list[int]:
+    out = [0, 0]
+    for j in range(xs.len()):
+        out[0] += xs[j]
+        out[1] += 1
+    ret out
+
+// xs[k] is xs[i] when k is i, so each turn reads what the last one wrote
+fn doubled(xs: list[int], k: int) -> list[int]:
+    n = xs.len()
+    for i in range(n):
+        for j in range(3):
+            xs[i] += xs[k]
+    ret xs
+
+bodies = [Body(x=0.0, v=0.0, mass=2.0), Body(x=1.0, v=0.5, mass=1.0), Body(x=3.0, v=-1.0, mass=0.5)]
+for b in pull(bodies):
+    print(b.x, b.v)
+print(row_sums([[1, 2, 3], [], [4, 5]]))
+print(tally([5, 6, 7]))
+print(tally([]))
+print(doubled([1, 2, 3], 1))

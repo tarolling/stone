@@ -1,0 +1,13 @@
+// a loop that keeps out[i] in a register fails at the same turn as one that does not
+fn ratios(m: list[list[int]]) -> list[int]:
+    n = m.len()
+    out = []
+    for i in range(n):
+        out.append(0)
+    for i in range(n):
+        row = m[i]
+        for j in range(row.len()):
+            out[i] += 100 / row[j]
+    ret out
+
+print(ratios([[1, 2], [4, 0, 5]]))

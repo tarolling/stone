@@ -96,6 +96,9 @@ struct State {
     /// The function's lists that nothing changes while it runs (see [`frozen`]), the same at
     /// every point.
     frozen: Rc<HashSet<VReg>>,
+    /// For each vreg holding a product of another and a constant, exactly, without wrapping
+    /// around, that factor and the constant.
+    scaled: HashMap<VReg, (VReg, i64)>,
 }
 
 impl State {
@@ -121,6 +124,8 @@ impl State {
         self.not_negative.remove(&reg);
         self.rows
             .retain(|&list, count| list != reg && *count != Operand::Reg(reg));
+        self.scaled
+            .retain(|&product, &mut (factor, _)| product != reg && factor != reg);
     }
 
     /// Forgets every list's number of elements and rows, which a call may change, except those
@@ -464,12 +469,24 @@ impl State {
                     }
                     _ => None,
                 };
+                let factor = match (op, lhs, rhs) {
+                    (BinOp::Mul, Operand::Reg(a), Operand::Imm(c))
+                    | (BinOp::Mul, Operand::Imm(c), Operand::Reg(a))
+                        if c >= 1 && a != dst =>
+                    {
+                        Some((a, c))
+                    }
+                    _ => None,
+                };
                 self.kill(dst);
                 if let Some((list, width)) = length {
                     self.equal(Term::Reg(dst), Term::Len(list, width), 0);
                 }
                 if let Some((low, high)) = range {
                     self.bound(dst, low, high);
+                }
+                if let Some((a, c)) = factor {
+                    self.scale(dst, a, c, range.is_some());
                 }
             }
             Inst::Neg { dst, src } => {
@@ -634,6 +651,57 @@ impl State {
         }
     }
 
+    /// Notes what `dst = a * c` tells, for a `c` of at least 1 and a `dst` other than `a`, past
+    /// the bounds the product's range gives, `fits` saying whether that range showed it cannot
+    /// wrap around.
+    ///
+    /// An `a` from 0 to below a list's number of `c`-slot elements is an element, so the product
+    /// is where its slots start, which end within the list's slots: `a <= len(l, c) - 1` gives
+    /// `dst <= len(l, 1) - c`. Then two such products are apart by their factors' difference
+    /// times `c`: in `for j in range(i + 1, n)`, `i * 7 - j * 7 <= -7`, so the slots of
+    /// `bodies[i]` and `bodies[j]` never meet.
+    fn scale(&mut self, dst: VReg, a: VReg, c: i64, fits: bool) {
+        let c128 = c as i128;
+        let mut exact = fits;
+        if self.range(Term::Reg(a)).0 >= 0
+            && let Some(lengths) = self.distances(Term::Reg(a), Term::Zero, false)
+        {
+            for (t, d) in lengths {
+                if let Term::Len(list, width) = t
+                    && width as i64 == c
+                    && d <= -1
+                {
+                    // a * c <= c * len(l, c) + c * d <= len(l, 1) + c * d
+                    self.add(Term::Reg(dst), Term::Len(list, 1), c128 * d);
+                    self.add(Term::Zero, Term::Reg(dst), 0);
+                    exact = true;
+                }
+            }
+        }
+        if !exact {
+            return;
+        }
+        let others: Vec<(VReg, VReg)> = self
+            .scaled
+            .iter()
+            .filter(|&(&y, &(z, cz))| cz == c && y != a && z != dst)
+            .map(|(&y, &(z, _))| (y, z))
+            .collect();
+        for (y, z) in others {
+            if let Some(d) = self.shortest(Term::Reg(a), Term::Reg(z))
+                && useful(c128 * d)
+            {
+                self.add(Term::Reg(dst), Term::Reg(y), c128 * d);
+            }
+            if let Some(d) = self.shortest(Term::Reg(z), Term::Reg(a))
+                && useful(c128 * d)
+            {
+                self.add(Term::Reg(y), Term::Reg(dst), c128 * d);
+            }
+        }
+        self.scaled.insert(dst, (a, c));
+    }
+
     /// Updates the facts past `dst = a + c`, shifting those about `a` when `dst` is `a`, as
     /// long as the addition cannot overflow.
     fn shift(&mut self, dst: VReg, a: VReg, c: i128) {
@@ -700,11 +768,18 @@ impl State {
             .filter(|(list, count)| other.rows.get(list) == Some(count))
             .map(|(&list, &count)| (list, count))
             .collect();
+        let scaled = self
+            .scaled
+            .iter()
+            .filter(|(product, factor)| other.scaled.get(product) == Some(factor))
+            .map(|(&product, &factor)| (product, factor))
+            .collect();
         State {
             bounds,
             not_negative,
             rows,
             frozen: Rc::clone(&self.frozen),
+            scaled,
         }
     }
 }
@@ -875,6 +950,61 @@ fn in_range(state: &State, list: Operand, index: Operand, width: usize) -> bool 
     };
     let (t, k) = Term::of(index);
     state.holds(Term::Zero, t, k) && state.holds(t, Term::Len(list, width), -1 - k)
+}
+
+/// Something another pass asks the facts to prove at a point of a function (see [`answer`]).
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Question {
+    /// Whether `a + ka` never equals `b + kb`, as two slots of one list that never meet.
+    Apart {
+        a: Operand,
+        ka: i64,
+        b: Operand,
+        kb: i64,
+    },
+    /// Whether slot `index + offset` lies within `list`'s slots.
+    Within {
+        list: VReg,
+        index: Operand,
+        offset: i64,
+    },
+}
+
+/// Returns, for each `(block, at, question)`, whether the facts prove the question right before
+/// instruction `at` of the block (at its end, past every instruction, for the block's length),
+/// all false if the function is too big to analyze.
+pub(super) fn answer(function: &Function, questions: &[(usize, usize, Question)]) -> Vec<bool> {
+    let Some(entry) = analyze(function) else {
+        return vec![false; questions.len()];
+    };
+    questions
+        .iter()
+        .map(|&(b, at, question)| {
+            let Some(mut state) = entry[b].clone() else {
+                return false;
+            };
+            for inst in &function.blocks[b].insts[..at] {
+                state.step(inst);
+            }
+            match question {
+                Question::Apart { a, ka, b, kb } => {
+                    let ((ta, ca), (tb, cb)) = (Term::of(a), Term::of(b));
+                    let (ca, cb) = (ca + ka as i128, cb + kb as i128);
+                    // ta + ca < tb + cb, or the other way
+                    state.holds(ta, tb, cb - ca - 1) || state.holds(tb, ta, ca - cb - 1)
+                }
+                Question::Within {
+                    list,
+                    index,
+                    offset,
+                } => {
+                    let (t, k) = Term::of(index);
+                    let k = k + offset as i128;
+                    state.holds(Term::Zero, t, k) && state.holds(t, Term::Len(list, 1), -1 - k)
+                }
+            }
+        })
+        .collect()
 }
 
 /// A change [`remove_proven_checks`] makes to one instruction or terminator.
@@ -1130,6 +1260,52 @@ mod tests {
             rhs: Operand::Reg(VReg(2)),
         });
         assert!(!state.holds(Term::Zero, r(3), 0), "{:?}", state.bounds);
+    }
+
+    fn times(dst: u32, src: u32, c: i64) -> Inst {
+        Inst::Binary {
+            op: BinOp::Mul,
+            dst: VReg(dst),
+            lhs: Operand::Reg(VReg(src)),
+            rhs: Operand::Imm(c),
+        }
+    }
+
+    #[test]
+    fn products_by_one_constant_are_apart_as_far_as_their_factors_times_it() {
+        let mut state = State::default();
+        // 0 <= v5 < v6 < len(v0) / 7, as `i` and `j` in `for j in range(i + 1, n)`
+        state.add(Term::Zero, r(5), 0);
+        state.add(r(5), r(6), -1);
+        state.add(r(6), Term::Len(VReg(0), 7), -1);
+        state.step(&times(124, 5, 7));
+        state.step(&times(24, 6, 7));
+        // bodies[i]'s slots end before bodies[j]'s start
+        assert!(state.holds(r(124), r(24), -7), "{:?}", state.bounds);
+        // and both lie within the list's slots
+        assert!(
+            state.holds(r(24), Term::Len(VReg(0), 1), -7),
+            "{:?}",
+            state.bounds
+        );
+        assert!(state.holds(Term::Zero, r(124), 0), "{:?}", state.bounds);
+        // a factor written again no longer says where its product is
+        state.step(&Inst::Copy {
+            dst: VReg(5),
+            src: Operand::Imm(0),
+        });
+        state.step(&times(25, 6, 7));
+        assert!(!state.holds(r(124), r(25), -7), "{:?}", state.bounds);
+    }
+
+    #[test]
+    fn a_product_that_may_wrap_says_nothing_of_another() {
+        let mut state = State::default();
+        // v5 < v6, but neither has bounds that keep 8 times it from wrapping around
+        state.add(r(5), r(6), -1);
+        state.step(&times(10, 5, 8));
+        state.step(&times(11, 6, 8));
+        assert!(!state.holds(r(10), r(11), -8), "{:?}", state.bounds);
     }
 
     #[test]

@@ -67,6 +67,7 @@ mod dead;
 mod facts;
 mod fold;
 mod licm;
+mod promote;
 mod ranges;
 mod rows;
 
@@ -123,6 +124,7 @@ pub fn optimize_with(program: &mut Program, options: Options) {
             while cfg::simplify_cfg(function) | dead::remove_dead(function) {}
         }
         while ranges::remove_range_checks(function, options) {}
+        while promote::promote_slots(function, options) {}
         while counters::coalesce_counters(function) {}
         rotate_loops(function);
         hoist_data(function);
@@ -2051,6 +2053,83 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn an_element_apart_from_every_other_the_loop_touches_stays_in_vregs_across_it() {
+        let source = "struct P:\n    x: float\n    v: float\n\n\
+                      fn f(ps: list[P]) -> list[P]:\n    n = ps.len()\n    \
+                      for i in range(n):\n        for j in range(i + 1, n):\n            \
+                      d = ps[i].x - ps[j].x\n            ps[i].v -= d\n            \
+                      ps[j].v += d\n    ret ps\n";
+        let f = optimized(source, "f");
+        let inner = |f: &Function, pick: fn(&Inst) -> bool| -> usize {
+            f.blocks
+                .iter()
+                .filter(|block| block.loop_depth == 2)
+                .flat_map(|block| &block.insts)
+                .filter(|inst| pick(inst))
+                .count()
+        };
+        let reads = |inst: &Inst| matches!(inst, Inst::ListGet { .. } | Inst::DataGet { .. });
+        let writes = |inst: &Inst| matches!(inst, Inst::ListSet { .. } | Inst::DataSet { .. });
+        // each turn writes only ps[j]'s slots, ps[i].v staying in a vreg, and reads ps[i].x, which
+        // it never writes, from the list
+        assert_eq!(inner(&f, reads), 3, "{f}");
+        assert_eq!(inner(&f, writes), 1, "{f}");
+        // verifying compares each of ps[j]'s slots with ps[i]'s
+        let verified = optimized_with(source, "f", Options { verify: true });
+        assert!(
+            failures(&verified)
+                .contains(&"compiler bug: promote removed a check that fails".into()),
+            "{verified}"
+        );
+    }
+
+    #[test]
+    fn a_sum_into_one_element_stays_in_a_vreg_while_the_loop_reads_another_list() {
+        let source = "fn row_sums(m: list[list[float]]) -> list[float]:\n    n = m.len()\n    \
+                      out = []\n    for i in range(n):\n        out.append(0.0)\n    \
+                      for i in range(n):\n        row = m[i]\n        \
+                      for j in range(row.len()):\n            out[i] += row[j]\n    ret out\n";
+        let f = optimized(source, "row_sums");
+        let inner = |pick: fn(&Inst) -> bool| -> usize {
+            f.blocks
+                .iter()
+                .filter(|block| block.loop_depth == 2)
+                .flat_map(|block| &block.insts)
+                .filter(|inst| pick(inst))
+                .count()
+        };
+        // each turn reads row[j] alone, the sum staying in a vreg until the loop ends
+        assert_eq!(
+            inner(|inst| matches!(inst, Inst::ListGet { .. } | Inst::DataGet { .. })),
+            1,
+            "{f}"
+        );
+        assert_eq!(
+            inner(|inst| matches!(inst, Inst::ListSet { .. } | Inst::DataSet { .. })),
+            0,
+            "{f}"
+        );
+    }
+
+    #[test]
+    fn a_loop_writing_a_slot_another_may_be_keeps_both_in_memory() {
+        // ps[k] may be ps[i], so ps[i].v is read from the list on every turn
+        let source = "struct P:\n    x: float\n    v: float\n\n\
+                      fn f(ps: list[P], k: int) -> list[P]:\n    n = ps.len()\n    \
+                      for i in range(n):\n        for j in range(n):\n            \
+                      ps[i].v += ps[k].x\n            ps[k].x += 1.0\n    ret ps\n";
+        let f = optimized(source, "f");
+        let writes = f
+            .blocks
+            .iter()
+            .filter(|block| block.loop_depth == 2)
+            .flat_map(|block| &block.insts)
+            .filter(|inst| matches!(inst, Inst::ListSet { .. } | Inst::DataSet { .. }))
+            .count();
+        assert_eq!(writes, 2, "{f}");
     }
 
     #[test]

@@ -10,6 +10,15 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Compiled code keeps a list element's slots in registers across a loop that changes them in
+  place, when facts about the indexes prove no other slot the loop reads or writes is one of
+  them: a sum into one element, as `out[i] += row[j]` over `j`, adds in a register rather than
+  storing and loading `out[i]` on every turn, and in `for j in range(i + 1, n)`, `bodies[i]`'s
+  velocity stays in registers while each turn updates `bodies[j]`. Loops summing into one
+  element ran about one and a half times as fast in a test.
+
 ## [0.4.7] - 2026-11-19
 
 ### Added

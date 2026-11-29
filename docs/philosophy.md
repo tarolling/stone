@@ -339,8 +339,13 @@ every check it removed, failing with `compiler bug` if one would fail, and the g
 the fuzzer run that way. `STONE_STATS` counts the checks, counting, and allocation a program still
 does, so each step shows what it removed. A list the function never changes cannot change
 while it runs, rows included, so a loop nest over the rows of a list of lists (`matmul`) tests
-their lengths once before it and runs a copy with no checks. The next steps: keeping fields of a list element in registers across a loop
-that provably never touches it (`nbody`), reserving room for appends a loop's count bounds,
+their lengths once before it and runs a copy with no checks. The same facts, with products of an
+index and an element's width, prove that two elements never share a slot (in
+`for j in range(i + 1, n)`, `j - i >= 1`), so a loop that changes one element in place keeps its
+slots in registers from start to end, as C compilers do. In `nbody`, which this was meant for, the
+time goes to its square roots and divisions rather than to memory: Rust computes two turns at
+once, which these proofs allow next. The other next steps: reserving room for appends a loop's
+count bounds,
 allocating values that never escape a statement from a region freed at once (`binary_trees`),
 and choosing smaller layouts, such as bytes for a list that only holds 0 and 1, from what the
 facts show.

@@ -23,13 +23,20 @@
 //!
 //! With [`Options::verify`], each removed check stays as [`Inst::Never`]s, so a wrong proof
 //! fails the program with `compiler bug` instead of reading out of bounds.
+//!
+//! Facts cross calls both ways. What holds at every `ret` of a function is its [`Summary`], which
+//! a call of it learns, with the call's arguments for the parameters, so an assert before a `ret`
+//! tells every caller what it returns. And a call whose facts prove each of the callee's
+//! [`Precondition`]s calls the copy that checks none of them ([`contract`]), where an
+//! [`Inst::Never`] of [`PROVEN_BY_CALLERS`] stands for each, which the facts learn from.
 
 use super::{
     BinOp, Block, BlockId, Cond, Function, Inst, Operand, Options, Terminator, VReg, never_outside,
     predecessors,
 };
-use crate::codegen::ir::Callee;
-use std::collections::{HashMap, HashSet};
+use crate::codegen::ir::inline::rename_inst;
+use crate::codegen::ir::{Callee, PROVEN_BY_CALLERS, Precondition};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 /// More elements than any list can hold, far more than memory allows, so that adding a small
@@ -49,6 +56,50 @@ const MAX_BOUNDS: usize = 400;
 fn useful(c: i128) -> bool {
     c.abs() < MAX_LEN
 }
+
+/// The most values a [`Summary`] relates, so that summing up a function stays cheap.
+const MAX_SLOTS: usize = 12;
+
+/// Something a [`Summary`] is about, as a call sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) enum Slot {
+    Zero,
+    /// The value the function returns at this position, which the call writes to its `dsts`.
+    Ret(usize),
+    /// The parameter at this position, which the function never writes, so it is the argument.
+    Param(usize),
+    /// The number of elements of the list in the parameter at this position, which the function
+    /// never writes, whose elements are this many slots each.
+    Len(usize, usize),
+}
+
+/// What holds whenever a function returns, its postconditions, inferred at each `ret` and kept
+/// where every `ret` agrees: bounds `x - y <= c` between [`Slot`]s, and the returned floats that
+/// are never below zero.
+///
+/// For example, a `find(xs, x)` whose every `ret i` has `0 <= i <= xs.len()` sums up as
+/// `Zero - Ret(0) <= 0` and `Ret(0) - Len(0, 1) <= 0`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Summary {
+    bounds: Vec<(Slot, Slot, i128)>,
+    not_negative: Vec<usize>,
+}
+
+/// The summary of each function summed up so far, by label.
+pub(super) type Summaries = HashMap<String, Summary>;
+
+/// The summaries a [`State`] learns calls from, the same at every point of a function, so two
+/// states are equal whatever their summaries.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Callees(pub(super) Rc<Summaries>);
+
+impl PartialEq for Callees {
+    fn eq(&self, _: &Callees) -> bool {
+        true
+    }
+}
+
+impl Eq for Callees {}
 
 /// Something an int bound is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -99,6 +150,8 @@ struct State {
     /// For each vreg holding a product of another and a constant, exactly, without wrapping
     /// around, that factor and the constant.
     scaled: HashMap<VReg, (VReg, i64)>,
+    /// What each function this one calls promises when it returns.
+    callees: Callees,
 }
 
 impl State {
@@ -166,16 +219,17 @@ impl State {
         if from == to {
             return Some(0);
         }
-        self.distances(from, to, false)?
+        self.distances(from, &[to], false)?
             .into_iter()
             .find_map(|(t, d)| (t == to).then_some(d))
     }
 
-    /// Returns, for each term the bounds mention (and `also`), the least `c` they prove
+    /// Returns, for each term the bounds mention (and those of `also`), the least `c` they prove
     /// `source - term <= c` for, or with `reversed`, `term - source <= c`, leaving out terms
     /// they prove nothing about; or `None` if the bounds contradict each other.
-    fn distances(&self, source: Term, also: Term, reversed: bool) -> Option<Vec<(Term, i128)>> {
-        let mut nodes: Vec<Term> = vec![Term::Zero, source, also];
+    fn distances(&self, source: Term, also: &[Term], reversed: bool) -> Option<Vec<(Term, i128)>> {
+        let mut nodes: Vec<Term> = vec![Term::Zero, source];
+        nodes.extend_from_slice(also);
         for &(x, y) in self.bounds.keys() {
             nodes.push(x);
             nodes.push(y);
@@ -572,8 +626,8 @@ impl State {
                 let other = |t: &Term| t != &len && t.list().is_none();
                 let mut kept = Vec::new();
                 if let (Some(out), Some(back)) = (
-                    self.distances(len, len, false),
-                    self.distances(len, len, true),
+                    self.distances(len, &[], false),
+                    self.distances(len, &[], true),
                 ) {
                     for (t, d) in out {
                         if other(&t) && useful(d) {
@@ -597,12 +651,28 @@ impl State {
                 ref callee,
                 ref args,
             } => {
-                let keep = self.keeps_frozen(callee, args);
-                self.kill_lengths(keep);
+                if !changes_no_list(callee) {
+                    let keep = self.keeps_frozen(callee, args);
+                    self.kill_lengths(keep);
+                }
                 for &dst in dsts {
                     self.kill(dst);
                 }
+                if let Callee::User(label) = callee {
+                    let callees = Rc::clone(&self.callees.0);
+                    if let Some(summary) = callees.get(label) {
+                        self.learn(summary, dsts, args);
+                    }
+                }
             }
+            // every caller proved this precondition
+            Inst::Never {
+                cond,
+                float: false,
+                lhs,
+                rhs,
+                what,
+            } if what == PROVEN_BY_CALLERS => self.assume(cond.negate(), lhs, rhs),
             // the guard before a loop nest measured the first `count` rows
             Inst::MinRowLen {
                 dst,
@@ -680,6 +750,40 @@ impl State {
         }
     }
 
+    /// Notes what a call that wrote `dsts` from `args` learns of the callee's `summary`: each of
+    /// its bounds with the results for the returned values and the arguments for the parameters,
+    /// leaving out one about an argument the call wrote.
+    ///
+    /// For example, `v5 = call find(v0, v1)` of a `find` whose `Ret(0) - Len(0, 1) <= 0` learns
+    /// `v5 - len(v0) <= 0`.
+    fn learn(&mut self, summary: &Summary, dsts: &[VReg], args: &[Operand]) {
+        let term = |slot: Slot| match slot {
+            Slot::Zero => Some((Term::Zero, 0)),
+            Slot::Ret(j) => dsts.get(j).map(|&dst| (Term::Reg(dst), 0)),
+            Slot::Param(i) => match *args.get(i)? {
+                Operand::Reg(reg) if dsts.contains(&reg) => None,
+                arg => Some(Term::of(arg)),
+            },
+            Slot::Len(i, width) => match *args.get(i)? {
+                Operand::Reg(reg) if !dsts.contains(&reg) => Some((Term::Len(reg, width), 0)),
+                _ => None,
+            },
+        };
+        for &(x, y, c) in &summary.bounds {
+            if let (Some((tx, kx)), Some((ty, ky))) = (term(x), term(y))
+                && tx != ty
+            {
+                // tx + kx - (ty + ky) <= c
+                self.add(tx, ty, c - kx + ky);
+            }
+        }
+        for &j in &summary.not_negative {
+            if let Some(&dst) = dsts.get(j) {
+                self.not_negative.insert(dst);
+            }
+        }
+    }
+
     /// Notes what `dst = a * c` tells, for a `c` of at least 1 and a `dst` other than `a`, past
     /// the bounds the product's range gives, `fits` saying whether that range showed it cannot
     /// wrap around.
@@ -693,7 +797,7 @@ impl State {
         let c128 = c as i128;
         let mut exact = fits;
         if self.range(Term::Reg(a)).0 >= 0
-            && let Some(lengths) = self.distances(Term::Reg(a), Term::Zero, false)
+            && let Some(lengths) = self.distances(Term::Reg(a), &[], false)
         {
             for (t, d) in lengths {
                 if let Term::Len(list, width) = t
@@ -809,8 +913,18 @@ impl State {
             rows,
             frozen: Rc::clone(&self.frozen),
             scaled,
+            callees: self.callees.clone(),
         }
     }
+}
+
+/// Returns whether calling `callee` changes no list at all: a runtime routine that writes text,
+/// as `print` and interpolation do, which reads its values and never changes one.
+///
+/// For example, `stone.print_int` and `stone.text_begin` change none.
+fn changes_no_list(callee: &Callee) -> bool {
+    matches!(callee, Callee::Runtime(name)
+        if name.starts_with("stone.print_") || name.starts_with("stone.text_"))
 }
 
 /// The facts on each way out of a block, given those at its end, leaving out a way the facts
@@ -859,13 +973,14 @@ fn ways_out(state: &State, term: &Terminator) -> Vec<(BlockId, State)> {
 }
 
 /// Returns the facts on entry to each block, `None` for a block nothing reaches, or nothing if
-/// the function is too big to analyze.
-fn analyze(function: &Function) -> Option<Vec<Option<State>>> {
+/// the function is too big to analyze, learning calls from `callees`.
+fn analyze(function: &Function, callees: &Callees) -> Option<Vec<Option<State>>> {
     let count = function.blocks.len();
     let preds = predecessors(function);
     let mut entry: Vec<Option<State>> = vec![None; count];
     entry[0] = Some(State {
         frozen: Rc::new(frozen(function)),
+        callees: callees.clone(),
         ..State::default()
     });
     // the facts on each way from a block to another
@@ -1003,7 +1118,7 @@ pub(super) enum Question {
 /// instruction `at` of the block (at its end, past every instruction, for the block's length),
 /// all false if the function is too big to analyze.
 pub(super) fn answer(function: &Function, questions: &[(usize, usize, Question)]) -> Vec<bool> {
-    let Some(entry) = analyze(function) else {
+    let Some(entry) = analyze(function, &Callees::default()) else {
         return vec![false; questions.len()];
     };
     questions
@@ -1045,10 +1160,14 @@ enum Rewrite {
     Jump(BlockId, Vec<Inst>),
 }
 
-/// Removes every check the facts prove never fails, as the module describes, and returns whether
-/// it removed any.
-pub(super) fn remove_proven_checks(function: &mut Function, options: Options) -> bool {
-    let Some(entry) = analyze(function) else {
+/// Removes every check the facts prove never fails, learning calls from `callees`, as the module
+/// describes, and returns whether it removed any.
+pub(super) fn remove_proven_checks(
+    function: &mut Function,
+    options: Options,
+    callees: &Callees,
+) -> bool {
+    let Some(entry) = analyze(function, callees) else {
         return false;
     };
     let mut rewrites: Vec<(usize, Rewrite)> = Vec::new();
@@ -1205,6 +1324,186 @@ pub(super) fn remove_proven_checks(function: &mut Function, options: Options) ->
     changed
 }
 
+/// The preconditions of each function a call may prove, by label.
+pub(super) type Preconditions<'a> = HashMap<&'a str, (&'a [VReg], &'a [Precondition])>;
+
+/// Returns, for `function`, the calls whose facts prove every precondition `preconditions` gives
+/// their callee, by block and position, and the function's [`Summary`], from one analysis that
+/// learns calls from `callees`.
+///
+/// A precondition is proven at a call when its instructions, run with the call's arguments for
+/// the callee's parameters, compare as it asks on every way to the call: for `assert i <
+/// xs.len()`, a call `get(v0, v3)` inside `for` over `range(v0.len())` steps `len v0` and finds
+/// `v3 < len(v0)`.
+pub(super) fn contract(
+    function: &Function,
+    callees: &Callees,
+    preconditions: &Preconditions,
+) -> (Vec<(usize, usize)>, Option<Summary>) {
+    let Some(entry) = analyze(function, callees) else {
+        return (vec![], None);
+    };
+    let mut proven = Vec::new();
+    for (b, state) in entry.iter().enumerate() {
+        let Some(mut state) = state.clone() else {
+            continue;
+        };
+        for (i, inst) in function.blocks[b].insts.iter().enumerate() {
+            if let Inst::Call {
+                callee: Callee::User(label),
+                args,
+                ..
+            } = inst
+                && let Some(&(params, tests)) = preconditions.get(label.as_str())
+                && proves(&state, function.vreg_count, params, tests, args)
+            {
+                proven.push((b, i));
+            }
+            state.step(inst);
+        }
+    }
+    (proven, summarize(function, &entry))
+}
+
+/// Returns whether `state` proves each of `tests`, the preconditions of a function whose
+/// parameters are `params`, called with `args`, taking those it proved as known for the next.
+/// The callee's other vregs become ones past `vregs`, which the caller never uses.
+fn proves(
+    state: &State,
+    vregs: u32,
+    params: &[VReg],
+    tests: &[Precondition],
+    args: &[Operand],
+) -> bool {
+    if params.len() != args.len() {
+        return false;
+    }
+    let argument: HashMap<VReg, Operand> =
+        params.iter().copied().zip(args.iter().copied()).collect();
+    let reg = |VReg(r): VReg| VReg(vregs + r);
+    let operand = |o: Operand| match o {
+        Operand::Reg(r) => argument.get(&r).copied().unwrap_or(Operand::Reg(reg(r))),
+        o => o,
+    };
+    let mut state = state.clone();
+    for test in tests {
+        for inst in &test.insts {
+            state.step(&rename_inst(inst, &reg, &operand));
+        }
+        let (lhs, rhs) = (operand(test.lhs), operand(test.rhs));
+        if state.decides(test.cond, lhs, rhs) != Some(true) {
+            return false;
+        }
+        state.assume(test.cond, lhs, rhs);
+    }
+    true
+}
+
+/// Returns the [`Summary`] of `function` from the facts on `entry` to each block: what every
+/// reachable `ret` knows about the values it returns, the parameters the function never writes,
+/// and their lists' lengths. A function that never returns has none.
+fn summarize(function: &Function, entry: &[Option<State>]) -> Option<Summary> {
+    let frozen = frozen(function);
+    let params: Vec<(usize, VReg)> = function
+        .params
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, param)| frozen.contains(param))
+        .collect();
+    // the facts at each reachable `ret`, and the values it returns
+    let mut returns = Vec::new();
+    for (b, state) in entry.iter().enumerate() {
+        let (Some(state), Terminator::Return(values)) = (state, &function.blocks[b].term) else {
+            continue;
+        };
+        let mut state = state.clone();
+        for inst in &function.blocks[b].insts {
+            state.step(inst);
+        }
+        returns.push((state, values));
+    }
+    // the lengths of the parameters' lists any `ret` knows about, asked of every one
+    let lengths: BTreeSet<(usize, VReg, usize)> = returns
+        .iter()
+        .flat_map(|(state, _)| state.bounds.keys())
+        .flat_map(|&(x, y)| [x, y])
+        .filter_map(|t| match t {
+            Term::Len(list, width) => params
+                .iter()
+                .find(|(_, param)| *param == list)
+                .map(|&(i, _)| (i, list, width)),
+            _ => None,
+        })
+        .collect();
+    let mut joined: Option<HashMap<(Slot, Slot), i128>> = None;
+    let mut not_negative: Option<BTreeSet<usize>> = None;
+    for (state, values) in returns {
+        let mut slots: Vec<(Slot, Term, i128)> = vec![(Slot::Zero, Term::Zero, 0)];
+        for (j, &value) in values.iter().enumerate() {
+            let (t, k) = Term::of(value);
+            slots.push((Slot::Ret(j), t, k));
+        }
+        for &(i, param) in &params {
+            slots.push((Slot::Param(i), Term::Reg(param), 0));
+        }
+        for &(i, list, width) in &lengths {
+            slots.push((Slot::Len(i, width), Term::Len(list, width), 0));
+        }
+        slots.truncate(MAX_SLOTS);
+        let mut here = HashMap::new();
+        let mut consistent = true;
+        let terms: Vec<Term> = slots.iter().map(|&(_, t, _)| t).collect();
+        for &(x, tx, kx) in &slots {
+            let Some(distances) = state.distances(tx, &terms, false) else {
+                consistent = false;
+                break;
+            };
+            for &(y, ty, ky) in &slots {
+                let d = match tx == ty {
+                    true => Some(0),
+                    false => distances.iter().find(|(t, _)| *t == ty).map(|&(_, d)| d),
+                };
+                // x - y = tx + kx - (ty + ky)
+                if let Some(d) = d.map(|d| d + kx - ky)
+                    && x != y
+                    && useful(d)
+                {
+                    here.insert((x, y), d);
+                }
+            }
+        }
+        // a `ret` the facts rule out never runs
+        if !consistent {
+            continue;
+        }
+        joined = Some(match joined {
+            None => here,
+            Some(old) => old
+                .into_iter()
+                .filter_map(|(key, c)| here.get(&key).map(|&d| (key, c.max(d))))
+                .collect(),
+        });
+        let floats: BTreeSet<usize> = values
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| matches!(value, Operand::Reg(r) if state.not_negative.contains(r)))
+            .map(|(j, _)| j)
+            .collect();
+        not_negative = Some(match not_negative {
+            None => floats,
+            Some(old) => old.intersection(&floats).copied().collect(),
+        });
+    }
+    let mut bounds: Vec<(Slot, Slot, i128)> =
+        joined?.into_iter().map(|((x, y), c)| (x, y, c)).collect();
+    bounds.sort();
+    Some(Summary {
+        bounds,
+        not_negative: not_negative.unwrap_or_default().into_iter().collect(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1258,6 +1557,101 @@ mod tests {
             rhs: Operand::Reg(VReg(2)),
         });
         assert!(!state.holds(Term::Zero, r(3), 0), "{:?}", state.bounds);
+    }
+
+    #[test]
+    fn a_precondition_the_callers_proved_is_known_and_another_never_is_not() {
+        let never = |what| Inst::Never {
+            cond: Cond::Ge,
+            float: false,
+            lhs: Operand::Reg(VReg(1)),
+            rhs: Operand::Reg(VReg(2)),
+            what,
+        };
+        let mut state = State::default();
+        state.step(&never(PROVEN_BY_CALLERS));
+        assert!(state.holds(r(1), r(2), -1), "{:?}", state.bounds);
+        let mut state = State::default();
+        state.step(&never("facts"));
+        assert!(!state.holds(r(1), r(2), -1), "{:?}", state.bounds);
+    }
+
+    /// A state that knows `summary` for a function `f`.
+    fn knowing(summary: Summary) -> State {
+        State {
+            callees: Callees(Rc::new(HashMap::from([("f".to_string(), summary)]))),
+            ..State::default()
+        }
+    }
+
+    #[test]
+    fn a_call_learns_its_callees_summary_with_its_own_values() {
+        // f returns a value below its first parameter's length, and at least its second
+        let mut state = knowing(Summary {
+            bounds: vec![
+                (Slot::Ret(0), Slot::Len(0, 1), -1),
+                (Slot::Param(1), Slot::Ret(0), 0),
+            ],
+            not_negative: vec![],
+        });
+        state.step(&Inst::Call {
+            dsts: vec![VReg(5)],
+            callee: Callee::User("f".to_string()),
+            args: vec![Operand::Reg(VReg(0)), Operand::Imm(2)],
+        });
+        assert!(
+            state.holds(r(5), Term::Len(VReg(0), 1), -1),
+            "{:?}",
+            state.bounds
+        );
+        // 2 <= v5
+        assert!(state.holds(Term::Zero, r(5), -2), "{:?}", state.bounds);
+    }
+
+    #[test]
+    fn a_call_learns_nothing_of_an_argument_it_writes() {
+        let mut state = knowing(Summary {
+            bounds: vec![(Slot::Ret(0), Slot::Param(0), -1)],
+            not_negative: vec![],
+        });
+        state.step(&Inst::Call {
+            dsts: vec![VReg(1)],
+            callee: Callee::User("f".to_string()),
+            args: vec![Operand::Reg(VReg(1))],
+        });
+        assert!(state.bounds.is_empty(), "{:?}", state.bounds);
+    }
+
+    #[test]
+    fn a_summary_keeps_only_what_every_return_knows() {
+        let source = "fn f(xs: list[int], n: int) -> int:\n    if n < 0:\n        ret 0\n    \
+                      if n < xs.len():\n        ret n\n    ret xs.len()\n";
+        let module = crate::driver::parse_program(source).unwrap();
+        let analysis = crate::checker::TypeChecker::new().analyze(&module);
+        let program = crate::codegen::ir::lower::lower(&module, &analysis).unwrap();
+        let f = program
+            .functions
+            .iter()
+            .find(|f| f.name.as_deref() == Some("f"))
+            .unwrap();
+        let (_, summary) = contract(f, &Callees::default(), &Preconditions::new());
+        let bounds = summary.unwrap().bounds;
+        // every `ret` gives at least 0 and at most the length
+        assert!(
+            bounds.contains(&(Slot::Zero, Slot::Ret(0), 0)),
+            "{bounds:?}"
+        );
+        assert!(
+            bounds.contains(&(Slot::Ret(0), Slot::Len(0, 1), 0)),
+            "{bounds:?}"
+        );
+        // but only one gives `n` itself
+        assert!(
+            !bounds
+                .iter()
+                .any(|&(x, y, _)| (x, y) == (Slot::Ret(0), Slot::Param(1))),
+            "{bounds:?}"
+        );
     }
 
     #[test]

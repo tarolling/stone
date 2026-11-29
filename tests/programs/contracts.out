@@ -1,0 +1,20 @@
+get 0
+get 1
+get 2
+get 3
+get 4
+get 5
+108
+108
+81
+found 15 at 2
+no 7 in [4, 8, 15, 16, 23, 42]
+no 7
+halving 9
+23
+halving 40
+-1
+peek 0
+peek 1
+peek 2
+321

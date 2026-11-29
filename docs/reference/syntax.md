@@ -206,6 +206,33 @@ a function in the editor shows its preconditions with its signature, and `stone 
 about a call whose constant arguments break one (`warning[W0016]`), such as `take(xs, -1)` of a
 function that starts with `assert n >= 0`.
 
+A call whose own facts already prove a function's preconditions, such as `take(xs, i)` inside
+`for i in range(xs.len())`, skips them: it calls a copy of the function that checks none of them,
+and a call that cannot prove them checks them as before, so a failing one still fails at the
+assert, with the same calls shown.
+
+The asserts right before the `ret` a function's body ends with are its postconditions, what holds
+of what it returns:
+
+```stone
+fn find(xs: list[int], x: int) -> int:
+    i = 0
+    while i < xs.len() and xs[i] != x:
+        i += 1
+    assert i <= xs.len()
+    ret i
+
+xs = [3, 5, 8]
+j = find(xs, 5)
+if j < xs.len():
+    print(xs[j])
+```
+
+A postcondition is checked once, where it is written, and every caller then knows it, so after
+`j = find(xs, 5)`, `j < xs.len()` is all `xs[j]` needs. Callers also know what the compiler finds
+true of every `ret` without an assert, such as `j >= 0` here, and, once a call returns, that its
+preconditions held. Hovering a function shows its postconditions after its preconditions.
+
 A test block, `test "description":` plus a block, holds code that checks the code around it,
 usually with `assert`:
 

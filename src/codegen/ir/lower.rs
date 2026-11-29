@@ -37,7 +37,8 @@ use super::inline::retarget;
 use super::layout::{FlatLayout, Layouts};
 use super::{
     BinOp, Block, BlockId, Callee, Cond, DeviceKernel, Function, Inst, Kernel, Operand, Origin,
-    Program, RcKind, Rounding, Terminator, TrigFunc, VReg, leaf_name, variable_of,
+    Precondition, Program, RcKind, Rounding, Terminator, TrigFunc, VReg, leaf_name, proven_copy,
+    variable_of,
 };
 use crate::ast::{
     Arg, BoolOp, Constant, Expr, ExprKind, Keyword, MatchCase, Mod, Operator, Pattern,
@@ -132,6 +133,7 @@ pub fn lower_with(
         trait_values,
         type_patterns,
         constants,
+        preconditions,
         ..
     } = analysis;
     let layouts = Layouts::new(enums, structs, held_types);
@@ -243,6 +245,7 @@ pub fn lower_with(
         device_kernels: RefCell::new(Vec::new()),
         layouts,
         returns,
+        preconditions,
     };
 
     let mut functions = Vec::new();
@@ -404,6 +407,9 @@ pub fn lower_with(
         });
     }
 
+    // the copy that checks no precondition, made before anything moves the checks' blocks
+    let proven: Vec<Function> = functions.iter().filter_map(proven_copy).collect();
+    functions.extend(proven);
     let device_kernels = context.device_kernels.take();
     let tables = context.tables.take();
     Ok(Program {
@@ -793,6 +799,9 @@ struct Context<'a> {
     layouts: Layouts,
     /// The type each function returns, by its linked name.
     returns: HashMap<String, Type>,
+    /// The span of each test of the asserts a function starts with, by its linked name
+    /// (`Analysis::preconditions`), which lowering records for callers to prove.
+    preconditions: &'a HashMap<String, Vec<Span>>,
 }
 
 /// A copy of a function lowering makes: of a generic function for the types `instance` gives
@@ -962,6 +971,11 @@ struct Lowerer<'a> {
     /// The expression whose value becomes a trait value, by its span, while its own value is
     /// lowered, and that value's type, which the span has instead of the trait value's.
     uncoerced: Option<(Span, Type)>,
+    /// The vregs of the function's parameters, which a precondition may read.
+    params: Vec<VReg>,
+    /// The preconditions a caller may prove, as [`Lowerer::record_precondition`] found them, each
+    /// `check` the block as lowering numbers it until the layout.
+    preconditions: Vec<Precondition>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -1001,6 +1015,8 @@ impl<'a> Lowerer<'a> {
             print_depth: Operand::Imm(0),
             compare_depth: Operand::Imm(0),
             returns_self: false,
+            params: Vec::new(),
+            preconditions: Vec::new(),
         }
     }
 
@@ -1282,19 +1298,28 @@ impl<'a> Lowerer<'a> {
             self.counted_locals.push((reg, kind));
         }
 
+        self.params = params.clone();
         self.stmts(body)?;
         // falling off the end returns none, and main exits with 0
         if self.current.is_some() {
             self.leave(&[Operand::Imm(0)]);
         }
 
+        let blocks = self.layout();
+        // each check's block where the layout put it
+        let mut preconditions = std::mem::take(&mut self.preconditions);
+        for precondition in &mut preconditions {
+            let at = self.order.iter().position(|&id| id == precondition.check);
+            precondition.check = BlockId(at.ok_or("a precondition's block was never placed")?);
+        }
         Ok(Function {
             name: self.name.clone(),
             params,
-            blocks: self.layout(),
+            blocks,
             vreg_count: self.vreg_count,
             helper: false,
             inlined: Vec::new(),
+            preconditions,
         })
     }
 
@@ -1364,6 +1389,7 @@ impl<'a> Lowerer<'a> {
             vreg_count: self.vreg_count,
             helper: false,
             inlined: Vec::new(),
+            preconditions: Vec::new(),
         }
     }
 
@@ -1420,6 +1446,7 @@ impl<'a> Lowerer<'a> {
             vreg_count: self.vreg_count,
             helper: true,
             inlined: Vec::new(),
+            preconditions: Vec::new(),
         })
     }
 
@@ -1463,6 +1490,7 @@ impl<'a> Lowerer<'a> {
             vreg_count: self.vreg_count,
             helper: true,
             inlined: Vec::new(),
+            preconditions: Vec::new(),
         })
     }
 
@@ -1555,6 +1583,7 @@ impl<'a> Lowerer<'a> {
             vreg_count: self.vreg_count,
             helper: true,
             inlined: Vec::new(),
+            preconditions: Vec::new(),
         })
     }
 
@@ -1632,6 +1661,7 @@ impl<'a> Lowerer<'a> {
             vreg_count: self.vreg_count,
             helper: true,
             inlined: Vec::new(),
+            preconditions: Vec::new(),
         })
     }
 
@@ -1736,6 +1766,7 @@ impl<'a> Lowerer<'a> {
             vreg_count: self.vreg_count,
             helper: true,
             inlined: Vec::new(),
+            preconditions: Vec::new(),
         })
     }
 
@@ -6560,6 +6591,7 @@ impl<'a> Lowerer<'a> {
     /// each evaluated once, left first, as the interpreter's `assert` does.
     fn assert_stmt(&mut self, test: &Expr, msg: Option<&Expr>) -> Result<(), String> {
         let (pass, failed) = (self.new_block(), self.new_block());
+        let mark = self.precondition_mark(test);
         let compared = match &test.kind {
             ExprKind::Compare {
                 left,
@@ -6570,6 +6602,7 @@ impl<'a> Lowerer<'a> {
         };
         let Some((left, op, right)) = compared else {
             self.cond(test, pass, failed)?;
+            self.record_precondition(mark, failed);
             self.start(failed);
             if let Some(msg) = msg {
                 let text = self.expr(msg)?;
@@ -6602,6 +6635,7 @@ impl<'a> Lowerer<'a> {
                 otherwise: failed,
             });
             self.span = outer;
+            self.record_precondition(mark, failed);
             self.start(failed);
             self.fail_assertion(
                 test.span,
@@ -6657,6 +6691,80 @@ impl<'a> Lowerer<'a> {
         self.jump(pass);
         self.start(pass);
         Ok(())
+    }
+
+    /// Returns where the instructions of the assert of `test` start, its block and position, if
+    /// it is a precondition of this function that a caller may prove: one comparison of a
+    /// function's leading assert (`Analysis::preconditions`).
+    fn precondition_mark(&self, test: &Expr) -> Option<(BlockId, usize)> {
+        let base = self.base.as_ref()?;
+        let one = matches!(&test.kind, ExprKind::Compare { ops, .. } if ops.len() == 1);
+        let leading = self
+            .context
+            .preconditions
+            .get(base)
+            .is_some_and(|tests| tests.contains(&test.span));
+        let block = self.current?;
+        (one && leading).then(|| (block, self.blocks[block.0].insts.len()))
+    }
+
+    /// Records the precondition whose instructions start at `mark`, if the block it started in
+    /// ends by going to `failed` when the comparison of two ints fails, and every instruction
+    /// since computes from parameters, constants, and lengths alone, so that a caller can compute
+    /// the same with its arguments.
+    ///
+    /// For example, `assert n <= xs.len()` records `v2 = len v0` and `le v1, v2`.
+    fn record_precondition(&mut self, mark: Option<(BlockId, usize)>, failed: BlockId) {
+        let Some((block, start)) = mark else {
+            return;
+        };
+        let pending = &self.blocks[block.0];
+        let Some(Terminator::CmpBranch {
+            cond,
+            float: false,
+            lhs,
+            rhs,
+            otherwise,
+            ..
+        }) = pending.term
+        else {
+            return;
+        };
+        if otherwise != failed {
+            return;
+        }
+        let insts = pending.insts[start..].to_vec();
+        // what a caller can know: the arguments, and what earlier preconditions computed
+        let mut known: HashSet<VReg> = self.params.iter().copied().collect();
+        for precondition in &self.preconditions {
+            known.extend(precondition.insts.iter().flat_map(Inst::defs));
+        }
+        for inst in &insts {
+            let pure = super::opt::is_arithmetic(inst)
+                || matches!(inst, Inst::Copy { .. } | Inst::ListLen { .. });
+            let defs = inst.defs();
+            if !pure
+                || !inst.uses().iter().all(|reg| known.contains(reg))
+                || defs.iter().any(|reg| self.params.contains(reg))
+            {
+                return;
+            }
+            known.extend(defs);
+        }
+        let reads = |operand: Operand| match operand {
+            Operand::Reg(reg) => known.contains(&reg),
+            Operand::Imm(_) => true,
+        };
+        if !reads(lhs) || !reads(rhs) {
+            return;
+        }
+        self.preconditions.push(Precondition {
+            insts,
+            cond,
+            lhs,
+            rhs,
+            check: block,
+        });
     }
 
     /// Stops the program at `span` with [`ASSERTION_FAILED`], then `: ` and `first`'s values as
@@ -8686,6 +8794,7 @@ impl<'a> Lowerer<'a> {
             vreg_count: self.vreg_count,
             helper: true,
             inlined: Vec::new(),
+            preconditions: Vec::new(),
         })
     }
 
@@ -8735,6 +8844,7 @@ impl<'a> Lowerer<'a> {
                 vreg_count: self.vreg_count,
                 helper: true,
                 inlined: Vec::new(),
+                preconditions: Vec::new(),
             });
         };
         let label = match copy.is_empty() {
@@ -8818,6 +8928,7 @@ impl<'a> Lowerer<'a> {
             vreg_count: self.vreg_count,
             helper: true,
             inlined: Vec::new(),
+            preconditions: Vec::new(),
         })
     }
 
@@ -8885,6 +8996,7 @@ impl<'a> Lowerer<'a> {
             vreg_count: self.vreg_count,
             helper: true,
             inlined: Vec::new(),
+            preconditions: Vec::new(),
         })
     }
 

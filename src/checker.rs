@@ -896,6 +896,19 @@ pub struct Reference {
     pub symbol: usize,
 }
 
+/// What a function promises of what it returns, as written: the tests of the asserts right
+/// before the `ret` its body ends with ([`crate::ast::postconditions`]), that `ret`'s span, and
+/// whether other statements come between them and the function's preconditions.
+///
+/// For example, `fn half(n: int) -> int:` with `assert n >= 0`, `m = n / 2`, `assert m <= n`,
+/// and `ret m` has `m <= n`, `ret m`, and statements between.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Postconditions {
+    pub tests: Vec<Span>,
+    pub ret: Span,
+    pub between: bool,
+}
+
 /// Everything the checker learned about a module.
 #[derive(Debug, Default)]
 pub struct Analysis {
@@ -912,6 +925,9 @@ pub struct Analysis {
     /// ([`crate::ast::preconditions`]), by the function's linked name, for each function that has
     /// any. For example, `fn root(n: int) -> int:` followed by `assert n >= 0` has `n >= 0`'s.
     pub preconditions: HashMap<String, Vec<Span>>,
+    /// The postconditions of each function that has any, by its linked name (see
+    /// [`Postconditions`]).
+    pub postconditions: HashMap<String, Postconditions>,
     /// The variants of every enum the program defines.
     pub enums: Enums,
     /// The fields of every struct the program defines.
@@ -1685,6 +1701,8 @@ struct Inference {
     function_spans: HashMap<String, Span>,
     /// The span of each precondition's test, by function (see [`Analysis::preconditions`]).
     preconditions: HashMap<String, Vec<Span>>,
+    /// Each function's postconditions (see [`Analysis::postconditions`]).
+    postconditions: HashMap<String, Postconditions>,
     /// The span of the call an expression statement makes, if it is one, which is the only place
     /// a method that changes its receiver may be called.
     statement_call: Option<Span>,
@@ -5912,6 +5930,20 @@ impl Inference {
             .iter()
             .map(|test| test.span)
             .collect();
+        let posts = crate::ast::postconditions(body);
+        if !posts.is_empty() && !is_lambda(name) {
+            let between = body.len() > tests.len() + posts.len() + 1;
+            let ret = body.last().map_or(Span::default(), |stmt| stmt.span);
+            let tests = posts.iter().map(|test| test.span).collect();
+            self.postconditions.insert(
+                name.to_string(),
+                Postconditions {
+                    tests,
+                    ret,
+                    between,
+                },
+            );
+        }
         if !tests.is_empty() && !is_lambda(name) {
             self.preconditions.insert(name.to_string(), tests);
         }
@@ -11687,6 +11719,7 @@ impl Inference {
         analysis.references.dedup();
         analysis.functions = self.function_spans;
         analysis.preconditions = self.preconditions;
+        analysis.postconditions = self.postconditions;
         analysis.methods = self.methods;
         self.diagnostics
             .sort_by_key(|d| (d.span.file, d.span.start));

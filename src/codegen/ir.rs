@@ -933,6 +933,77 @@ pub struct Function {
     /// The calls inlining replaced with copies of what they called, which [`Origin::inlined`]
     /// indexes.
     pub inlined: Vec<InlinedCall>,
+    /// The preconditions a caller may prove instead (see [`Precondition`]), in the order the
+    /// function checks them, leaving out those it cannot.
+    pub preconditions: Vec<Precondition>,
+}
+
+/// What a function's leading `assert` asks of its parameters, as instructions a caller can
+/// follow with its own arguments: `insts` compute both sides from [`Function::params`], and the
+/// assert holds when `lhs` compares with `rhs` as `cond`, as ints. A call whose facts prove every
+/// one of a function's preconditions calls [`proven_label`]'s copy, which checks none of them.
+///
+/// For example, `assert n <= xs.len()` in `fn take(xs: list[int], n: int)` is `v2 = len v0`,
+/// then `le v1, v2`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Precondition {
+    pub insts: Vec<Inst>,
+    pub cond: Cond,
+    pub lhs: Operand,
+    pub rhs: Operand,
+    /// The block that ends in the check, as lowering laid the function out, which only the copy
+    /// that lowering makes right then reads.
+    pub check: BlockId,
+}
+
+/// What a [`Inst::Never`] that stands for a precondition every caller proved says it is about,
+/// which the facts learn from, unlike the others (see [`Precondition`]).
+pub const PROVEN_BY_CALLERS: &str = "callers";
+
+/// Returns the label of the copy of the function labeled `label` that checks none of its
+/// preconditions, which only a call that proves them all calls. The last segment starts with a
+/// digit, as no type in a label and no stone name does.
+///
+/// For example, `take`'s copy is `take..0proven`.
+pub fn proven_label(label: &str) -> String {
+    format!("{label}..0proven")
+}
+
+/// Returns the copy of `function` that [`proven_label`] names, if it has any preconditions:
+/// each check's block goes straight on, after an [`Inst::Never`] of [`PROVEN_BY_CALLERS`] that
+/// tells the optimizer the precondition holds there and, in a build that verifies facts, still
+/// stops the program if it does not.
+pub fn proven_copy(function: &Function) -> Option<Function> {
+    let name = function.name.as_ref()?;
+    if function.preconditions.is_empty() {
+        return None;
+    }
+    let mut copy = function.clone();
+    copy.name = Some(proven_label(name));
+    for precondition in &function.preconditions {
+        let block = copy.blocks.get_mut(precondition.check.0)?;
+        let Terminator::CmpBranch {
+            cond,
+            float: false,
+            lhs,
+            rhs,
+            then,
+            ..
+        } = block.term
+        else {
+            return None;
+        };
+        block.insts.push(Inst::Never {
+            cond: cond.negate(),
+            float: false,
+            lhs,
+            rhs,
+            what: PROVEN_BY_CALLERS,
+        });
+        block.spans.push(block.term_span);
+        block.term = Terminator::Jump(then);
+    }
+    Some(copy)
 }
 
 /// A return a function can take before making its frame, which [`Function::early_return`]

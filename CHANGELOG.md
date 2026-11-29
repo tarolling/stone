@@ -27,6 +27,16 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
   hovering the function, and a new lint, `broken_precondition` (`W0016`), warns about a call
   whose constant arguments always fail one, such as `average(10, 0)` of a function that starts
   with `assert count > 0`.
+- A call whose facts prove its callee's preconditions, as `get(xs, i)` inside
+  `for i in range(xs.len())` of a `get` that starts with `assert i < xs.len()`, calls a copy of
+  the callee that checks none of them; a call that cannot still checks them, and fails exactly
+  as before.
+- The asserts right before a function's last `ret` are its postconditions: checked once there,
+  and known to every caller, along with whatever the compiler proves of every `ret` on its own,
+  so after `j = find(xs, x)` of a `find` that returns from 0 to `xs.len()`, `xs[j]` under
+  `if j < xs.len():` needs no index check. The editor shows them when hovering the function.
+- Printing no longer makes the compiler forget the lengths of lists, so a loop that prints
+  keeps the index checks its bounds prove away.
 
 ## [0.4.7] - 2026-11-19
 

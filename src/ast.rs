@@ -383,6 +383,41 @@ pub fn preconditions(body: &[Stmt]) -> Vec<&Expr> {
         .collect()
 }
 
+/// Returns the tests of the `assert` statements right before the `ret` a function's body ends
+/// with, which are its postconditions: what holds of what it returns. An assert the function
+/// starts with is a precondition instead.
+///
+/// For example, the body of
+///
+/// ```text
+/// fn double(n: int) -> int:
+///     assert n >= 0
+///     m = n * 2
+///     assert m >= n
+///     ret m
+/// ```
+///
+/// gives `m >= n`.
+pub fn postconditions(body: &[Stmt]) -> Vec<&Expr> {
+    let Some((last, before)) = body.split_last() else {
+        return vec![];
+    };
+    if !matches!(last.kind, StmtKind::Return { .. }) {
+        return vec![];
+    }
+    let leading = preconditions(body).len().min(before.len());
+    let mut tests: Vec<&Expr> = before[leading..]
+        .iter()
+        .rev()
+        .map_while(|stmt| match &stmt.kind {
+            StmtKind::Assert { test, .. } => Some(&**test),
+            _ => None,
+        })
+        .collect();
+    tests.reverse();
+    tests
+}
+
 /// Returns the name of the function linking makes of the lambda at `span`, such as
 /// `lambda.2.14` for one starting at line 2, column 14, which no written name can be.
 pub fn lambda_name(span: Span) -> String {
@@ -1213,7 +1248,7 @@ impl Display for TypeExpr {
 mod tests {
     use super::*;
     use crate::driver::parse_program;
-    use crate::span::FileId;
+    use crate::span::{FileId, Pos};
 
     /// Returns the statements of `source`, which must parse, without the prelude's.
     fn body(source: &str) -> Vec<Stmt> {
@@ -1221,6 +1256,32 @@ mod tests {
         body.into_iter()
             .filter(|stmt| stmt.span.file != FileId::PRELUDE)
             .collect()
+    }
+
+    #[test]
+    fn postconditions_are_the_asserts_right_before_the_last_ret() {
+        let body = body(
+            "fn f(n: int) -> int:\n    assert n >= 0\n    m = n * 2\n    assert m >= n\n    \
+             assert m >= 0, \"never\"\n    ret m\n\
+             fn g(n: int) -> int:\n    assert n >= 0\n    ret n\n\
+             fn h(n: int) -> int:\n    assert n >= 0\n    if n > 1:\n        ret 1\n    \
+             assert n < 2\n    print(n)\n    ret n\n",
+        );
+        let posts: Vec<Vec<Pos>> = body
+            .iter()
+            .map(|stmt| match &stmt.kind {
+                StmtKind::FunctionDef { body, .. } => postconditions(body)
+                    .iter()
+                    .map(|test| test.span.start)
+                    .collect(),
+                _ => panic!("only functions"),
+            })
+            .collect();
+        // `g`'s assert is a precondition, and `h`'s is not right before its `ret`
+        assert_eq!(
+            posts,
+            [vec![Pos::new(4, 12), Pos::new(5, 12)], vec![], vec![]]
+        );
     }
 
     #[test]

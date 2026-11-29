@@ -1,0 +1,21 @@
+// a call that cannot prove what its callee asserts first still checks it where it is written
+
+fn get(xs: list[int], i: int) -> int:
+    assert i >= 0
+    assert i < xs.len()
+    print("reading {i}")
+    ret xs[i]
+
+fn total(xs: list[int]) -> int:
+    s = 0
+    for i in range(xs.len()):
+        s += get(xs, i)
+    ret s
+
+fn pick(xs: list[int], i: int) -> int:
+    ret get(xs, i)
+
+xs = [1, 2, 3]
+print(total(xs))
+print(pick(xs, 3))
+print("never")

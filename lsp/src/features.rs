@@ -985,10 +985,27 @@ fn hover_at(doc: &Document, position: Position) -> Option<Hover> {
             ),
             _ => None,
         };
-        let tests = function.and_then(|f| doc.analysis.preconditions.get(&f));
+        let tests = function
+            .as_ref()
+            .and_then(|f| doc.analysis.preconditions.get(f));
         for test in tests.into_iter().flatten() {
             if let Some(text) = doc.sources.text(*test) {
                 code.push_str(&format!("\n    assert {text}"));
+            }
+        }
+        // and the asserts right before its last `ret`, its postconditions, with that `ret`
+        if let Some(posts) = function.and_then(|f| doc.analysis.postconditions.get(&f)) {
+            if posts.between {
+                code.push_str("\n    ...");
+            }
+            for test in posts.tests.iter().chain([&posts.ret]) {
+                let Some(text) = doc.sources.text(*test) else {
+                    continue;
+                };
+                match test == &posts.ret {
+                    true => code.push_str(&format!("\n    {text}")),
+                    false => code.push_str(&format!("\n    assert {text}")),
+                }
             }
         }
         return Some(Hover {

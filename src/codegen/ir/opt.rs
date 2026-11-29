@@ -44,6 +44,11 @@
 //!     the loop reads and writes without moving its elements has its elements' address loaded
 //!     once on the way in (see [`hoist_data`]).
 //!
+//! Functions are optimized callees first, so each call learns what its callee promises when it
+//! returns (see [`facts::Summary`]), and a call that proves its callee's preconditions then calls
+//! the copy that checks none of them ([`super::proven_copy`]). A copy nothing calls, and a function
+//! all of whose calls went to its copy, go once every function is done.
+//!
 //! Blocks a pass adds go right before their loop (see [`place_before`]), so values the loop
 //! shares with them do not live across the rest of the function.
 //!
@@ -73,9 +78,11 @@ mod rows;
 
 use super::inline::{rename_inst, retarget};
 use super::{
-    BinOp, Block, BlockId, Cond, Function, Inst, Operand, Program, Rounding, Terminator, VReg,
+    BinOp, Block, BlockId, Callee, Cond, Function, Inst, Operand, PROVEN_BY_CALLERS, Program,
+    Rounding, Terminator, VReg, proven_label,
 };
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 /// What [`optimize_with`] does beyond optimizing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -103,7 +110,175 @@ pub fn optimize(program: &mut Program) {
 
 /// Runs every optimization over each function of `program`, as `options` asks.
 pub fn optimize_with(program: &mut Program, options: Options) {
-    for function in &mut program.functions {
+    // what a call may prove instead of its callee, for each function that has a copy without
+    // its checks
+    let labels: HashSet<String> = program
+        .functions
+        .iter()
+        .filter_map(|function| function.name.clone())
+        .collect();
+    let preconditions: HashMap<String, (Vec<VReg>, Vec<super::Precondition>)> = program
+        .functions
+        .iter()
+        .filter(|function| !function.preconditions.is_empty())
+        .filter_map(|function| {
+            let name = function.name.clone()?;
+            labels.contains(&proven_label(&name)).then(|| {
+                (
+                    name,
+                    (function.params.clone(), function.preconditions.clone()),
+                )
+            })
+        })
+        .collect();
+    let preconditions: facts::Preconditions = preconditions
+        .iter()
+        .map(|(name, (params, tests))| (name.as_str(), (params.as_slice(), tests.as_slice())))
+        .collect();
+    let mut summaries = Rc::new(facts::Summaries::new());
+    let mut retargeted = HashSet::new();
+    for index in callees_first(program) {
+        let function = &mut program.functions[index];
+        optimize_function(function, options, &facts::Callees(Rc::clone(&summaries)));
+        let (proven, summary) = facts::contract(
+            function,
+            &facts::Callees(Rc::clone(&summaries)),
+            &preconditions,
+        );
+        for (b, i) in proven {
+            if let Inst::Call {
+                callee: Callee::User(label),
+                ..
+            } = &mut function.blocks[b].insts[i]
+            {
+                retargeted.insert(label.clone());
+                *label = proven_label(label);
+            }
+        }
+        if let (Some(name), Some(summary)) = (&function.name, summary) {
+            Rc::make_mut(&mut summaries).insert(name.clone(), summary);
+        }
+        if options.verify {
+            never_counted_from_end(function);
+            expand_never(function);
+        } else {
+            drop_never(function);
+        }
+    }
+    remove_uncalled(program, &retargeted);
+}
+
+/// Returns the positions of `program`'s functions in an order where each comes after the
+/// functions it calls, but for calls that go around a cycle, which come first at random.
+///
+/// For example, if `main` calls `f` and `f` calls `g`, the order is `g`, `f`, `main`.
+fn callees_first(program: &Program) -> Vec<usize> {
+    let position: HashMap<&str, usize> = program
+        .functions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, function)| Some((function.name.as_deref()?, i)))
+        .collect();
+    let calls = |function: &Function| -> Vec<usize> {
+        function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.insts)
+            .filter_map(|inst| match inst {
+                Inst::Call {
+                    callee: Callee::User(label),
+                    ..
+                } => position.get(label.as_str()).copied(),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut order = Vec::with_capacity(program.functions.len());
+    let mut seen = vec![false; program.functions.len()];
+    for root in 0..program.functions.len() {
+        if seen[root] {
+            continue;
+        }
+        seen[root] = true;
+        // each function on the way down, with the calls of it still to follow
+        let mut stack = vec![(root, calls(&program.functions[root]), 0)];
+        while let Some((at, callees, next)) = stack.last_mut() {
+            if let Some(&callee) = callees.get(*next) {
+                *next += 1;
+                if !seen[callee] {
+                    seen[callee] = true;
+                    let more = calls(&program.functions[callee]);
+                    stack.push((callee, more, 0));
+                }
+                continue;
+            }
+            order.push(*at);
+            stack.pop();
+        }
+    }
+    order
+}
+
+/// Removes every copy that checks no precondition that no call calls, and every function of
+/// `retargeted` that nothing calls or names any more since its calls went to its copy.
+fn remove_uncalled(program: &mut Program, retargeted: &HashSet<String>) {
+    let mut named: HashSet<String> = HashSet::new();
+    for inst in program
+        .functions
+        .iter()
+        .flat_map(|function| &function.blocks)
+        .flat_map(|block| &block.insts)
+    {
+        match inst {
+            Inst::Call {
+                callee: Callee::User(label),
+                ..
+            } => {
+                named.insert(label.clone());
+            }
+            Inst::Call {
+                callee: Callee::Helper(label),
+                ..
+            }
+            | Inst::FunctionAddress { label, .. }
+            | Inst::FunctionStatic { label, .. } => {
+                let label = label
+                    .strip_prefix(crate::codegen::context::FUNCTION_PREFIX)
+                    .unwrap_or(label);
+                named.insert(label.to_string());
+            }
+            _ => {}
+        }
+    }
+    let suffix = proven_label("");
+    program.functions.retain(|function| {
+        let Some(name) = &function.name else {
+            return true;
+        };
+        let removable = name.ends_with(&suffix) || retargeted.contains(name);
+        !removable || named.contains(name)
+    });
+}
+
+/// Removes every [`Inst::Never`] that stands for a precondition the callers proved, which a
+/// build that does not verify facts keeps no trace of.
+fn drop_never(function: &mut Function) {
+    for block in &mut function.blocks {
+        let mut at = 0;
+        while at < block.insts.len() {
+            if matches!(block.insts[at], Inst::Never { what, .. } if what == PROVEN_BY_CALLERS) {
+                block.insts.remove(at);
+                block.spans.remove(at);
+            } else {
+                at += 1;
+            }
+        }
+    }
+}
+
+/// Runs every pass over `function`, whose calls learn from `callees` what their callees promise.
+fn optimize_function(function: &mut Function, options: Options, callees: &facts::Callees) {
+    {
         while forward_copies(function) {}
         while fold::fold_constants(function) | cfg::simplify_cfg(function) {}
         test_remainders(function);
@@ -120,7 +295,7 @@ pub fn optimize_with(program: &mut Program, options: Options) {
             | cfg::simplify_cfg(function)
         {}
         while rows::guard_rows(function) {}
-        if facts::remove_proven_checks(function, options) {
+        if facts::remove_proven_checks(function, options, callees) {
             while cfg::simplify_cfg(function) | dead::remove_dead(function) {}
         }
         while ranges::remove_range_checks(function, options) {}
@@ -129,10 +304,6 @@ pub fn optimize_with(program: &mut Program, options: Options) {
         rotate_loops(function);
         hoist_data(function);
         expand_rows(function);
-        if options.verify {
-            never_counted_from_end(function);
-            expand_never(function);
-        }
     }
 }
 
@@ -937,7 +1108,7 @@ fn fold_offsets(function: &mut Function) {
 ///
 /// For example, `v2 = mul v0, v1` and `v2 = div v0, 8` qualify, but `v2 = div v0, v1` may divide
 /// by zero and `v2 = len v0` reads memory, so neither does.
-fn is_arithmetic(inst: &Inst) -> bool {
+pub(in crate::codegen::ir) fn is_arithmetic(inst: &Inst) -> bool {
     match inst {
         Inst::Binary { op, rhs, .. } => match op {
             // a shift's count was checked before it, and any count gives some result
@@ -2681,5 +2852,137 @@ mod tests {
             assert_eq!(kept, params.starts_with('x'), "{body}: {text}");
             assert!(!text.contains("math domain error"), "{body}: {text}");
         }
+    }
+
+    /// Parses, checks, lowers, and optimizes `source` as [`optimized_with`] does, returning
+    /// every function by label, `main` as `main`.
+    fn optimized_program(source: &str, options: Options) -> HashMap<String, Function> {
+        let module = parse_program(source).unwrap();
+        let analysis = TypeChecker::new().analyze(&module);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}",
+            analysis.diagnostics
+        );
+        let mut program = lower(&module, &analysis).unwrap();
+        optimize_with(&mut program, options);
+        program
+            .functions
+            .into_iter()
+            .map(|f| (f.name.clone().unwrap_or_else(|| "main".to_string()), f))
+            .collect()
+    }
+
+    /// Returns the labels of the stone functions `function` calls.
+    fn called(function: &Function) -> Vec<String> {
+        function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.insts)
+            .filter_map(|inst| match inst {
+                Inst::Call {
+                    callee: Callee::User(label),
+                    ..
+                } => Some(label.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A function that checks its index, and prints, so that it is not inlined.
+    const GET: &str = "fn get(xs: list[int], i: int) -> int:\n    assert i >= 0\n    \
+                       assert i < xs.len()\n    x = xs[i]\n    print(x)\n    ret x\n";
+
+    #[test]
+    fn a_call_that_proves_the_preconditions_calls_the_copy_without_checks() {
+        let source = format!(
+            "{GET}fn total(xs: list[int]) -> int:\n    s = 0\n    \
+             for i in range(xs.len()):\n        s += get(xs, i)\n    ret s\n\
+             print(total([1, 2, 3]))\n"
+        );
+        let functions = optimized_program(&source, Options::default());
+        assert_eq!(called(&functions["total"]), ["get..0proven"]);
+        let copy = functions["get..0proven"].to_string();
+        assert!(!copy.contains(crate::stdlib::ASSERTION_FAILED), "{copy}");
+        assert!(!copy.contains("never_"), "{copy}");
+        // its index is proven by what the callers proved, and nothing else calls the original
+        assert_eq!(
+            count(&functions["get..0proven"], is_checked_read).1,
+            0,
+            "{copy}"
+        );
+        assert!(!functions.contains_key("get"));
+    }
+
+    #[test]
+    fn a_call_that_cannot_prove_the_preconditions_keeps_the_checks() {
+        let source = format!(
+            "{GET}fn pick(xs: list[int], i: int) -> int:\n    ret get(xs, i)\n\
+             print(pick([1, 2, 3], 1))\n"
+        );
+        let functions = optimized_program(&source, Options::default());
+        assert_eq!(called(&functions["pick"]), ["get"]);
+        assert!(!functions.contains_key("get..0proven"));
+        assert!(
+            functions["get"]
+                .to_string()
+                .contains(crate::stdlib::ASSERTION_FAILED)
+        );
+    }
+
+    #[test]
+    fn a_recursive_call_its_own_test_proves_calls_the_copy() {
+        let source = "fn sum_from(xs: list[int], i: int) -> int:\n    assert i >= 0\n    \
+                      assert i <= xs.len()\n    if i >= xs.len():\n        ret 0\n    \
+                      ret xs[i] + sum_from(xs, i + 1)\n\
+                      fn start(xs: list[int], i: int) -> int:\n    ret sum_from(xs, i)\n\
+                      print(start([1, 2, 3], 0))\n";
+        let functions = optimized_program(source, Options::default());
+        assert_eq!(called(&functions["start"]), ["sum_from"]);
+        assert_eq!(called(&functions["sum_from"]), ["sum_from..0proven"]);
+        assert_eq!(
+            called(&functions["sum_from..0proven"]),
+            ["sum_from..0proven"]
+        );
+    }
+
+    #[test]
+    fn verifying_keeps_each_precondition_the_callers_proved_as_a_compiler_bug() {
+        let source = format!(
+            "{GET}fn total(xs: list[int]) -> int:\n    s = 0\n    \
+             for i in range(xs.len()):\n        s += get(xs, i)\n    ret s\n\
+             print(total([1, 2, 3]))\n"
+        );
+        let functions = optimized_program(&source, Options { verify: true });
+        let copy = functions["get..0proven"].to_string();
+        assert!(
+            copy.contains("compiler bug: callers removed a check that fails"),
+            "{copy}"
+        );
+    }
+
+    #[test]
+    fn what_a_function_returns_is_known_to_its_callers() {
+        let source = "fn find(xs: list[int], x: int) -> int:\n    i = 0\n    \
+                      while i < xs.len():\n        if xs[i] == x:\n            ret i\n        \
+                      i += 1\n    print(i)\n    ret i\n\
+                      fn show(xs: list[int]) -> int:\n    j = find(xs, 3)\n    \
+                      if j < xs.len():\n        ret xs[j]\n    ret -1\n\
+                      print(show([1, 3]))\n";
+        let functions = optimized_program(source, Options::default());
+        let show = &functions["show"];
+        assert_eq!(count(show, is_checked_read), (0, 0), "{show}");
+    }
+
+    #[test]
+    fn an_assert_before_ret_is_known_to_callers() {
+        let source = "fn half(n: int) -> int:\n    m = n / 2\n    print(m)\n    \
+                      assert m >= 0\n    ret m\n\
+                      fn show(xs: list[int], n: int) -> int:\n    k = half(n)\n    \
+                      if k < xs.len():\n        ret xs[k]\n    ret -1\n\
+                      print(show([1, 3], 2))\n";
+        let functions = optimized_program(source, Options::default());
+        let show = &functions["show"];
+        assert_eq!(count(show, is_checked_read), (0, 0), "{show}");
     }
 }

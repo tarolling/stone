@@ -340,8 +340,11 @@ the fuzzer run that way. A programmer can add facts too, with no new syntax: an 
 check like any other, so what it tests holds after it, and the asserts a function starts with
 are its contract. `assert a.len() == b.len()` before a loop over `a` proves every `b[i]` in it,
 an assert the facts already prove costs nothing, and `stone check` warns about a call whose
-constant arguments always break one, so stone needs no `requires` keyword. `STONE_STATS` counts the checks, counting, and allocation a program still
-does, so each step shows what it removed. A list the function never changes cannot change
+constant arguments always break one, so stone needs no `requires` keyword. Facts cross calls
+both ways: a call whose facts prove its callee's preconditions calls a copy that checks none of
+them, and what holds at every `ret` of a function, the asserts right before its last `ret`
+included, holds after each call of it, so stone needs no `ensures` either. `STONE_STATS` counts
+the checks, counting, and allocation a program still does, so each step shows what it removed. A list the function never changes cannot change
 while it runs, rows included, so a loop nest over the rows of a list of lists (`matmul`) tests
 their lengths once before it and runs a copy with no checks. The same facts, with products of an
 index and an element's width, prove that two elements never share a slot (in

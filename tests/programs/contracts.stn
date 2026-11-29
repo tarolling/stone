@@ -1,0 +1,81 @@
+// a call whose facts prove the asserts its callee starts with calls a copy of the callee that
+// checks none of them, and what every `ret` of a function proves, an assert before it included,
+// its callers know
+
+// each function below calls this one, so none is copied into its callers
+fn note(text: str):
+    print(text)
+
+fn get(xs: list[int], i: int) -> int:
+    assert i >= 0
+    assert i < xs.len()
+    x = xs[i]
+    note("get {i}")
+    ret x
+
+fn total(xs: list[int]) -> int:
+    s = 0
+    for i in range(xs.len()):
+        s += get(xs, i)
+    ret s
+
+fn sum_from(xs: list[int], i: int) -> int:
+    assert i >= 0
+    assert i <= xs.len()
+    if i >= xs.len():
+        ret 0
+    ret xs[i] + sum_from(xs, i + 1)
+
+fn find(xs: list[int], x: int) -> int:
+    i = 0
+    while i < xs.len():
+        if xs[i] == x:
+            ret i
+        i += 1
+    note("no {x} in {xs}")
+    ret i
+
+fn show(xs: list[int], x: int) -> str:
+    j = find(xs, x)
+    if j < xs.len():
+        ret "found {xs[j]} at {j}"
+    ret "no {x}"
+
+fn half(n: int) -> int:
+    assert n >= 0
+    note("halving {n}")
+    m = n / 2
+    assert m <= n
+    ret m
+
+fn halves(xs: list[int], n: int) -> int:
+    k = half(n)
+    if k < xs.len():
+        ret xs[k]
+    ret -1
+
+struct Stack:
+    items: list[int]
+
+impl Stack:
+    fn peek(self, depth: int) -> int:
+        assert depth >= 0
+        assert depth < self.items.len()
+        note("peek {depth}")
+        ret self.items[self.items.len() - 1 - depth]
+
+fn peek_all(s: Stack) -> int:
+    t = 0
+    for d in range(s.items.len()):
+        t = t * 10 + s.peek(d)
+    ret t
+
+xs = [4, 8, 15, 16, 23, 42]
+print(total(xs))
+print(sum_from(xs, 0))
+print(sum_from(xs, 3))
+print(show(xs, 15))
+print(show(xs, 7))
+print(halves(xs, 9))
+print(halves(xs, 40))
+print(peek_all(Stack(items=[1, 2, 3])))

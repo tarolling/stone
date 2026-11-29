@@ -115,10 +115,11 @@ fn hover_shows_the_asserts_a_function_starts_with() {
          assert n <= xs.len(), \"too few\"\n    print(n)\n    assert n > 1\n    ret xs[n]\n\
          b = Box(w=1).grow(2)\nprint(take([1, 2], 1), b.w)\n",
     );
+    // and the asserts right before its last `ret`, its postconditions
     assert_eq!(
         hover_text(&doc, at(14, 7)).unwrap(),
         "```stone\nfn take(xs: list[int], n: int) -> int\n    assert n >= 0\n    \
-         assert n <= xs.len()\n```"
+         assert n <= xs.len()\n    ...\n    assert n > 1\n    ret xs[n]\n```"
     );
     assert_eq!(
         hover_text(&doc, at(13, 14)).unwrap(),

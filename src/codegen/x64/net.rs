@@ -24,7 +24,7 @@ use crate::codegen::context::{
 use crate::stdlib::net::{LOOKUP_SIZE, MAX_REPLY, READ_SIZE};
 
 use super::fs::{EINTR, close, routine_end, routine_start};
-use super::system::{Sys, system_call};
+use super::system::{Sys, system_call, wait_begin, wait_end};
 use crate::codegen::Os;
 
 /// The tag of a socket, which no enum's variant has, since tags count up from 0.
@@ -228,6 +228,12 @@ fn syscall(r#gen: &mut dyn AssemblyGenerator, label: &str, call: Sys, setup: &[&
     r#gen.emit(&format!("\tje\t{label}"));
 }
 
+/// Linux's `sendmsg`, which sends a descriptor along.
+const SENDMSG: i64 = 46;
+
+/// Linux's `recvmsg`, which reads a socket and any descriptor sent along.
+const RECVMSG: i64 = 47;
+
 /// Emits the Linux system call `number` as [`syscall`] does, for the calls only Linux makes:
 /// those of shared memory and descriptors sent over Unix sockets, which `gui` reaches only on
 /// Linux.
@@ -236,8 +242,16 @@ fn linux_syscall(r#gen: &mut dyn AssemblyGenerator, label: &str, number: i64, se
     for line in setup {
         r#gen.emit(&format!("\t{line}"));
     }
+    // sendmsg and recvmsg may wait for the other end
+    let waits = matches!(number, SENDMSG | RECVMSG);
+    if waits {
+        wait_begin(r#gen);
+    }
     r#gen.emit(&format!("\tmov\teax, {number}"));
     r#gen.emit("\tsyscall");
+    if waits {
+        wait_end(r#gen);
+    }
     r#gen.emit(&format!("\tcmp\trax, -{EINTR}"));
     r#gen.emit(&format!("\tje\t{label}"));
 }
@@ -615,7 +629,7 @@ fn shm_send(r#gen: &mut dyn AssemblyGenerator) {
     linux_syscall(
         r#gen,
         &format!("{label}_message"),
-        46, // sys_sendmsg
+        SENDMSG,
         &[
             "mov\trdi, QWORD PTR [rbx + 16]",
             "lea\trsi, [rsp + 16]",
@@ -1090,7 +1104,7 @@ fn receive(r#gen: &mut dyn AssemblyGenerator) {
         linux_syscall(
             r#gen,
             ".Lnet_receive_message",
-            47, // sys_recvmsg
+            RECVMSG,
             &[
                 "mov\trdi, QWORD PTR [rbx + 16]",
                 "lea\trsi, [rsp + 16]",

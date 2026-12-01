@@ -8,7 +8,7 @@ use super::builtins::{Sys, system_call};
 use super::{address, pop_frame, push_frame};
 use crate::codegen::thread_block::task::*;
 use crate::codegen::thread_block::{
-    STACK_LINK, STACK_SIZE, WORKER_IDLE, WORKER_STACK, WORKER_WAKE,
+    POOLED, STACK_LINK, STACK_SIZE, WORKER_IDLE, WORKER_STACK, WORKER_WAKE,
 };
 use crate::codegen::x64::thread::Features;
 use crate::codegen::{AssemblyGenerator, Os};
@@ -55,6 +55,7 @@ pub fn thread_runtime(r#gen: &mut dyn AssemblyGenerator, features: Features) {
         "stone.queue_tail",
         "stone.idle",
         "stone.workers",
+        "stone.blocked",
         "stone.worker_limit",
     ] {
         r#gen.emit(&format!("{label}:"));
@@ -62,11 +63,13 @@ pub fn thread_runtime(r#gen: &mut dyn AssemblyGenerator, features: Features) {
     }
     r#gen.emit("\t.text");
     share(r#gen, features);
-    spawn(r#gen, features, macos);
+    spawn(r#gen, features);
+    start_worker(r#gen, macos);
     worker(r#gen, macos);
     run(r#gen, features, macos);
     stacks(r#gen);
     join(r#gen, features);
+    waits(r#gen);
 }
 
 /// Emits `stone.share`, which walks what `x0` reaches with a worklist of (object, kind) pairs at
@@ -191,7 +194,7 @@ fn futex(r#gen: &mut dyn AssemblyGenerator, op: i64) {
 
 /// Emits `stone.task_spawn`, which shares the function value `x0`, makes the task, and puts it
 /// in the queue, then wakes a parked worker or starts a new one, as on x86-64.
-fn spawn(r#gen: &mut dyn AssemblyGenerator, features: Features, macos: bool) {
+fn spawn(r#gen: &mut dyn AssemblyGenerator, features: Features) {
     let saved = ["x19", "x20", "x21", "x22"];
     r#gen.emit("stone.task_spawn:");
     push_frame(r#gen, &saved);
@@ -257,33 +260,12 @@ fn spawn(r#gen: &mut dyn AssemblyGenerator, features: Features, macos: bool) {
     futex(r#gen, FUTEX_WAKE);
     r#gen.emit("\tb\t.Lspawn_done");
     r#gen.emit(".Lspawn_no_idle:");
-    address(r#gen, "x10", "stone.workers");
-    r#gen.emit("\tldr\tx9, [x10]");
-    address(r#gen, "x11", "stone.worker_limit");
-    r#gen.emit("\tldr\tx11, [x11]");
-    r#gen.emit("\tcmp\tx9, x11");
-    r#gen.emit("\tb.ge\t.Lspawn_unlock");
+    busy_below_limit(r#gen, ".Lspawn_unlock");
     r#gen.emit("\tadd\tx9, x9, #1");
     r#gen.emit("\tstr\tx9, [x10]");
     r#gen.emit("\tbl\t.Ltask_unlock");
-    r#gen.emit("\tbl\t.Ltask_stack");
-    if macos {
-        r#gen.emit("\tmov\tx1, x0");
-        address(r#gen, "x0", ".Lworker_thread");
-        system_call(r#gen, Sys::ThreadStart);
-        r#gen.emit("\ttbnz\tx0, #63, .Ltask_no_thread");
-    } else {
-        r#gen.emit("\tsub\tx1, x0, #16");
-        r#gen.emit(&format!("\tmov\tx0, #{:#x}", CLONE_FLAGS & 0xffff));
-        r#gen.emit(&format!("\tmovk\tx0, #{:#x}, lsl #16", CLONE_FLAGS >> 16));
-        r#gen.emit("\tmov\tx2, #0");
-        r#gen.emit("\tmov\tx3, #0");
-        r#gen.emit("\tmov\tx4, #0");
-        system_call(r#gen, Sys::Clone);
-        // the new thread, on its own stack
-        r#gen.emit("\tcbz\tx0, .Lworker");
-        r#gen.emit("\ttbnz\tx0, #63, .Ltask_no_thread");
-    }
+    r#gen.emit("\tbl\t.Ltask_start_worker");
+    r#gen.emit("\ttbnz\tx0, #63, .Ltask_no_thread");
     r#gen.emit("\tb\t.Lspawn_done");
     r#gen.emit(".Lspawn_unlock:");
     r#gen.emit("\tbl\t.Ltask_unlock");
@@ -301,6 +283,146 @@ fn spawn(r#gen: &mut dyn AssemblyGenerator, features: Features, macos: bool) {
     r#gen.emit(".Ltask_no_thread_text:");
     r#gen.emit(&format!("\t.string \"{NO_THREAD}\""));
     r#gen.emit("\t.text");
+}
+
+/// Emits code that branches to `full` unless fewer workers are busy than there may be, under the
+/// pool's lock, as on x86-64, leaving `stone.workers` in `x9` and its address in `x10`. Changes
+/// `x9` to `x12`.
+fn busy_below_limit(r#gen: &mut dyn AssemblyGenerator, full: &str) {
+    address(r#gen, "x10", "stone.workers");
+    r#gen.emit("\tldr\tx9, [x10]");
+    address(r#gen, "x11", "stone.blocked");
+    r#gen.emit("\tldr\tx11, [x11]");
+    r#gen.emit("\tsub\tx12, x9, x11");
+    address(r#gen, "x11", "stone.worker_limit");
+    r#gen.emit("\tldr\tx11, [x11]");
+    r#gen.emit("\tcmp\tx12, x11");
+    r#gen.emit(&format!("\tb.ge\t{full}"));
+}
+
+/// Emits `.Ltask_start_worker`, which starts a worker's thread on a stack of its own, already
+/// counted in `stone.workers`, returning a negative number in `x0` if the system cannot, with
+/// the stack's top in `x12` to give back, as on x86-64. It changes `x0` to `x4`, `x9` to `x12`,
+/// `x16`, and `x17`.
+fn start_worker(r#gen: &mut dyn AssemblyGenerator, macos: bool) {
+    r#gen.emit(".Ltask_start_worker:");
+    r#gen.emit("\tstr\tx30, [sp, #-16]!");
+    r#gen.emit("\tbl\t.Ltask_stack");
+    r#gen.emit("\tmov\tx12, x0");
+    if macos {
+        r#gen.emit("\tmov\tx1, x0");
+        address(r#gen, "x0", ".Lworker_thread");
+        system_call(r#gen, Sys::ThreadStart);
+    } else {
+        r#gen.emit("\tsub\tx1, x0, #16");
+        r#gen.emit(&format!("\tmov\tx0, #{:#x}", CLONE_FLAGS & 0xffff));
+        r#gen.emit(&format!("\tmovk\tx0, #{:#x}, lsl #16", CLONE_FLAGS >> 16));
+        r#gen.emit("\tmov\tx2, #0");
+        r#gen.emit("\tmov\tx3, #0");
+        r#gen.emit("\tmov\tx4, #0");
+        system_call(r#gen, Sys::Clone);
+        // the new thread, on its own stack
+        r#gen.emit("\tcbz\tx0, .Lworker");
+    }
+    r#gen.emit("\tldr\tx30, [sp], #16");
+    r#gen.emit("\tret");
+}
+
+/// The registers `.Lpool_wait` keeps: every general register a call may change, in pairs.
+const WAIT_SAVED: [&str; 20] = [
+    "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14",
+    "x15", "x16", "x17", "x29", "x30",
+];
+
+/// Emits `.Lpool_wait` and `.Lpool_woke`, which go around each call into the system that may
+/// wait ([`wait_begin`](super::builtins::wait_begin)) and keep every register but the flags, as
+/// on x86-64: on a worker's stack, `.Lpool_wait` counts the worker in `stone.blocked` and starts
+/// another worker if a task is queued, none is parked, and fewer than one per processor are
+/// busy, and `.Lpool_woke` counts it as busy again.
+fn waits(r#gen: &mut dyn AssemblyGenerator) {
+    r#gen.emit(".Lpool_wait:");
+    for pair in WAIT_SAVED.chunks(2) {
+        r#gen.emit(&format!("\tstp\t{}, {}, [sp, #-16]!", pair[0], pair[1]));
+    }
+    r#gen.emit("\tmov\tx9, sp");
+    r#gen.emit(&format!("\tand\tx9, x9, #-{STACK_SIZE}"));
+    r#gen.emit(&format!("\tldr\tx9, [x9, #{POOLED}]"));
+    r#gen.emit("\tcbz\tx9, .Lpool_wait_done");
+    r#gen.emit("\tbl\t.Ltask_lock");
+    address(r#gen, "x10", "stone.blocked");
+    r#gen.emit("\tldr\tx9, [x10]");
+    r#gen.emit("\tadd\tx9, x9, #1");
+    r#gen.emit("\tstr\tx9, [x10]");
+    address(r#gen, "x10", "stone.queue_head");
+    r#gen.emit("\tldr\tx9, [x10]");
+    r#gen.emit("\tcbz\tx9, .Lpool_wait_unlock");
+    address(r#gen, "x10", "stone.idle");
+    r#gen.emit("\tldr\tx9, [x10]");
+    r#gen.emit("\tcbnz\tx9, .Lpool_wait_unlock");
+    busy_below_limit(r#gen, ".Lpool_wait_unlock");
+    r#gen.emit("\tadd\tx9, x9, #1");
+    r#gen.emit("\tstr\tx9, [x10]");
+    r#gen.emit("\tbl\t.Ltask_unlock");
+    r#gen.emit("\tbl\t.Ltask_start_worker");
+    r#gen.emit("\ttbz\tx0, #63, .Lpool_wait_done");
+    // no thread, so the worker and its stack are given back
+    r#gen.emit("\tbl\t.Ltask_lock");
+    address(r#gen, "x10", "stone.workers");
+    r#gen.emit("\tldr\tx9, [x10]");
+    r#gen.emit("\tsub\tx9, x9, #1");
+    r#gen.emit("\tstr\tx9, [x10]");
+    r#gen.emit("\tbl\t.Ltask_unlock");
+    r#gen.emit("\tmov\tx0, x12");
+    r#gen.emit("\tbl\t.Ltask_unstack");
+    r#gen.emit("\tb\t.Lpool_wait_done");
+    r#gen.emit(".Lpool_wait_unlock:");
+    r#gen.emit("\tbl\t.Ltask_unlock");
+    r#gen.emit(".Lpool_wait_done:");
+    for pair in WAIT_SAVED.chunks(2).rev() {
+        r#gen.emit(&format!("\tldp\t{}, {}, [sp], #16", pair[0], pair[1]));
+    }
+    r#gen.emit("\tret");
+
+    let woke_saved = [["x9", "x10"], ["x16", "x17"], ["x29", "x30"]];
+    r#gen.emit(".Lpool_woke:");
+    for pair in woke_saved {
+        r#gen.emit(&format!("\tstp\t{}, {}, [sp, #-16]!", pair[0], pair[1]));
+    }
+    r#gen.emit("\tmov\tx9, sp");
+    r#gen.emit(&format!("\tand\tx9, x9, #-{STACK_SIZE}"));
+    r#gen.emit(&format!("\tldr\tx9, [x9, #{POOLED}]"));
+    r#gen.emit("\tcbz\tx9, .Lpool_woke_done");
+    r#gen.emit("\tbl\t.Ltask_lock");
+    address(r#gen, "x10", "stone.blocked");
+    r#gen.emit("\tldr\tx9, [x10]");
+    r#gen.emit("\tsub\tx9, x9, #1");
+    r#gen.emit("\tstr\tx9, [x10]");
+    r#gen.emit("\tbl\t.Ltask_unlock");
+    r#gen.emit(".Lpool_woke_done:");
+    for pair in woke_saved.iter().rev() {
+        r#gen.emit(&format!("\tldp\t{}, {}, [sp], #16", pair[0], pair[1]));
+    }
+    r#gen.emit("\tret");
+}
+
+/// Emits code that moves a worker's thread on macOS from the runtime's stack back to the
+/// system's, which `.Lworker_thread` left, leaving the block of the stack it left in `x19`.
+fn back_to_system_stack(r#gen: &mut dyn AssemblyGenerator) {
+    r#gen.emit("\tmov\tx19, sp");
+    r#gen.emit(&format!("\tand\tx19, x19, #-{STACK_SIZE}"));
+    r#gen.emit(&format!("\tldr\tx9, [x19, #{WORKER_STACK}]"));
+    r#gen.emit("\tmov\tsp, x9");
+}
+
+/// Emits code that returns from `.Lworker_thread` on the system's stack, which ends the thread,
+/// with the registers it saved.
+fn system_stack_return(r#gen: &mut dyn AssemblyGenerator) {
+    for pair in SAVED.chunks(2).rev() {
+        r#gen.emit(&format!("\tldp\t{}, {}, [sp], #16", pair[0], pair[1]));
+    }
+    r#gen.emit("\tldp\tx29, x30, [sp], #16");
+    r#gen.emit("\tmov\tx0, #0");
+    r#gen.emit("\tret");
 }
 
 /// The registers the platform's convention has a thread's start routine keep, which a worker's
@@ -324,19 +446,33 @@ fn worker(r#gen: &mut dyn AssemblyGenerator, macos: bool) {
         r#gen.emit("\tsub\tsp, x0, #16");
     }
     r#gen.emit(".Lworker:");
-    // back to the top of the thread's stack, wherever the last task left it
+    // back to the top of the thread's stack, wherever the last task left it, which is a
+    // worker's
     r#gen.emit("\tmov\tx9, sp");
     r#gen.emit(&format!("\tand\tx9, x9, #-{STACK_SIZE}"));
+    r#gen.emit("\tmov\tx10, #1");
+    r#gen.emit(&format!("\tstr\tx10, [x9, #{POOLED}]"));
     r#gen.emit(&format!("\tadd\tx9, x9, #{STACK_SIZE}"));
     r#gen.emit("\tsub\tsp, x9, #16");
     r#gen.emit("\tbl\t.Ltask_lock");
     address(r#gen, "x10", "stone.queue_head");
     r#gen.emit("\tldr\tx0, [x10]");
-    r#gen.emit("\tcbz\tx0, .Lworker_park");
+    r#gen.emit("\tcbz\tx0, .Lworker_idle");
     r#gen.emit("\tbl\t.Ltask_unqueue");
     r#gen.emit("\tbl\t.Ltask_unlock");
     r#gen.emit("\tb\t.Ltask_run");
-    r#gen.emit(".Lworker_park:");
+    // with nothing queued, a worker leaves if more are busy or parked than there are
+    // processors, once workers that waited go on, and parks otherwise
+    r#gen.emit(".Lworker_idle:");
+    address(r#gen, "x10", "stone.workers");
+    r#gen.emit("\tldr\tx9, [x10]");
+    address(r#gen, "x11", "stone.blocked");
+    r#gen.emit("\tldr\tx11, [x11]");
+    r#gen.emit("\tsub\tx12, x9, x11");
+    address(r#gen, "x11", "stone.worker_limit");
+    r#gen.emit("\tldr\tx11, [x11]");
+    r#gen.emit("\tcmp\tx12, x11");
+    r#gen.emit("\tb.gt\t.Lworker_leave");
     r#gen.emit("\tmov\tx9, sp");
     r#gen.emit(&format!("\tand\tx9, x9, #-{STACK_SIZE}"));
     r#gen.emit(&format!("\tstr\txzr, [x9, #{WORKER_WAKE}]"));
@@ -353,6 +489,34 @@ fn worker(r#gen: &mut dyn AssemblyGenerator, macos: bool) {
     r#gen.emit("\tmov\tx2, #0");
     futex(r#gen, FUTEX_WAIT);
     r#gen.emit("\tb\t.Lworker_sleep");
+
+    // a worker the pool has too many of ends its thread, under the lock with stone.workers in
+    // x9 and its address in x10, giving its stack to the next worker or task
+    r#gen.emit(".Lworker_leave:");
+    r#gen.emit("\tsub\tx9, x9, #1");
+    r#gen.emit("\tstr\tx9, [x10]");
+    if macos {
+        r#gen.emit("\tbl\t.Ltask_unlock");
+        back_to_system_stack(r#gen);
+        r#gen.emit("\tbl\t.Ltask_lock");
+        address(r#gen, "x10", "stone.stacks");
+        r#gen.emit("\tldr\tx9, [x10]");
+        r#gen.emit(&format!("\tstr\tx9, [x19, #{STACK_LINK}]"));
+        r#gen.emit("\tstr\tx19, [x10]");
+        r#gen.emit("\tbl\t.Ltask_unlock");
+        system_stack_return(r#gen);
+    } else {
+        // nothing touches the stack once it is listed, so another thread may take it at once
+        r#gen.emit("\tmov\tx11, sp");
+        r#gen.emit(&format!("\tand\tx11, x11, #-{STACK_SIZE}"));
+        address(r#gen, "x10", "stone.stacks");
+        r#gen.emit("\tldr\tx9, [x10]");
+        r#gen.emit(&format!("\tstr\tx9, [x11, #{STACK_LINK}]"));
+        r#gen.emit("\tstr\tx11, [x10]");
+        r#gen.emit("\tbl\t.Ltask_unlock");
+        r#gen.emit("\tmov\tx0, #0");
+        system_call(r#gen, Sys::ExitThread);
+    }
 
     // takes the task x0 out of the queue, under the lock, marking it running; changes x9 to x11
     r#gen.emit(".Ltask_unqueue:");
@@ -446,16 +610,8 @@ fn run(r#gen: &mut dyn AssemblyGenerator, features: Features, macos: bool) {
     r#gen.emit("\tstr\tx9, [x10]");
     r#gen.emit("\tbl\t.Ltask_unlock");
     if macos {
-        r#gen.emit("\tmov\tx9, sp");
-        r#gen.emit(&format!("\tand\tx9, x9, #-{STACK_SIZE}"));
-        r#gen.emit(&format!("\tldr\tx9, [x9, #{WORKER_STACK}]"));
-        r#gen.emit("\tmov\tsp, x9");
-        for pair in SAVED.chunks(2).rev() {
-            r#gen.emit(&format!("\tldp\t{}, {}, [sp], #16", pair[0], pair[1]));
-        }
-        r#gen.emit("\tldp\tx29, x30, [sp], #16");
-        r#gen.emit("\tmov\tx0, #0");
-        r#gen.emit("\tret");
+        back_to_system_stack(r#gen);
+        system_stack_return(r#gen);
     } else {
         r#gen.emit("\tmov\tx0, #0");
         system_call(r#gen, Sys::ExitThread);
@@ -600,6 +756,13 @@ fn join(r#gen: &mut dyn AssemblyGenerator, features: Features) {
     r#gen.emit("\tldar\tx9, [x10]");
     r#gen.emit("\tcmp\tx9, #1");
     r#gen.emit("\tb.eq\t.Ltask_waited");
+    // a worker that sleeps here is not busy, so the pool may start another
+    r#gen.emit("\tbl\t.Lpool_wait");
+    r#gen.emit(".Ltask_sleep:");
+    r#gen.emit(&format!("\tadd\tx10, x19, #{DONE}"));
+    r#gen.emit("\tldar\tx9, [x10]");
+    r#gen.emit("\tcmp\tx9, #1");
+    r#gen.emit("\tb.eq\t.Ltask_woke");
     r#gen.emit("\tmov\tx11, #2");
     r#gen.emit(".Ltask_wait_swap:");
     r#gen.emit("\tldaxr\tx9, [x10]");
@@ -610,10 +773,12 @@ fn join(r#gen: &mut dyn AssemblyGenerator, features: Features) {
     r#gen.emit("\tmov\tx0, x10");
     r#gen.emit("\tmov\tx2, #2");
     futex(r#gen, FUTEX_WAIT);
-    r#gen.emit("\tb\t.Ltask_wait");
+    r#gen.emit("\tb\t.Ltask_sleep");
     r#gen.emit(".Ltask_ended:");
     r#gen.emit("\tmov\tx9, #1");
     r#gen.emit("\tstr\tx9, [x10]");
+    r#gen.emit(".Ltask_woke:");
+    r#gen.emit("\tbl\t.Lpool_woke");
     r#gen.emit(".Ltask_waited:");
     // the task's writes, before reading what it left
     r#gen.emit("\tdmb\tish");
@@ -663,6 +828,12 @@ fn join(r#gen: &mut dyn AssemblyGenerator, features: Features) {
     // the task's end returns to where this was called, through the stack kept in RETURN
     r#gen.emit(".Ltask_switch:");
     r#gen.emit("\tstr\tx30, [sp, #-16]!");
+    // a worker running the task is still a worker, and the main thread is not one
+    r#gen.emit("\tmov\tx9, sp");
+    r#gen.emit(&format!("\tand\tx9, x9, #-{STACK_SIZE}"));
+    r#gen.emit(&format!("\tldr\tx9, [x9, #{POOLED}]"));
+    r#gen.emit(&format!("\tsub\tx10, x0, #{STACK_SIZE}"));
+    r#gen.emit(&format!("\tstr\tx9, [x10, #{POOLED}]"));
     r#gen.emit("\tmov\tx9, sp");
     r#gen.emit(&format!("\tstr\tx9, [x19, #{RETURN}]"));
     r#gen.emit("\tsub\tsp, x0, #16");

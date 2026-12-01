@@ -23,6 +23,7 @@ use crate::codegen::ir::{
     RcKind, Rounding, Terminator, VReg, variable_of,
 };
 use crate::codegen::regalloc::{Location, float_vregs, hints, linear_scan, parallel_moves};
+use crate::codegen::thread_block::{PROBE_FRAME, PROBE_STEP};
 use crate::codegen::{AssemblyGenerator, magic_signed};
 use crate::stdlib::{INDEX_RANGE, MAX_CALL_DEPTH};
 use std::collections::{HashMap, HashSet};
@@ -262,7 +263,7 @@ impl Arm64Generator {
             self.emit("\tstr\tx29, [x16, :lo12:stone.main_frame]");
         }
         if locals > 0 {
-            self.adjust_sp("sub", locals);
+            self.lower_stack(locals);
         }
         if is_main && self.ctx.uses(&["stone.args"]) {
             // argc is a C int, so only its low half is set
@@ -335,6 +336,25 @@ impl Arm64Generator {
 
     /// Moves `sp` down (`sub`) or up (`add`) by `bytes`, a multiple of 16, through `x16` when the
     /// amount is too large for an immediate.
+    /// Lowers the stack by `bytes`. In a threaded program, a frame of more than
+    /// [`PROBE_FRAME`] bytes goes down a page at a time, touching each, so that it faults on the
+    /// guard under its thread block rather than step over it onto the block.
+    ///
+    /// For example, 40,000 bytes in a threaded program are nine steps of `sub sp, sp, #4096` and
+    /// `str xzr, [sp]`, then `sub sp, sp, #3136`.
+    pub(super) fn lower_stack(&mut self, bytes: i64) {
+        let mut left = bytes;
+        if self.ctx.threaded && bytes as u64 > PROBE_FRAME {
+            let step = PROBE_STEP as i64;
+            while left > step {
+                self.emit(&format!("\tsub\tsp, sp, #{step}"));
+                self.emit("\tstr\txzr, [sp]");
+                left -= step;
+            }
+        }
+        self.adjust_sp("sub", left);
+    }
+
     fn adjust_sp(&mut self, op: &str, bytes: i64) {
         if fits_arith(bytes) {
             self.emit(&format!("\t{op}\tsp, sp, #{bytes}"));

@@ -95,6 +95,7 @@ pub const IMPORTS: [(&str, &[&str]); 7] = [
             "Sleep",
             "VirtualAlloc",
             "VirtualFree",
+            "VirtualProtect",
             "WaitForMultipleObjects",
             "WaitForSingleObject",
             "WideCharToMultiByte",

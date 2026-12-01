@@ -37,8 +37,9 @@ pub(super) struct Program {
 
 /// The worker threads that run a run's tasks, one per processor. A spawn queues its task and
 /// wakes a parked worker for it, or starts a new one while fewer than one per processor are busy;
-/// a worker that finishes a task takes the next queued one, or parks. A worker waiting to join a
-/// task is not busy, so the tasks it waits for always get a thread.
+/// a worker that finishes a task takes the next queued one, or parks, or ends if more than one
+/// per processor are busy. A worker waiting to join a task, or for the system
+/// ([`Pool::wait_while`]), is not busy, so the tasks it waits for always get a thread.
 pub(super) struct Pool {
     state: Mutex<PoolState>,
     work: Condvar,
@@ -113,7 +114,23 @@ impl Pool {
             .map_err(|e| format!("could not start a thread: {e}"))
     }
 
-    /// Waits for a queued task and takes it, or returns `None` once the run has ended.
+    /// Runs `wait`, which waits for something other than a processor, on a worker of
+    /// `program`'s pool, which stops counting as busy meanwhile: another worker may start for
+    /// the queued tasks, so a task that waits for another task, or for what one does, never
+    /// waits for a thread that it holds itself. If the system cannot start another thread, the
+    /// tasks wait for a busy one as before.
+    pub(super) fn wait_while<T>(program: &Arc<Program>, wait: impl FnOnce() -> T) -> T {
+        let mut state = program.pool.lock();
+        state.waiting += 1;
+        let _ = Pool::dispatch(program, state);
+        let done = wait();
+        program.pool.lock().waiting -= 1;
+        done
+    }
+
+    /// Waits for a queued task and takes it, or returns `None` once the run has ended, or when
+    /// nothing is queued and more workers are busy or parked than there are processors, as when
+    /// tasks that waited go on, so that the pool shrinks back to a worker per processor.
     fn take(&self) -> Option<Job> {
         let mut state = self.lock();
         loop {
@@ -123,6 +140,11 @@ impl Pool {
             }
             if let Some(job) = state.queue.pop_front() {
                 return Some(job);
+            }
+            // a worker leaves only with nothing queued, so a task it was woken for still runs
+            if state.workers - state.waiting > self.limit {
+                state.workers -= 1;
+                return None;
             }
             state.idle += 1;
             state = self
@@ -186,11 +208,7 @@ impl Waiting {
             }
             (Err(TryRecvError::Empty), Some(program)) => program,
         };
-        let mut state = program.pool.lock();
-        state.waiting += 1;
-        Pool::dispatch(program, state)?;
-        let finished = receiver.recv().map_err(|_| STOPPED);
-        program.pool.lock().waiting -= 1;
+        let finished = Pool::wait_while(program, || receiver.recv().map_err(|_| STOPPED));
         Ok(finished?)
     }
 }
@@ -518,7 +536,7 @@ impl Interpreter<'_> {
     }
 
     /// Returns the program whose pool this interpreter is a worker of, if it is one.
-    fn pool_program(&self) -> Option<&Arc<Program>> {
+    pub(super) fn pool_program(&self) -> Option<&Arc<Program>> {
         self.program.as_ref().filter(|_| self.in_pool)
     }
 

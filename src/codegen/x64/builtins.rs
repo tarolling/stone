@@ -4,7 +4,7 @@ use crate::codegen::context::{
     SMALL_MAP, SMALLEST_CLASS, STDIN_BUFFER, TEXT_BLOCK,
 };
 pub use crate::codegen::context::{IMMORTAL, immortal_string};
-use crate::codegen::thread_block::STACK_SIZE;
+use crate::codegen::thread_block::{BLOCK_SIZE, GUARD, STACK_SIZE};
 use crate::codegen::x64::bmi;
 use crate::codegen::x64::cpu::level_check;
 use crate::codegen::x64::sort::sort_runtime;
@@ -151,6 +151,15 @@ pub fn thread_stack(r#gen: &mut dyn AssemblyGenerator) {
     r#gen.emit(&format!("\tadd\trax, {}", STACK_SIZE - 1));
     r#gen.emit(&format!("\tand\trax, -{STACK_SIZE}"));
     r#gen.emit(&format!("\tadd\trax, {STACK_SIZE}"));
+    // the guard right after the block, which a stack that grows past its end faults on
+    r#gen.emit("\tmov\tr8, rax");
+    r#gen.emit(&format!("\tlea\trdi, [rax - {}]", STACK_SIZE - BLOCK_SIZE));
+    r#gen.emit(&format!("\tmov\tesi, {GUARD}"));
+    r#gen.emit("\txor\tedx, edx"); // PROT_NONE
+    system_call(r#gen, Sys::Mprotect);
+    r#gen.emit("\tcmp\trax, -4095");
+    r#gen.emit("\tjae\t.Lthread_no_stack");
+    r#gen.emit("\tmov\trax, r8");
     for reg in saved.iter().rev() {
         r#gen.emit(&format!("\tpop\t{reg}"));
     }

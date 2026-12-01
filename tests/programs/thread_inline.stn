@@ -4,8 +4,13 @@ use os
 use thread
 use time
 
+// keeps a thread busy for 0.2 seconds; a thread that waited for the system instead would let
+// another take its place in the pool
 fn nap(i: int) -> int:
-    time.sleep(0.2)
+    until = time.clock() + 0.2
+    spins = 0
+    while time.clock() < until:
+        spins += 1
     ret i
 
 fn count(depth: int, loud: bool) -> int:
@@ -22,7 +27,7 @@ fn deep(n: int) -> int:
         ret 0
     ret deep(n - 1) + 1
 
-// every thread of the pool naps, so the next task waits for its joiner
+// every thread of the pool is busy, so the next task waits for its joiner
 cpus = os.cpu_count()
 busy = []
 for i in range(cpus):

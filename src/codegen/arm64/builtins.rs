@@ -15,7 +15,7 @@ use crate::codegen::context::{
     HEAP_REGION, IMMORTAL, LARGEST_CLASS, LEAK_PREFIX, LEAK_SUFFIX, OUT_OF_MEMORY,
     OUT_OF_MEMORY_LENGTH, SMALL_MAP, SMALLEST_CLASS, STDIN_BUFFER, TEXT_BLOCK, immortal_string,
 };
-use crate::codegen::thread_block::STACK_SIZE;
+use crate::codegen::thread_block::{BLOCK_SIZE, GUARD, STACK_SIZE};
 use crate::codegen::{AssemblyGenerator, Os};
 use crate::stdlib::os::HOSTNAME_BUFFER;
 
@@ -105,11 +105,14 @@ pub enum Sys {
     /// Starts a thread running the code `x0` with `x1` as its argument, returning the thread or
     /// a negative error number, which only macOS's runtime does, through `pthread_create`.
     ThreadStart,
+    /// `mprotect` of the `x1` bytes at `x0` to the protection `x2`, which the runtime makes only
+    /// with 0, so that touching them faults: the guard page under each thread block.
+    Mprotect,
 }
 
 impl Sys {
     /// Every call, in the order their shims are emitted.
-    pub const ALL: [Sys; 48] = [
+    pub const ALL: [Sys; 49] = [
         Sys::Read,
         Sys::Write,
         Sys::Openat,
@@ -158,7 +161,27 @@ impl Sys {
         Sys::Futex,
         Sys::ExitThread,
         Sys::ThreadStart,
+        Sys::Mprotect,
     ];
+
+    /// Returns whether the call may wait for something other than the processor for long, so
+    /// that a worker of the pool waiting in it lets another take its place, as x86-64's
+    /// `Sys::waits` says. For example, `Sys::Ppoll.waits()` is true and `Sys::Write.waits()`
+    /// false.
+    pub fn waits(self) -> bool {
+        matches!(
+            self,
+            Sys::Nanosleep
+                | Sys::Connect
+                | Sys::Accept
+                | Sys::Sendto
+                | Sys::Recvfrom
+                | Sys::Ppoll
+                | Sys::Wait4
+                | Sys::Sendmsg
+                | Sys::Recvmsg
+        )
+    }
 
     /// Returns the call's Linux system call number, such as 64 for `write`, or `None` if the
     /// runtime only makes it on macOS.
@@ -208,6 +231,7 @@ impl Sys {
             Sys::Futex => 98,
             Sys::ExitThread => 93, // exit
             Sys::ThreadStart => return None,
+            Sys::Mprotect => 226,
             Sys::Sysctl | Sys::Opendir | Sys::Readdir | Sys::Closedir => {
                 return None;
             }
@@ -257,6 +281,7 @@ impl Sys {
             Sys::Mremap | Sys::Uname | Sys::Getdents64 => return None,
             Sys::MemfdCreate | Sys::Ftruncate | Sys::Pwrite | Sys::Sendmsg => return None,
             Sys::ThreadStart => "pthread_create",
+            Sys::Mprotect => "mprotect",
             Sys::Futex => "__ulock_wait",
             Sys::Recvmsg | Sys::Pread | Sys::ExitThread => return None,
         })
@@ -277,6 +302,10 @@ impl Sys {
 /// On Linux that is `mov x8, #n` and `svc #0`. On macOS it calls the call's shim, saving `x30`
 /// around it.
 pub fn system_call(r#gen: &mut dyn AssemblyGenerator, call: Sys) {
+    let waits = call.waits();
+    if waits {
+        wait_begin(r#gen);
+    }
     match r#gen.target().os {
         Os::Linux => {
             let number = call
@@ -290,6 +319,30 @@ pub fn system_call(r#gen: &mut dyn AssemblyGenerator, call: Sys) {
             r#gen.emit(&format!("\tbl\t{}", call.shim()));
             r#gen.emit("\tldr\tx30, [sp], #16");
         }
+    }
+    if waits {
+        wait_end(r#gen);
+    }
+}
+
+/// Emits what comes before a call into the system that may wait, in a program that starts
+/// tasks, as x86-64's `wait_begin` does: a worker of the pool stops counting as busy until
+/// [`wait_end`]. It changes no register, `x30` included.
+pub fn wait_begin(r#gen: &mut dyn AssemblyGenerator) {
+    if r#gen.pooled() {
+        r#gen.emit("\tstr\tx30, [sp, #-16]!");
+        r#gen.emit("\tbl\t.Lpool_wait");
+        r#gen.emit("\tldr\tx30, [sp], #16");
+    }
+}
+
+/// Emits what comes after a call into the system that [`wait_begin`] went before: the worker
+/// counts as busy again. It changes no register but the flags.
+pub fn wait_end(r#gen: &mut dyn AssemblyGenerator) {
+    if r#gen.pooled() {
+        r#gen.emit("\tstr\tx30, [sp, #-16]!");
+        r#gen.emit("\tbl\t.Lpool_woke");
+        r#gen.emit("\tldr\tx30, [sp], #16");
     }
 }
 
@@ -527,6 +580,14 @@ pub fn thread_stack(r#gen: &mut dyn AssemblyGenerator) {
     r#gen.emit(&format!("\torr\tx16, x16, #{}", STACK_SIZE - 1));
     r#gen.emit("\tadd\tx16, x16, #1");
     r#gen.emit(&format!("\tadd\tx16, x16, #{STACK_SIZE}"));
+    // the guard right after the block, which a stack that grows past its end faults on
+    r#gen.emit(&format!("\tmov\tx0, #{}", STACK_SIZE - BLOCK_SIZE));
+    r#gen.emit("\tsub\tx0, x16, x0");
+    r#gen.emit(&format!("\tmov\tx1, #{GUARD}"));
+    r#gen.emit("\tmov\tx2, #0"); // PROT_NONE
+    system_call(r#gen, Sys::Mprotect);
+    r#gen.emit("\tcmn\tx0, #4095");
+    r#gen.emit("\tb.hs\t.Lthread_no_stack");
     r#gen.emit("\tldp\tx8, x30, [sp], #16");
     r#gen.emit("\tldp\tx4, x5, [sp], #16");
     r#gen.emit("\tldp\tx2, x3, [sp], #16");

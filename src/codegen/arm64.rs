@@ -203,6 +203,14 @@ impl AssemblyGenerator for Arm64Generator {
         self.target
     }
 
+    fn threaded(&self) -> bool {
+        self.ctx.threaded
+    }
+
+    fn pooled(&self) -> bool {
+        self.ctx.uses(&["stone.task_spawn"])
+    }
+
     fn set_sources(&mut self, sources: SourceMap) {
         self.ctx.set_sources(sources);
     }
@@ -1471,5 +1479,31 @@ mod tests {
         assert!(arguments.contains("stone.args:"), "{arguments}");
         let splitting = assemble("x = \"a b\".split(\" \")\n").unwrap();
         assert!(splitting.contains("empty separator"), "{splitting}");
+    }
+
+    #[test]
+    fn a_threaded_program_touches_each_page_of_a_large_frame() {
+        use crate::codegen::thread_block::PROBE_FRAME;
+        let bytes = 3 * PROBE_FRAME as i64 + 16;
+        let mut threaded = Arm64Generator::new();
+        threaded.ctx.threaded = true;
+        threaded.lower_stack(bytes);
+        let probes = threaded
+            .output
+            .matches("\tsub\tsp, sp, #4096\n\tstr\txzr, [sp]\n");
+        assert_eq!(
+            probes.count() as i64,
+            (bytes - 1) / 4096,
+            "{}",
+            threaded.output
+        );
+        crate::codegen::asm::assemble(
+            &format!("\t.text\n{}", threaded.output),
+            crate::codegen::Architecture::Arm64,
+        )
+        .unwrap();
+        let mut single = Arm64Generator::new();
+        single.lower_stack(bytes);
+        assert!(!single.output.contains("xzr"), "{}", single.output);
     }
 }

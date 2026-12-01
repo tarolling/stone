@@ -254,8 +254,12 @@ of the task's, so a task waiting for the tasks it started never waits for a thre
 starting and joining a task costs a few microseconds. `stone run` keeps a pool too, each worker
 an interpreter that defines the program once. A task that fails leaves its stack as it was, so
 the thread that joins it writes the error with the task's calls and then its own, as
-`stone run` does. Next: a guard page below each stack, and tasks for I/O that a pool of one
-thread per processor would make wait for one another.
+`stone run` does. A worker that waits for the system (to sleep, to run a program, for the
+network, or for a task it joins) is not counted as busy while it waits, so the pool starts
+another for the queued tasks, and tasks that wait for one another through the system all run;
+the pool shrinks back once they go on. Each thread's stack has a guard page right above its
+block, so a stack that grows too far faults rather than write over the runtime's state, and a
+threaded program's frame larger than half the guard touches each page on the way down.
 
 ## Fast like Rust
 

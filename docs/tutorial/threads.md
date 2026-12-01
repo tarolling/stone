@@ -30,7 +30,10 @@ it, so no task outlives the program and its output and errors always come out.
 
 Tasks are cheap. Threads are kept in a pool, one per processor, and reused, and a `join` of a
 task that no thread has started yet runs it right there, so a task may spawn tasks of its own
-and join them without waiting for a free thread.
+and join them without waiting for a free thread. A task that waits for something other than a
+processor, such as `time.sleep`, `os.run`, or a network connection, lets the pool start another
+thread meanwhile, so tasks that wait never hold up the rest, and the pool shrinks back once they
+are done.
 
 ## Output
 

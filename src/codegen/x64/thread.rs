@@ -3,7 +3,10 @@
 //! A task is a handle laid out as [`task`](crate::codegen::thread_block::task) says, made by
 //! `stone.task_spawn` and freed, once nothing holds it, by joining it first. A spawn puts the task
 //! at the end of a queue that every thread shares, then wakes a parked worker, or starts a new
-//! one while the pool has fewer workers than the machine has processors. A worker is a thread on
+//! one while fewer workers are busy than the machine has processors. A worker that waits for the
+//! system (`.Lpool_wait`, around each such call) is not busy meanwhile, and one that finds the
+//! queue empty while more are busy or parked than there are processors leaves the pool, so the
+//! pool grows while tasks wait and shrinks back after. A worker is a thread on
 //! a stack of the runtime's whose bottom holds its thread block
 //! ([`thread_block`](crate::codegen::thread_block)): on Linux a thread `clone` starts on that
 //! stack, and on Windows one `CreateThread` starts, which moves to it at once. It runs the first
@@ -27,7 +30,8 @@
 use super::system::{Sys, system_call};
 use crate::codegen::thread_block::task::*;
 use crate::codegen::thread_block::{
-    STACK_LINK, STACK_SIZE, WORKER_BASE, WORKER_IDLE, WORKER_LIMIT, WORKER_STACK, WORKER_WAKE,
+    POOLED, STACK_LINK, STACK_SIZE, WORKER_BASE, WORKER_IDLE, WORKER_LIMIT, WORKER_STACK,
+    WORKER_WAKE,
 };
 use crate::codegen::{AssemblyGenerator, Os};
 
@@ -85,7 +89,8 @@ pub fn thread_runtime(r#gen: &mut dyn AssemblyGenerator, features: Features) {
     }
     // what every thread shares, under stone.pool_lock: the stacks of tasks their joiners ran,
     // linked through their blocks, the queue of tasks no thread has taken, the parked workers,
-    // how many workers there are, and how many there may be
+    // how many workers there are, how many of them wait for the system, and how many may be
+    // busy
     for label in [
         "stone.pool_lock",
         "stone.stacks",
@@ -93,6 +98,7 @@ pub fn thread_runtime(r#gen: &mut dyn AssemblyGenerator, features: Features) {
         "stone.queue_tail",
         "stone.idle",
         "stone.workers",
+        "stone.blocked",
         "stone.worker_limit",
     ] {
         r#gen.emit(&format!("{label}:"));
@@ -100,11 +106,13 @@ pub fn thread_runtime(r#gen: &mut dyn AssemblyGenerator, features: Features) {
     }
     r#gen.emit("\t.text");
     share(r#gen, features);
-    spawn(r#gen, features, windows);
+    spawn(r#gen, features);
+    start_worker(r#gen, windows);
     worker(r#gen, windows);
     run(r#gen, features, windows);
     stacks(r#gen);
     join(r#gen, features, windows);
+    waits(r#gen);
 }
 
 /// Emits `stone.share`, which walks what the object `rdi` reaches with a worklist of (object,
@@ -253,8 +261,8 @@ fn futex(r#gen: &mut dyn AssemblyGenerator, op: i64) {
 
 /// Emits `stone.task_spawn`, which shares the function value `rdi`, makes the task holding a
 /// reference to it, and puts it in the queue, then wakes a parked worker to take it, or starts a
-/// new one if the pool has fewer than one per processor.
-fn spawn(r#gen: &mut dyn AssemblyGenerator, features: Features, windows: bool) {
+/// new one if fewer than one per processor are busy.
+fn spawn(r#gen: &mut dyn AssemblyGenerator, features: Features) {
     let saved = ["rbx", "r12", "r13", "r14"];
     r#gen.emit("stone.task_spawn:");
     r#gen.emit("\tpush\trbp");
@@ -319,30 +327,12 @@ fn spawn(r#gen: &mut dyn AssemblyGenerator, features: Features, windows: bool) {
     futex(r#gen, FUTEX_WAKE);
     r#gen.emit("\tjmp\t.Lspawn_done");
     r#gen.emit(".Lspawn_no_idle:");
-    r#gen.emit("\tmov\trax, QWORD PTR [rip + stone.workers]");
-    r#gen.emit("\tcmp\trax, QWORD PTR [rip + stone.worker_limit]");
-    r#gen.emit("\tjge\t.Lspawn_unlock");
+    busy_below_limit(r#gen, ".Lspawn_unlock");
     r#gen.emit("\tinc\tQWORD PTR [rip + stone.workers]");
     r#gen.emit("\tmov\tQWORD PTR [rip + stone.pool_lock], 0");
-    r#gen.emit("\tcall\t.Ltask_stack");
-    if windows {
-        r#gen.emit("\tlea\trdi, [rip + .Lworker_thread]");
-        r#gen.emit("\tmov\trsi, rax");
-        system_call(r#gen, Sys::ThreadStart);
-        r#gen.emit("\ttest\trax, rax");
-        r#gen.emit("\tjs\t.Ltask_no_thread");
-    } else {
-        r#gen.emit("\tlea\trsi, [rax - 16]");
-        r#gen.emit(&format!("\tmov\tedi, {CLONE_FLAGS}"));
-        r#gen.emit("\txor\tedx, edx");
-        r#gen.emit("\txor\tr10d, r10d");
-        r#gen.emit("\txor\tr8d, r8d");
-        system_call(r#gen, Sys::Clone);
-        r#gen.emit("\ttest\trax, rax");
-        // the new thread, on its own stack
-        r#gen.emit("\tjz\t.Lworker");
-        r#gen.emit("\tjs\t.Ltask_no_thread");
-    }
+    r#gen.emit("\tcall\t.Ltask_start_worker");
+    r#gen.emit("\ttest\trax, rax");
+    r#gen.emit("\tjs\t.Ltask_no_thread");
     r#gen.emit("\tjmp\t.Lspawn_done");
     r#gen.emit(".Lspawn_unlock:");
     r#gen.emit("\tmov\tQWORD PTR [rip + stone.pool_lock], 0");
@@ -364,6 +354,103 @@ fn spawn(r#gen: &mut dyn AssemblyGenerator, features: Features, windows: bool) {
     r#gen.emit(".Ltask_no_thread_text:");
     r#gen.emit(&format!("\t.string \"{NO_THREAD}\""));
     r#gen.emit("\t.text");
+}
+
+/// Emits code that jumps to `full` unless fewer workers are busy than there may be, under the
+/// pool's lock: those not waiting for the system, parked ones included. Changes `rax`.
+fn busy_below_limit(r#gen: &mut dyn AssemblyGenerator, full: &str) {
+    r#gen.emit("\tmov\trax, QWORD PTR [rip + stone.workers]");
+    r#gen.emit("\tsub\trax, QWORD PTR [rip + stone.blocked]");
+    r#gen.emit("\tcmp\trax, QWORD PTR [rip + stone.worker_limit]");
+    r#gen.emit(&format!("\tjge\t{full}"));
+}
+
+/// Emits `.Ltask_start_worker`, which starts a worker's thread on a stack of its own, already
+/// counted in `stone.workers`, returning a negative number in `rax` if the system cannot, with
+/// the stack's top in `r9` to give back. It changes `rax`, `rcx`, `rdx`, `rsi`, `rdi`, and
+/// `r8` to `r11`.
+fn start_worker(r#gen: &mut dyn AssemblyGenerator, windows: bool) {
+    r#gen.emit(".Ltask_start_worker:");
+    r#gen.emit("\tcall\t.Ltask_stack");
+    r#gen.emit("\tmov\tr9, rax");
+    if windows {
+        r#gen.emit("\tlea\trdi, [rip + .Lworker_thread]");
+        r#gen.emit("\tmov\trsi, rax");
+        system_call(r#gen, Sys::ThreadStart);
+    } else {
+        r#gen.emit("\tlea\trsi, [rax - 16]");
+        r#gen.emit(&format!("\tmov\tedi, {CLONE_FLAGS}"));
+        r#gen.emit("\txor\tedx, edx");
+        r#gen.emit("\txor\tr10d, r10d");
+        r#gen.emit("\txor\tr8d, r8d");
+        system_call(r#gen, Sys::Clone);
+        r#gen.emit("\ttest\trax, rax");
+        // the new thread, on its own stack
+        r#gen.emit("\tjz\t.Lworker");
+    }
+    r#gen.emit("\tret");
+}
+
+/// Emits `.Lpool_wait` and `.Lpool_woke`, which go around each call into the system that may
+/// wait ([`system::wait_begin`](super::system::wait_begin)) and keep every register but the
+/// flags. On a worker's stack, `.Lpool_wait` counts the worker in
+/// `stone.blocked`, so it is not busy, and starts another worker if a task is queued, none is
+/// parked, and fewer than one per processor are busy, so that tasks waiting for the system never
+/// hold the processors from the rest; if the system cannot start one, the queued tasks wait for
+/// a busy worker as before. `.Lpool_woke` counts the worker as busy again. On the main thread's
+/// stack, which is no worker's, both do nothing.
+fn waits(r#gen: &mut dyn AssemblyGenerator) {
+    let saved = ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"];
+    r#gen.emit(".Lpool_wait:");
+    r#gen.emit("\tpush\trax");
+    r#gen.emit("\tmov\trax, rsp");
+    r#gen.emit(&format!("\tand\trax, -{STACK_SIZE}"));
+    r#gen.emit(&format!("\tcmp\tQWORD PTR [rax + {POOLED}], 0"));
+    r#gen.emit("\tpop\trax");
+    r#gen.emit("\tje\t.Lpool_wait_skip");
+    for reg in saved {
+        r#gen.emit(&format!("\tpush\t{reg}"));
+    }
+    r#gen.emit("\tcall\t.Ltask_lock");
+    r#gen.emit("\tinc\tQWORD PTR [rip + stone.blocked]");
+    r#gen.emit("\tcmp\tQWORD PTR [rip + stone.queue_head], 0");
+    r#gen.emit("\tje\t.Lpool_wait_unlock");
+    r#gen.emit("\tcmp\tQWORD PTR [rip + stone.idle], 0");
+    r#gen.emit("\tjne\t.Lpool_wait_unlock");
+    busy_below_limit(r#gen, ".Lpool_wait_unlock");
+    r#gen.emit("\tinc\tQWORD PTR [rip + stone.workers]");
+    r#gen.emit("\tmov\tQWORD PTR [rip + stone.pool_lock], 0");
+    r#gen.emit("\tcall\t.Ltask_start_worker");
+    r#gen.emit("\ttest\trax, rax");
+    r#gen.emit("\tjns\t.Lpool_wait_done");
+    // no thread, so the worker and its stack are given back
+    r#gen.emit("\tcall\t.Ltask_lock");
+    r#gen.emit("\tdec\tQWORD PTR [rip + stone.workers]");
+    r#gen.emit("\tmov\tQWORD PTR [rip + stone.pool_lock], 0");
+    r#gen.emit("\tmov\trdi, r9");
+    r#gen.emit("\tcall\t.Ltask_unstack");
+    r#gen.emit("\tjmp\t.Lpool_wait_done");
+    r#gen.emit(".Lpool_wait_unlock:");
+    r#gen.emit("\tmov\tQWORD PTR [rip + stone.pool_lock], 0");
+    r#gen.emit(".Lpool_wait_done:");
+    for reg in saved.iter().rev() {
+        r#gen.emit(&format!("\tpop\t{reg}"));
+    }
+    r#gen.emit(".Lpool_wait_skip:");
+    r#gen.emit("\tret");
+
+    r#gen.emit(".Lpool_woke:");
+    r#gen.emit("\tpush\trax");
+    r#gen.emit("\tmov\trax, rsp");
+    r#gen.emit(&format!("\tand\trax, -{STACK_SIZE}"));
+    r#gen.emit(&format!("\tcmp\tQWORD PTR [rax + {POOLED}], 0"));
+    r#gen.emit("\tje\t.Lpool_woke_skip");
+    r#gen.emit("\tcall\t.Ltask_lock");
+    r#gen.emit("\tdec\tQWORD PTR [rip + stone.blocked]");
+    r#gen.emit("\tmov\tQWORD PTR [rip + stone.pool_lock], 0");
+    r#gen.emit(".Lpool_woke_skip:");
+    r#gen.emit("\tpop\trax");
+    r#gen.emit("\tret");
 }
 
 /// Emits `.Lworker`, the loop a worker's thread runs on its own stack: it takes the first task
@@ -392,18 +479,26 @@ fn worker(r#gen: &mut dyn AssemblyGenerator, windows: bool) {
         r#gen.emit("\tlea\trsp, [rcx - 16]");
     }
     r#gen.emit(".Lworker:");
-    // back to the top of the thread's stack, wherever the last task left it
+    // back to the top of the thread's stack, wherever the last task left it, which is a
+    // worker's
     r#gen.emit("\tmov\trax, rsp");
     r#gen.emit(&format!("\tand\trax, -{STACK_SIZE}"));
+    r#gen.emit(&format!("\tmov\tQWORD PTR [rax + {POOLED}], 1"));
     r#gen.emit(&format!("\tlea\trsp, [rax + {}]", STACK_SIZE - 16));
     r#gen.emit("\tcall\t.Ltask_lock");
     r#gen.emit("\tmov\trdi, QWORD PTR [rip + stone.queue_head]");
     r#gen.emit("\ttest\trdi, rdi");
-    r#gen.emit("\tjz\t.Lworker_park");
+    r#gen.emit("\tjz\t.Lworker_idle");
     r#gen.emit("\tcall\t.Ltask_unqueue");
     r#gen.emit("\tmov\tQWORD PTR [rip + stone.pool_lock], 0");
     r#gen.emit("\tjmp\t.Ltask_run");
-    r#gen.emit(".Lworker_park:");
+    // with nothing queued, a worker leaves if more are busy or parked than there are
+    // processors, once workers that waited go on, and parks otherwise
+    r#gen.emit(".Lworker_idle:");
+    r#gen.emit("\tmov\trax, QWORD PTR [rip + stone.workers]");
+    r#gen.emit("\tsub\trax, QWORD PTR [rip + stone.blocked]");
+    r#gen.emit("\tcmp\trax, QWORD PTR [rip + stone.worker_limit]");
+    r#gen.emit("\tjg\t.Lworker_leave");
     r#gen.emit("\tmov\trdi, rsp");
     r#gen.emit(&format!("\tand\trdi, -{STACK_SIZE}"));
     r#gen.emit(&format!("\tmov\tQWORD PTR [rdi + {WORKER_WAKE}], 0"));
@@ -418,6 +513,31 @@ fn worker(r#gen: &mut dyn AssemblyGenerator, windows: bool) {
     r#gen.emit("\txor\tedx, edx");
     futex(r#gen, FUTEX_WAIT);
     r#gen.emit("\tjmp\t.Lworker_sleep");
+
+    // a worker the pool has too many of ends its thread, under the lock, giving its stack to the
+    // next worker or task
+    r#gen.emit(".Lworker_leave:");
+    r#gen.emit("\tdec\tQWORD PTR [rip + stone.workers]");
+    if windows {
+        r#gen.emit("\tmov\tQWORD PTR [rip + stone.pool_lock], 0");
+        back_to_system_stack(r#gen);
+        r#gen.emit("\tcall\t.Ltask_lock");
+        r#gen.emit("\tmov\trax, QWORD PTR [rip + stone.stacks]");
+        r#gen.emit(&format!("\tmov\tQWORD PTR [rbx + {STACK_LINK}], rax"));
+        r#gen.emit("\tmov\tQWORD PTR [rip + stone.stacks], rbx");
+        r#gen.emit("\tmov\tQWORD PTR [rip + stone.pool_lock], 0");
+        system_stack_return(r#gen);
+    } else {
+        // nothing touches the stack once it is listed, so another thread may take it at once
+        r#gen.emit("\tmov\trax, rsp");
+        r#gen.emit(&format!("\tand\trax, -{STACK_SIZE}"));
+        r#gen.emit("\tmov\trcx, QWORD PTR [rip + stone.stacks]");
+        r#gen.emit(&format!("\tmov\tQWORD PTR [rax + {STACK_LINK}], rcx"));
+        r#gen.emit("\tmov\tQWORD PTR [rip + stone.stacks], rax");
+        r#gen.emit("\tmov\tQWORD PTR [rip + stone.pool_lock], 0");
+        r#gen.emit("\txor\tedi, edi");
+        system_call(r#gen, Sys::ExitThread);
+    }
 
     // takes the task rdi out of the queue, under the lock, marking it running; changes rax and
     // rcx
@@ -508,23 +628,8 @@ fn run(r#gen: &mut dyn AssemblyGenerator, features: Features, windows: bool) {
     r#gen.emit("\tmov\tQWORD PTR [rip + stone.pool_lock], 0");
     if windows {
         // back to the system's stack and its bounds, and out of the thread
-        r#gen.emit("\tmov\trbx, rsp");
-        r#gen.emit(&format!("\tand\trbx, -{STACK_SIZE}"));
-        r#gen.emit("\tmov\trax, QWORD PTR gs:[48]");
-        r#gen.emit(&format!("\tmov\trcx, QWORD PTR [rbx + {WORKER_BASE}]"));
-        r#gen.emit("\tmov\tQWORD PTR [rax + 8], rcx");
-        r#gen.emit(&format!("\tmov\trcx, QWORD PTR [rbx + {WORKER_LIMIT}]"));
-        r#gen.emit("\tmov\tQWORD PTR [rax + 16], rcx");
-        r#gen.emit(&format!("\tmov\trsp, QWORD PTR [rbx + {WORKER_STACK}]"));
-        for (i, xmm) in WINDOWS_XMM.iter().enumerate() {
-            r#gen.emit(&format!("\tmovupd\t{xmm}, XMMWORD PTR [rsp + {}]", 16 * i));
-        }
-        r#gen.emit(&format!("\tadd\trsp, {WINDOWS_XMM_ROOM}"));
-        for reg in WINDOWS_SAVED.iter().rev() {
-            r#gen.emit(&format!("\tpop\t{reg}"));
-        }
-        r#gen.emit("\txor\teax, eax");
-        r#gen.emit("\tret");
+        back_to_system_stack(r#gen);
+        system_stack_return(r#gen);
     } else {
         r#gen.emit("\txor\tedi, edi");
         system_call(r#gen, Sys::ExitThread);
@@ -539,6 +644,34 @@ fn run(r#gen: &mut dyn AssemblyGenerator, features: Features, windows: bool) {
         r#gen.emit(&format!("\tmov\trcx, QWORD PTR [rbx + {SYSTEM_LIMIT}]"));
         r#gen.emit("\tmov\tQWORD PTR [rax + 16], rcx");
     }
+    r#gen.emit("\tret");
+}
+
+/// Emits code that moves a worker's thread on Windows from the runtime's stack back to the
+/// system's, which `.Lworker_thread` left, with the system's bounds of it, leaving the block of
+/// the stack it left in `rbx`.
+fn back_to_system_stack(r#gen: &mut dyn AssemblyGenerator) {
+    r#gen.emit("\tmov\trbx, rsp");
+    r#gen.emit(&format!("\tand\trbx, -{STACK_SIZE}"));
+    r#gen.emit("\tmov\trax, QWORD PTR gs:[48]");
+    r#gen.emit(&format!("\tmov\trcx, QWORD PTR [rbx + {WORKER_BASE}]"));
+    r#gen.emit("\tmov\tQWORD PTR [rax + 8], rcx");
+    r#gen.emit(&format!("\tmov\trcx, QWORD PTR [rbx + {WORKER_LIMIT}]"));
+    r#gen.emit("\tmov\tQWORD PTR [rax + 16], rcx");
+    r#gen.emit(&format!("\tmov\trsp, QWORD PTR [rbx + {WORKER_STACK}]"));
+}
+
+/// Emits code that returns from `.Lworker_thread` on the system's stack, which ends the thread,
+/// with the registers it saved.
+fn system_stack_return(r#gen: &mut dyn AssemblyGenerator) {
+    for (i, xmm) in WINDOWS_XMM.iter().enumerate() {
+        r#gen.emit(&format!("\tmovupd\t{xmm}, XMMWORD PTR [rsp + {}]", 16 * i));
+    }
+    r#gen.emit(&format!("\tadd\trsp, {WINDOWS_XMM_ROOM}"));
+    for reg in WINDOWS_SAVED.iter().rev() {
+        r#gen.emit(&format!("\tpop\t{reg}"));
+    }
+    r#gen.emit("\txor\teax, eax");
     r#gen.emit("\tret");
 }
 
@@ -673,6 +806,11 @@ fn join(r#gen: &mut dyn AssemblyGenerator, features: Features, windows: bool) {
     r#gen.emit(".Ltask_wait:");
     r#gen.emit(&format!("\tcmp\tQWORD PTR [rbx + {DONE}], 1"));
     r#gen.emit("\tje\t.Ltask_waited");
+    // a worker that sleeps here is not busy, so the pool may start another
+    r#gen.emit("\tcall\t.Lpool_wait");
+    r#gen.emit(".Ltask_sleep:");
+    r#gen.emit(&format!("\tcmp\tQWORD PTR [rbx + {DONE}], 1"));
+    r#gen.emit("\tje\t.Ltask_woke");
     r#gen.emit("\tmov\teax, 2");
     r#gen.emit(&format!("\txchg\tQWORD PTR [rbx + {DONE}], rax"));
     r#gen.emit("\tcmp\trax, 1");
@@ -680,9 +818,11 @@ fn join(r#gen: &mut dyn AssemblyGenerator, features: Features, windows: bool) {
     r#gen.emit(&format!("\tlea\trdi, [rbx + {DONE}]"));
     r#gen.emit("\tmov\tedx, 2");
     futex(r#gen, FUTEX_WAIT);
-    r#gen.emit("\tjmp\t.Ltask_wait");
+    r#gen.emit("\tjmp\t.Ltask_sleep");
     r#gen.emit(".Ltask_ended:");
     r#gen.emit(&format!("\tmov\tQWORD PTR [rbx + {DONE}], 1"));
+    r#gen.emit(".Ltask_woke:");
+    r#gen.emit("\tcall\t.Lpool_woke");
     r#gen.emit(".Ltask_waited:");
     if features.counts {
         r#gen.emit(&format!("\tmov\trax, QWORD PTR [rbx + {LIVE}]"));
@@ -727,6 +867,14 @@ fn join(r#gen: &mut dyn AssemblyGenerator, features: Features, windows: bool) {
     // the task's end returns to where this was called, through the stack kept in RETURN
     r#gen.emit(".Ltask_switch:");
     r#gen.emit(&format!("\tmov\tQWORD PTR [rbx + {RETURN}], rsp"));
+    // a worker running the task is still a worker, and the main thread is not one
+    r#gen.emit("\tmov\trcx, rsp");
+    r#gen.emit(&format!("\tand\trcx, -{STACK_SIZE}"));
+    r#gen.emit(&format!("\tmov\trcx, QWORD PTR [rcx + {POOLED}]"));
+    r#gen.emit(&format!(
+        "\tmov\tQWORD PTR [rax - {}], rcx",
+        STACK_SIZE - POOLED
+    ));
     if windows {
         r#gen.emit("\tmov\trcx, QWORD PTR gs:[48]");
         r#gen.emit("\tmov\trdx, QWORD PTR [rcx + 8]");

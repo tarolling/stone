@@ -4,7 +4,9 @@
 // `thread.spawn(|| total(left))` starts a task that calls the closure on another thread and
 // gives a `task[int]` at once, and `t.join()` waits for it and gives what the closure returned.
 // Tasks run on a pool of threads, one per processor, that takes them in the order they started;
-// a task no thread has taken yet when it is joined runs on the thread that joins it.
+// a task that waits for the system (to sleep, to run a program, or for the network) lets another
+// thread start meanwhile, and a task no thread has taken yet when it is joined runs on the thread
+// that joins it.
 // A task holds copies of the values its closure captured, as any closure does, so nothing a task
 // does changes a value the code that started it holds, and nothing that code does later changes
 // what the task sees.

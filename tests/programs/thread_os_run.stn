@@ -1,0 +1,16 @@
+// tasks run programs at once, each capturing its own output
+use os
+use thread
+
+fn echo_all(id: int, times: int) -> str:
+    out = ""
+    for i in range(times):
+        got = os.run("sh", ["-c", "echo $0-$1", str(id), str(i)]).unwrap()
+        out += got.stdout.strip() + " "
+    ret out
+
+tasks = []
+for id in range(8):
+    tasks.append(thread.spawn(|| echo_all(id, 20)))
+for t in tasks:
+    print(t.join())

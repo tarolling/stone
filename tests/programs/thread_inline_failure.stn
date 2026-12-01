@@ -3,8 +3,13 @@ use os
 use thread
 use time
 
+// keeps a thread busy for 0.2 seconds; a thread that waited for the system instead would let
+// another take its place in the pool
 fn nap() -> int:
-    time.sleep(0.2)
+    until = time.clock() + 0.2
+    spins = 0
+    while time.clock() < until:
+        spins += 1
     ret 1
 
 fn pick(xs: list[int], i: int) -> int:
@@ -16,7 +21,7 @@ fn outer(i: int) -> int:
     ret inner.join()
 
 busy = []
-for i in range(os.cpu_count()):
+for _i in range(os.cpu_count()):
     busy.append(thread.spawn(nap))
 late = thread.spawn(|| outer(5))
 print(late.join())

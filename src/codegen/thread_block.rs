@@ -36,6 +36,22 @@ pub const CALL_DEPTH: u64 = 0;
 /// The most bytes a thread block may take, from the bottom of its stack.
 pub const BLOCK_SIZE: u64 = 256 << 10;
 
+/// The bytes right after a thread block that nothing may touch, so that a stack growing down
+/// past its end faults there instead of writing over the block. It is a whole number of pages
+/// on every system (4 KiB on x86-64, 16 KiB on macOS, and up to 64 KiB on arm64 Linux), and a
+/// frame that lowers the stack by more than half of it touches each page on the way
+/// ([`PROBE_FRAME`]), so no frame steps over it.
+pub const GUARD: u64 = 64 << 10;
+
+/// The most bytes a function's frame may lower the stack by in a threaded program before its
+/// prologue touches each page of it in turn, from the top down, so it cannot step over the
+/// [`GUARD`].
+pub const PROBE_FRAME: u64 = GUARD / 2;
+
+/// How far apart the pages are that a prologue touches in a frame larger than [`PROBE_FRAME`]:
+/// the smallest page any system has.
+pub const PROBE_STEP: u64 = 4096;
+
 /// Where in a thread block whose stack is kept for another task the next such block is, in the
 /// header, since the stack of a finished task is used again rather than unmapped.
 pub const STACK_LINK: u64 = 8;
@@ -53,6 +69,12 @@ pub const WORKER_IDLE: u64 = 24;
 pub const WORKER_STACK: u64 = 32;
 pub const WORKER_BASE: u64 = 40;
 pub const WORKER_LIMIT: u64 = 48;
+
+/// Where in a thread block the word is that says whether the thread running on its stack is a
+/// worker of the pool: 1 on a worker's own stack, and on the stack of a task a worker runs
+/// because it joined it, 0 on the main thread's. A worker that waits for the system counts as
+/// not busy (`stone.blocked`), which the main thread is never counted as.
+pub const POOLED: u64 = 56;
 
 /// How compiled code lays out a task, the handle `thread_sys.spawn` makes: an object laid out as
 /// an enum value whose tag is [`TAG`](task::TAG) and whose slots count nothing, so freeing it

@@ -10,6 +10,7 @@
 //! `.Lfs_err`.
 
 use super::fs::{EINTR, close, routine_end, routine_start};
+use super::system::{wait_begin, wait_end};
 use crate::codegen::AssemblyGenerator;
 use crate::codegen::context::{
     FILE_BUFFER, INVALID_TEXT_CODE, NULL_IN_COMMAND_CODE, OUTPUT_KINDS, WAIT_SIGNAL_MASK,
@@ -158,8 +159,10 @@ pub fn run_runtime(r#gen: &mut dyn AssemblyGenerator) {
     r#gen.emit(&format!("\tlea\trdi, [rbp - {}]", -POLL));
     r#gen.emit("\tmov\tesi, 2");
     r#gen.emit("\tmov\trdx, -1"); // no timeout
+    wait_begin(r#gen);
     r#gen.emit("\tmov\teax, 7"); // sys_poll
     r#gen.emit("\tsyscall");
+    wait_end(r#gen);
     r#gen.emit(&format!("\tcmp\trax, -{EINTR}"));
     r#gen.emit(&format!("\tje\t{label}_poll"));
     r#gen.emit("\ttest\trax, rax");
@@ -475,8 +478,10 @@ fn reap(r#gen: &mut dyn AssemblyGenerator, done: &str) {
     r#gen.emit(&format!("\tlea\trsi, [rbp - {}]", -STATUS));
     r#gen.emit("\txor\tedx, edx");
     r#gen.emit("\txor\tr10d, r10d");
+    wait_begin(r#gen);
     r#gen.emit("\tmov\teax, 61"); // sys_wait4
     r#gen.emit("\tsyscall");
+    wait_end(r#gen);
     r#gen.emit(&format!("\tcmp\trax, -{EINTR}"));
     r#gen.emit(&format!("\tje\t{done}"));
 }

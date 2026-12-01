@@ -96,7 +96,8 @@ pub fn window_runtime(r#gen: &mut dyn AssemblyGenerator, used: &[&str]) {
     let uses = |label: &str| used.contains(&label);
     r#gen.emit("\t.bss");
     r#gen.emit("\t.p2align\t3");
-    // whether the class is registered, which the first window does
+    // whether the class is registered, which the first window does (in a threaded program, 1
+    // while a thread registers it and 2 once it has)
     r#gen.emit("stone.win_class:");
     r#gen.emit("\t.zero\t8");
     r#gen.emit("\t.data");
@@ -685,9 +686,27 @@ fn open(r#gen: &mut dyn AssemblyGenerator) {
     r#gen.emit("\tmov\tr12, rsi");
     r#gen.emit("\tmov\tr13, rdx");
     r#gen.emit("\tmov\tr15, rcx");
-    r#gen.emit("\tcmp\tQWORD PTR [rip + stone.win_class], 0");
-    r#gen.emit("\tjne\t.Lwin_open_registered");
-    r#gen.emit("\tmov\tQWORD PTR [rip + stone.win_class], 1");
+    let threaded = r#gen.threaded();
+    if threaded {
+        // 0 until a thread claims the registration, 1 while it registers, then 2: a thread that
+        // finds it claimed waits until it is done
+        r#gen.emit("\tcmp\tQWORD PTR [rip + stone.win_class], 2");
+        r#gen.emit("\tje\t.Lwin_open_registered");
+        r#gen.emit("\tmov\tecx, 1");
+        r#gen.emit("\txor\teax, eax");
+        r#gen.emit("\tlock cmpxchg\tQWORD PTR [rip + stone.win_class], rcx");
+        r#gen.emit("\tje\t.Lwin_open_register");
+        r#gen.emit(".Lwin_open_waiting:");
+        r#gen.emit("\tpause");
+        r#gen.emit("\tcmp\tQWORD PTR [rip + stone.win_class], 2");
+        r#gen.emit("\tjne\t.Lwin_open_waiting");
+        r#gen.emit("\tjmp\t.Lwin_open_registered");
+        r#gen.emit(".Lwin_open_register:");
+    } else {
+        r#gen.emit("\tcmp\tQWORD PTR [rip + stone.win_class], 0");
+        r#gen.emit("\tjne\t.Lwin_open_registered");
+        r#gen.emit("\tmov\tQWORD PTR [rip + stone.win_class], 1");
+    }
     r#gen.emit("\tmov\trcx, -4"); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
     r#gen.emit("\tcall\tSetProcessDpiAwarenessContext");
     r#gen.emit("\tmov\tDWORD PTR [rsp + 112], 80"); // its size
@@ -711,6 +730,9 @@ fn open(r#gen: &mut dyn AssemblyGenerator) {
     r#gen.emit("\tmov\tQWORD PTR [rsp + 176], rax");
     r#gen.emit("\tlea\trcx, [rsp + 112]");
     r#gen.emit("\tcall\tRegisterClassExW");
+    if threaded {
+        r#gen.emit("\tmov\tQWORD PTR [rip + stone.win_class], 2");
+    }
     r#gen.emit(".Lwin_open_registered:");
 
     // the handle, which the window's thread fills in

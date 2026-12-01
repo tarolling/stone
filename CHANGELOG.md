@@ -20,9 +20,10 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
   (`E0052`), and reads no input (`E0053`). What a task prints is written when it is joined, so a
   program prints the same however its threads run, and an error in a task stops the program
   there. Both `stone run` and `stone build` run tasks, on every target, on a pool of threads, one
-  per processor, and a join runs a task no thread has taken yet itself, so starting and joining
-  a compiled task takes a few microseconds; compiled, an object's reference count changes
-  atomically only once a task can reach it.
+  per processor plus one while a task waits to sleep, to run a program, or for the network, and
+  a join runs a task no thread has taken yet itself, so starting and joining a compiled task
+  takes a few microseconds; compiled, an object's reference count changes atomically only once
+  a task can reach it, and each thread's stack ends in a guard page.
 
 ## [0.4.8] - 2026-11-29
 

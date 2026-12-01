@@ -763,7 +763,7 @@ const ARITHMETIC: [(&str, u8); 8] = [
 
 /// The instructions the `lock` prefix may make atomic, which the runtime uses on reference
 /// counts that threads share.
-const LOCKABLE: [&str; 3] = ["inc", "dec", "add"];
+const LOCKABLE: [&str; 5] = ["inc", "dec", "add", "xadd", "cmpxchg"];
 
 /// Instructions on one register or memory operand, with their opcode for bytes, their opcode
 /// otherwise, and their extension.
@@ -1249,6 +1249,23 @@ fn encode(
         {
             Inst::new(&[0x87]).size(8).reg(*src, Rm::Mem(mem)).finish()
         }
+        // an exchange and add, and a compare and exchange with `rax`, atomic after `lock`
+        ("xadd", [Mem(mem), Reg(src)])
+            if src.kind == Kind::General && src.size == 8 && mem.size.is_none_or(|s| s == 8) =>
+        {
+            Inst::new(&[0x0f, 0xc1])
+                .size(8)
+                .reg(*src, Rm::Mem(mem))
+                .finish()
+        }
+        ("cmpxchg", [Mem(mem), Reg(src)])
+            if src.kind == Kind::General && src.size == 8 && mem.size.is_none_or(|s| s == 8) =>
+        {
+            Inst::new(&[0x0f, 0xb1])
+                .size(8)
+                .reg(*src, Rm::Mem(mem))
+                .finish()
+        }
         ("cpuid", []) => fixed(&[0x0f, 0xa2]),
         ("xgetbv", []) => fixed(&[0x0f, 0x01, 0xd0]),
         ("movsb", []) => fixed(&[0xa4]),
@@ -1670,6 +1687,8 @@ fn is_known(mnemonic: &str) -> bool {
         "mfence",
         "pause",
         "xchg",
+        "xadd",
+        "cmpxchg",
         "lock",
         "cpuid",
         "xgetbv",
@@ -2269,6 +2288,8 @@ mod tests {
             ("lock dec QWORD PTR [rdi - 8]", "f0 48 ff 4f f8"),
             ("lock inc QWORD PTR [r15 - 8]", "f0 49 ff 47 f8"),
             ("xchg QWORD PTR [rcx], rdx", "48 87 11"),
+            ("lock xadd QWORD PTR [rcx], rax", "f0 48 0f c1 01"),
+            ("lock cmpxchg QWORD PTR [rdx], rcx", "f0 48 0f b1 0a"),
             ("pause", "f3 90"),
         ]);
     }

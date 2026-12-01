@@ -16,6 +16,7 @@
 //! state in those and in slots below `rbp`.
 
 use super::fs::{routine_end, routine_start};
+use super::system::{wait_begin, wait_end};
 use crate::codegen::AssemblyGenerator;
 use crate::codegen::context::{
     FILE_BUFFER, INVALID_TEXT_CODE, NULL_IN_COMMAND_CODE, OUTPUT_KINDS, immortal_string,
@@ -339,9 +340,16 @@ fn pipes(r#gen: &mut dyn AssemblyGenerator, label: &str) {
         r#gen.emit("\tcall\tGetCurrentProcessId");
         r#gen.emit("\tmov\tr13d, eax");
         r#gen.emit("\tshl\tr13, 32");
-        r#gen.emit("\tmov\trax, QWORD PTR [rip + stone.os_run_pipes]");
-        r#gen.emit("\tinc\trax");
-        r#gen.emit("\tmov\tQWORD PTR [rip + stone.os_run_pipes], rax");
+        if r#gen.threaded() {
+            // tasks may run programs at once, so each takes its number atomically
+            r#gen.emit("\tmov\teax, 1");
+            r#gen.emit("\tlock xadd\tQWORD PTR [rip + stone.os_run_pipes], rax");
+            r#gen.emit("\tinc\trax");
+        } else {
+            r#gen.emit("\tmov\trax, QWORD PTR [rip + stone.os_run_pipes]");
+            r#gen.emit("\tinc\trax");
+            r#gen.emit("\tmov\tQWORD PTR [rip + stone.os_run_pipes], rax");
+        }
         r#gen.emit("\tor\tr13, rax");
         let digits = PIPE_PREFIX.len() as i64;
         r#gen.emit(&format!("\tlea\trdi, [rbp - {NAME}]"));
@@ -697,7 +705,9 @@ fn drain(r#gen: &mut dyn AssemblyGenerator, label: &str) {
     r#gen.emit(&format!("\tlea\trdx, [rbp - {WAITS}]"));
     r#gen.emit("\txor\tr8d, r8d"); // any of them
     r#gen.emit("\tmov\tr9d, -1"); // INFINITE
+    wait_begin(r#gen);
     r#gen.emit("\tcall\tWaitForMultipleObjects");
+    wait_end(r#gen);
     r#gen.emit("\tcmp\teax, r13d");
     r#gen.emit(&format!("\tjae\t{label}_wait_failed"));
     r#gen.emit("\tmov\teax, eax");
@@ -760,7 +770,9 @@ fn drain(r#gen: &mut dyn AssemblyGenerator, label: &str) {
 fn wait_for_program(r#gen: &mut dyn AssemblyGenerator) {
     r#gen.emit(&format!("\tmov\trcx, {}", slot(PROCESS_INFO)));
     r#gen.emit("\tmov\tedx, -1"); // INFINITE
+    wait_begin(r#gen);
     r#gen.emit("\tcall\tWaitForSingleObject");
+    wait_end(r#gen);
     r#gen.emit(&format!("\tmov\t{}, 0", slot(STATUS)));
     r#gen.emit(&format!("\tmov\trcx, {}", slot(PROCESS_INFO)));
     r#gen.emit(&format!("\tlea\trdx, [rbp - {STATUS}]"));

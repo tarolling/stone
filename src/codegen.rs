@@ -414,6 +414,14 @@ pub trait AssemblyGenerator {
     fn emit(&mut self, code: &str);
     /// Returns the processor and operating system this generator compiles for.
     fn target(&self) -> Target;
+    /// Returns whether the program may run on several threads, so the runtime keeps each
+    /// thread's state in its thread block and changes what threads share atomically. For
+    /// example, a program that calls `thread.spawn` is threaded, and one that never does is not,
+    /// unless `STONE_FORCE_THREADED` is set.
+    fn threaded(&self) -> bool;
+    /// Returns whether the program starts tasks, so its runtime has the pool of worker threads
+    /// that run them, which a worker that waits for the system hands its place in to another.
+    fn pooled(&self) -> bool;
     /// Gives the program's files, so the runtime errors of the compiled program point at their
     /// place in them as the interpreter's do. Without them, a runtime error prints only its
     /// message.

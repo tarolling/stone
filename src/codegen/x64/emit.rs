@@ -18,7 +18,7 @@ use crate::codegen::ir::{
     RcKind, Rounding, Terminator, VReg, variable_of,
 };
 use crate::codegen::regalloc::{Location, float_vregs, hints, linear_scan, parallel_moves};
-use crate::codegen::thread_block::{CALL_DEPTH, STACK_SIZE};
+use crate::codegen::thread_block::{CALL_DEPTH, PROBE_FRAME, PROBE_STEP, STACK_SIZE};
 use crate::codegen::{AssemblyGenerator, magic_signed};
 use crate::stdlib::{INDEX_RANGE, MAX_CALL_DEPTH};
 use std::collections::{HashMap, HashSet};
@@ -247,6 +247,25 @@ impl Frame {
 }
 
 impl X64Generator {
+    /// Lowers the stack by `bytes`. In a threaded program, a frame of more than
+    /// [`PROBE_FRAME`] bytes goes down a page at a time, touching each, so that it faults on the
+    /// guard under its thread block rather than step over it onto the block.
+    ///
+    /// For example, 40,000 bytes in a threaded program are nine steps of `sub rsp, 4096` and
+    /// `mov QWORD PTR [rsp], 0`, then `sub rsp, 3136`.
+    pub(super) fn lower_stack(&mut self, bytes: i64) {
+        let mut left = bytes;
+        if self.ctx.threaded && bytes as u64 > PROBE_FRAME {
+            let step = PROBE_STEP as i64;
+            while left > step {
+                self.emit(&format!("\tsub\trsp, {step}"));
+                self.emit("\tmov\tQWORD PTR [rsp], 0");
+                left -= step;
+            }
+        }
+        self.emit(&format!("\tsub\trsp, {left}"));
+    }
+
     /// Returns a label that stops the program with `message`, pointing at the instruction being
     /// emitted.
     fn fail_here(&mut self, message: &str) -> String {
@@ -308,7 +327,7 @@ impl X64Generator {
             self.emit(&format!("\tpush\t{reg}"));
         }
         if allocation.spill_slots > 0 {
-            self.emit(&format!("\tsub\trsp, {}", 8 * allocation.spill_slots));
+            self.lower_stack(8 * allocation.spill_slots as i64);
         }
 
         if !frame.is_main && !function.helper {
@@ -1819,7 +1838,7 @@ impl X64Generator {
                 }
                 // room for the results past the registers, above the arguments
                 if extra_results > 0 {
-                    self.emit(&format!("\tsub\trsp, {}", 8 * extra_results));
+                    self.lower_stack(8 * extra_results as i64);
                 }
                 // arguments past the sixth go on the stack, the first deepest
                 let extra = values.len().saturating_sub(ARG_REGS.len());

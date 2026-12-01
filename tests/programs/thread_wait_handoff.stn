@@ -1,0 +1,24 @@
+// a task that waits for the system lets another take its place on the pool's threads, so tasks
+// that wait for each other all run, however few processors there are: here every thread of the
+// pool waits for a file that only the last task writes
+use fs
+use os
+use thread
+
+fn wait_for_go(id: int) -> int:
+    ran = os.run("sh", ["-c", "while [ ! -f go ]; do sleep 0.01; done"]).unwrap()
+    ret id + ran.status
+
+fn say_go() -> bool:
+    ret fs.write("go", "now").is_ok()
+
+count = os.cpu_count()
+waiters = []
+for id in range(count):
+    waiters.append(thread.spawn(|| wait_for_go(id)))
+writer = thread.spawn(|| say_go())
+total = 0
+for w in waiters:
+    total += w.join()
+print(total * 2 == count * (count - 1))
+print(writer.join())

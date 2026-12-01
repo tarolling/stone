@@ -2743,6 +2743,24 @@ impl<'out> Interpreter<'out> {
     }
 
     fn call_method(&mut self, name: &str, receiver: Value, args: Vec<Value>) -> EvalResult<Value> {
+        // a worker of the pool waiting for the network lets another worker take its place
+        let waits = matches!(receiver, Value::Socket(_) | Value::Listener(_))
+            && crate::stdlib::thread::WAITING_METHODS.contains(&name);
+        match self.pool_program() {
+            Some(program) if waits => {
+                let program = program.clone();
+                task::Pool::wait_while(&program, || self.call_method_now(name, receiver, args))
+            }
+            _ => self.call_method_now(name, receiver, args),
+        }
+    }
+
+    fn call_method_now(
+        &mut self,
+        name: &str,
+        receiver: Value,
+        args: Vec<Value>,
+    ) -> EvalResult<Value> {
         match (name, &receiver, &args[..]) {
             ("eq", _, [other]) => Ok(Value::Bool(self.values_equal(&receiver, other, 0)?)),
             ("display", _, []) => {
@@ -3356,7 +3374,21 @@ impl<'out> Interpreter<'out> {
     }
 
     /// Calls the builtin or user-defined function named `name` with already evaluated arguments.
+    /// On a worker of the pool, a builtin that may wait for the system lets another worker take
+    /// its place meanwhile.
     fn call(&mut self, name: &str, args: Vec<Value>) -> EvalResult<Value> {
+        match self.pool_program() {
+            Some(program) if crate::stdlib::thread::WAITING_CALLS.contains(&name) => {
+                let program = program.clone();
+                task::Pool::wait_while(&program, || self.call_now(name, args))
+            }
+            _ => self.call_now(name, args),
+        }
+    }
+
+    /// Calls the builtin or user-defined function named `name`, as [`Self::call`] does, on this
+    /// thread whatever it waits for.
+    fn call_now(&mut self, name: &str, args: Vec<Value>) -> EvalResult<Value> {
         match (name, &args[..]) {
             ("print" | "eprint", _) => {
                 // the whole line, so a print that fails writes nothing

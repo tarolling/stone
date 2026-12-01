@@ -2743,6 +2743,107 @@ fn tasks_run_at_once_under_both_backends() {
 }
 
 #[test]
+fn waiting_tasks_do_not_hold_the_pool_under_both_backends() {
+    // four tasks per processor that each sleep 0.3 seconds take at least four naps on a thread
+    // per processor, but one when a sleeping task's thread hands its place to another
+    let source = "use os\nuse thread\nuse time\n\nfn nap(n: int) -> int:\n    time.sleep(0.3)\n    ret n\n\nstart = time.clock()\ncount = os.cpu_count() * 4 + 4\ntasks = []\nfor i in range(count):\n    tasks.append(thread.spawn(|| nap(i)))\ntotal = 0\nfor t in tasks:\n    total += t.join()\nprint(total * 2 == count * (count - 1), time.clock() - start < 0.9)\n";
+    let (_, outputs) = run_and_build_in("waiting_tasks", source);
+    for output in outputs {
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "true true\n");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_pool_shrinks_back_after_tasks_that_waited_under_both_backends() {
+    use std::io::BufRead;
+    // a burst of sleeping tasks starts a thread for each, which end once the tasks are done
+    let source = "use os\nuse thread\nuse time\n\nfn nap(n: int) -> int:\n    time.sleep(0.3)\n    ret n\n\ncount = os.cpu_count() * 4 + 4\ntasks = []\nfor i in range(count):\n    tasks.append(thread.spawn(|| nap(i)))\ntotal = 0\nfor t in tasks:\n    total += t.join()\ntime.sleep(0.3)\nprint(os.cpu_count())\ntime.sleep(1.0)\nprint(total * 2 == count * (count - 1))\n";
+    let dir = project("pool_shrinks", &[("main.stn", source)]);
+    let build = Command::new(env!("CARGO_BIN_EXE_stone"))
+        .args(["build", "main.stn", "-o", "out", "--no-gpu"])
+        .current_dir(&dir)
+        .output()
+        .expect("stone should run");
+    assert!(build.status.success(), "{build:?}");
+    let mut run = Command::new(env!("CARGO_BIN_EXE_stone"));
+    run.args(["run", "main.stn"]).current_dir(&dir);
+    let mut built = Command::new(dir.join("out"));
+    built.current_dir(&dir);
+    for mut command in [run, built] {
+        let mut child = command
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("the program should run");
+        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let cpus: usize = lines.next().unwrap().unwrap().parse().unwrap();
+        let threads = std::fs::read_dir(format!("/proc/{}/task", child.id()))
+            .unwrap()
+            .count();
+        assert_eq!(lines.next().unwrap().unwrap(), "true");
+        assert!(child.wait().unwrap().success());
+        // the main thread, a worker per processor, and the interpreter's own thread
+        assert!(
+            threads <= cpus + 2,
+            "{threads} threads for {cpus} processors"
+        );
+    }
+}
+
+/// Returns the start and length of each mapping of the running process `pid` with no access,
+/// from `/proc/<pid>/maps`.
+#[cfg(target_os = "linux")]
+fn inaccessible_mappings(pid: u32) -> Vec<(u64, u64)> {
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+    maps.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (start, end) = fields.next()?.split_once('-')?;
+            if fields.next()? != "---p" {
+                return None;
+            }
+            let start = u64::from_str_radix(start, 16).ok()?;
+            let end = u64::from_str_radix(end, 16).ok()?;
+            Some((start, end - start))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn every_thread_stack_has_a_guard_page_under_its_block() {
+    use std::io::BufRead;
+    // each thread's stack is 8 MiB at a multiple of 8 MiB, its block the first 256 KiB, and a
+    // 64 KiB guard right after it, which a stack growing past its end faults on
+    const STACK_SIZE: u64 = 8 << 20;
+    const BLOCK_SIZE: u64 = 256 << 10;
+    const GUARD: u64 = 64 << 10;
+    let source = "use thread\nuse time\n\nfn nap(n: int) -> int:\n    time.sleep(1.0)\n    ret n\n\na = thread.spawn(|| nap(1))\nb = thread.spawn(|| nap(2))\ntime.sleep(0.3)\nprint(\"ready\")\nprint(a.join() + b.join())\n";
+    let dir = project("guard_pages", &[("main.stn", source)]);
+    let build = Command::new(env!("CARGO_BIN_EXE_stone"))
+        .args(["build", "main.stn", "-o", "out", "--no-gpu"])
+        .current_dir(&dir)
+        .output()
+        .expect("stone should run");
+    assert!(build.status.success(), "{build:?}");
+    let mut child = Command::new(dir.join("out"))
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("the binary should run");
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(lines.next().unwrap().unwrap(), "ready");
+    let guards = inaccessible_mappings(child.id())
+        .into_iter()
+        .filter(|&(start, length)| start % STACK_SIZE == BLOCK_SIZE && length == GUARD)
+        .count();
+    assert_eq!(lines.next().unwrap().unwrap(), "3");
+    assert!(child.wait().unwrap().success());
+    // the main thread's stack and at least one worker's
+    assert!(guards >= 2, "{guards} guard pages");
+}
+
+#[test]
 fn many_tasks_share_a_pool_of_threads_under_both_backends() {
     // ten thousand tasks one after another, then ten thousand at once, which a thread per
     // processor runs, each freeing everything

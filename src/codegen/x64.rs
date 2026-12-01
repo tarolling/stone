@@ -204,6 +204,14 @@ impl AssemblyGenerator for X64Generator {
         self.target
     }
 
+    fn threaded(&self) -> bool {
+        self.ctx.threaded
+    }
+
+    fn pooled(&self) -> bool {
+        self.ctx.uses(&["stone.task_spawn"])
+    }
+
     fn set_sources(&mut self, sources: SourceMap) {
         self.ctx.set_sources(sources);
     }
@@ -1737,5 +1745,76 @@ mod tests {
         let splitting = assemble("x = \"a b\".split(\" \")\n").unwrap();
         assert!(splitting.contains("stone.str_split:"), "{splitting}");
         assert!(splitting.contains("empty separator"), "{splitting}");
+    }
+
+    #[test]
+    fn tasks_that_run_programs_on_windows_count_pipe_names_atomically() {
+        let source = "use os\nuse thread\n\nt = thread.spawn(|| os.run(\"cmd\", []).is_ok())\nprint(t.join())\n";
+        let text = assemble_for(source, "x86_64-windows");
+        assert!(
+            text.contains("\tlock xadd\tQWORD PTR [rip + stone.os_run_pipes], rax\n"),
+            "{text}"
+        );
+        // a program with one thread counts as before
+        let single = assemble_for(
+            "use os\n\nprint(os.run(\"cmd\", []).is_ok())\n",
+            "x86_64-windows",
+        );
+        assert!(!single.contains("xadd"));
+        assert!(single.contains("\tinc\trax\n\tmov\tQWORD PTR [rip + stone.os_run_pipes], rax\n"));
+    }
+
+    #[test]
+    fn tasks_that_open_windows_register_the_class_once() {
+        let source = "use gui\nuse thread\n\nfn show() -> bool:\n    ret gui.open(\"a\", 10, 10).is_ok()\n\nt = thread.spawn(|| show())\nprint(t.join())\n";
+        let text = assemble_for(source, "x86_64-windows");
+        // one thread claims the registration, and the others wait until it is done
+        for piece in [
+            "\tlock cmpxchg\tQWORD PTR [rip + stone.win_class], rcx\n",
+            "\tpause\n",
+            "\tcall\tRegisterClassExW\n\tmov\tQWORD PTR [rip + stone.win_class], 2\n",
+        ] {
+            assert!(text.contains(piece), "{piece:?} in {text}");
+        }
+        let single = assemble_for(
+            "use gui\n\nprint(gui.open(\"a\", 10, 10).is_ok())\n",
+            "x86_64-windows",
+        );
+        assert!(!single.contains("cmpxchg"));
+    }
+
+    #[test]
+    fn a_threaded_program_touches_each_page_of_a_large_frame() {
+        use crate::codegen::thread_block::PROBE_FRAME;
+        let bytes = 3 * PROBE_FRAME as i64 + 8;
+        let mut threaded = X64Generator::new();
+        threaded.ctx.threaded = true;
+        threaded.lower_stack(bytes);
+        let probes = threaded
+            .output
+            .matches("\tsub\trsp, 4096\n\tmov\tQWORD PTR [rsp], 0\n");
+        assert_eq!(
+            probes.count() as i64,
+            (bytes - 1) / 4096,
+            "{}",
+            threaded.output
+        );
+        crate::codegen::asm::assemble(
+            &format!("\t.text\n{}", threaded.output),
+            crate::codegen::Architecture::X64,
+        )
+        .unwrap();
+        assert!(threaded.output.ends_with(&format!(
+            "\tsub\trsp, {}\n",
+            bytes - 4096 * ((bytes - 1) / 4096)
+        )));
+        // a small frame, or any frame of a program on one thread, lowers the stack at once
+        let mut small = X64Generator::new();
+        small.ctx.threaded = true;
+        small.lower_stack(PROBE_FRAME as i64);
+        let mut single = X64Generator::new();
+        single.lower_stack(bytes);
+        assert_eq!(small.output, format!("\tsub\trsp, {PROBE_FRAME}\n"));
+        assert_eq!(single.output, format!("\tsub\trsp, {bytes}\n"));
     }
 }

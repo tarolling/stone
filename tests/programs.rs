@@ -69,14 +69,25 @@ const NOT_ON_WINDOWS: &[(&str, &str)] = &[
         "os_run",
         "it runs sh and other Unix programs; os_run_windows is its twin",
     ),
+    (
+        "thread_os_run",
+        "it runs sh from tasks; thread_os_run_windows is its twin",
+    ),
+    ("thread_wait_handoff", "it waits for a file in a loop of sh"),
 ];
 
 /// Programs about what only Windows has, which only Windows backends run, as
 /// `(file stem, reason)`.
-const ONLY_ON_WINDOWS: &[(&str, &str)] = &[(
-    "os_run_windows",
-    "it runs cmd.exe and other Windows programs; os_run is its twin",
-)];
+const ONLY_ON_WINDOWS: &[(&str, &str)] = &[
+    (
+        "os_run_windows",
+        "it runs cmd.exe and other Windows programs; os_run is its twin",
+    ),
+    (
+        "thread_os_run_windows",
+        "it runs cmd.exe from tasks; thread_os_run is its twin",
+    ),
+];
 
 /// A way of executing a stone program.
 #[derive(Clone, Copy)]

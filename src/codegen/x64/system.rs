@@ -45,6 +45,10 @@ pub enum Sys {
     /// Starts a thread at the code `rdi`, with `rsi` in `rcx`, returning its handle, which only
     /// Windows asks for, since Linux starts threads with [`Sys::Clone`].
     ThreadStart,
+    /// `mprotect` of the `rsi` bytes at `rdi`, which the runtime makes only with `rdx` 0, so that
+    /// touching them faults: the guard page under each thread block. Windows protects them with
+    /// `VirtualProtect`, always as `PAGE_NOACCESS`.
+    Mprotect,
     Socket,
     Connect,
     Bind,
@@ -71,7 +75,7 @@ pub enum Sys {
 
 impl Sys {
     /// Every call, in the order the Windows shims are emitted.
-    pub const ALL: [Sys; 37] = [
+    pub const ALL: [Sys; 38] = [
         Sys::Read,
         Sys::Write,
         Sys::Close,
@@ -95,6 +99,7 @@ impl Sys {
         Sys::Futex,
         Sys::ExitThread,
         Sys::ThreadStart,
+        Sys::Mprotect,
         Sys::Socket,
         Sys::Connect,
         Sys::Bind,
@@ -118,6 +123,25 @@ impl Sys {
             .position(|&call| call == Sys::Socket)
             .unwrap()..]
             .contains(&self)
+    }
+
+    /// Returns whether the call may wait for something other than the processor (the time, a
+    /// connection, or another process) for long, so that a worker of the pool waiting in it lets
+    /// another take its place. A futex wait is not one, since a parked worker waits in one too;
+    /// a join waits around its own.
+    ///
+    /// For example, `Sys::Nanosleep.waits()` is true and `Sys::Write.waits()` false.
+    pub fn waits(self) -> bool {
+        matches!(
+            self,
+            Sys::Nanosleep
+                | Sys::Connect
+                | Sys::Accept4
+                | Sys::Sendto
+                | Sys::Recvfrom
+                | Sys::Poll
+                | Sys::Lookup
+        )
     }
 
     /// Returns the call's Linux system call number, or `None` for one Linux has not.
@@ -148,6 +172,7 @@ impl Sys {
             Sys::Futex => 202,
             Sys::ExitThread => 60,
             Sys::ThreadStart => return None,
+            Sys::Mprotect => 10,
             Sys::Socket => 41,
             Sys::Connect => 42,
             Sys::Bind => 49,
@@ -191,6 +216,7 @@ impl Sys {
             Sys::Futex => "futex",
             Sys::ExitThread => "exit",
             Sys::ThreadStart => "thread_start",
+            Sys::Mprotect => "mprotect",
             Sys::Socket => "socket",
             Sys::Connect => "connect",
             Sys::Bind => "bind",
@@ -219,6 +245,10 @@ impl Sys {
 ///
 /// On Linux that is `mov eax, n` and `syscall`. On Windows it calls the call's shim.
 pub fn system_call(r#gen: &mut dyn AssemblyGenerator, call: Sys) {
+    let waits = call.waits();
+    if waits {
+        wait_begin(r#gen);
+    }
     match r#gen.target().os {
         Os::Windows => r#gen.emit(&format!("\tcall\t{}", call.shim())),
         _ => {
@@ -228,5 +258,26 @@ pub fn system_call(r#gen: &mut dyn AssemblyGenerator, call: Sys) {
             r#gen.emit(&format!("\tmov\teax, {number}"));
             r#gen.emit("\tsyscall");
         }
+    }
+    if waits {
+        wait_end(r#gen);
+    }
+}
+
+/// Emits what comes before a call into the system that may wait, in a program that starts
+/// tasks: a worker of the pool stops counting as busy until [`wait_end`], so the pool may start
+/// another worker for the tasks still queued (see `thread::thread_runtime`). It changes no
+/// register, so it goes before any system call.
+pub fn wait_begin(r#gen: &mut dyn AssemblyGenerator) {
+    if r#gen.pooled() {
+        r#gen.emit("\tcall\t.Lpool_wait");
+    }
+}
+
+/// Emits what comes after a call into the system that [`wait_begin`] went before: the worker
+/// counts as busy again. It changes no register but the flags, so it goes right after the call.
+pub fn wait_end(r#gen: &mut dyn AssemblyGenerator) {
+    if r#gen.pooled() {
+        r#gen.emit("\tcall\t.Lpool_woke");
     }
 }

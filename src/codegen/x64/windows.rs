@@ -748,6 +748,21 @@ fn shim_body(r#gen: &mut dyn AssemblyGenerator, call: Sys, done: &str) {
             emit(r#gen, &format!("\tjnz\t{done}"));
             fail(r#gen);
         }
+        Sys::Mprotect => {
+            // no access at all, the only protection the runtime asks for; the old one goes in a
+            // local slot
+            emit(r#gen, "\tmov\trcx, rdi");
+            emit(r#gen, "\tmov\trdx, rsi");
+            emit(r#gen, "\tmov\tr8d, 1"); // PAGE_NOACCESS
+            emit(r#gen, "\tlea\tr9, [rsp + 64]");
+            emit(r#gen, "\tcall\tVirtualProtect");
+            emit(r#gen, "\ttest\teax, eax");
+            emit(r#gen, &format!("\tjz\t{}", label("failed")));
+            emit(r#gen, "\txor\teax, eax");
+            emit(r#gen, &format!("\tjmp\t{done}"));
+            emit(r#gen, &format!("{}:", label("failed")));
+            fail(r#gen);
+        }
         Sys::Futex => {
             // waits while the word holds the value, or wakes one waiter or all of them
             emit(r#gen, "\tmov\trcx, rdi");

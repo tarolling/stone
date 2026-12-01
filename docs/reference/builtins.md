@@ -2430,7 +2430,10 @@ it like a builtin module, with `use thread` to call `thread.spawn(f)`, or with
 `use thread.spawn` to call `spawn(f)`. Like `net`, it is written in stone. A file named
 `thread.stn` next to the entry file cannot be imported. Both `stone run` and `stone build` run
 tasks on a pool of threads, one per processor, which takes them in the order they started; a
-task no thread has taken yet when it is joined runs on the thread that joins it.
+task no thread has taken yet when it is joined runs on the thread that joins it. A task that
+waits for something other than a processor (`time.sleep`, `os.run`, a connection's reads,
+writes, and accepts, or a join of a task that is running) lets the pool start another thread
+meanwhile, and the pool shrinks back to one per processor once the tasks that waited go on.
 
 A task is a `thread.task[T]`, a struct a signature can name, as in `fn wait(t: thread.task[int])`.
 It runs a function that takes no arguments, usually a closure, and gives what the function

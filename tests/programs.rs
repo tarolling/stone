@@ -106,6 +106,10 @@ enum Backend {
     /// pass removed on a proof is still made, and fails with `compiler bug` if the proof was
     /// wrong.
     Verify,
+    /// `stone build` for the host with `STONE_FORCE_THREADED` set, so each program keeps its
+    /// runtime state in a thread block at the bottom of a stack of its own, as one that starts
+    /// tasks does.
+    Threaded,
 }
 
 /// A target level the golden programs are built for, and how its programs run.
@@ -147,6 +151,7 @@ impl Backend {
             Backend::GpuDevice => "build-gpu-device",
             Backend::GpuSimulate => "build-gpu-simulate",
             Backend::Verify => "build-verify",
+            Backend::Threaded => "build-threaded",
         }
     }
 }
@@ -412,7 +417,8 @@ fn execute(program: &Path, backend: Backend) -> Result<Outcome, String> {
         | Backend::Gpu
         | Backend::GpuDevice
         | Backend::GpuSimulate
-        | Backend::Verify => {
+        | Backend::Verify
+        | Backend::Threaded => {
             let suffix = match backend {
                 Backend::Windows(_) => ".exe",
                 Backend::Build
@@ -420,7 +426,8 @@ fn execute(program: &Path, backend: Backend) -> Result<Outcome, String> {
                 | Backend::Gpu
                 | Backend::GpuDevice
                 | Backend::GpuSimulate
-                | Backend::Verify => std::env::consts::EXE_SUFFIX,
+                | Backend::Verify
+                | Backend::Threaded => std::env::consts::EXE_SUFFIX,
                 _ => "",
             };
             let exe = Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -458,6 +465,9 @@ fn execute(program: &Path, backend: Backend) -> Result<Outcome, String> {
                 }
                 Backend::Verify => {
                     build.env("STONE_VERIFY_FACTS", "1");
+                }
+                Backend::Threaded => {
+                    build.env("STONE_FORCE_THREADED", "1");
                 }
                 Backend::Level(level) => {
                     let system = if cfg!(windows) { "windows" } else { "linux" };
@@ -655,6 +665,13 @@ fn compiler_matches_expected() {
 #[test]
 fn verified_compiler_matches_expected() {
     check_all(Backend::Verify);
+}
+
+/// Builds every program as one that starts tasks is built, with each thread's runtime state in
+/// a block at the bottom of its own stack, so every runtime routine is tested reaching it there.
+#[test]
+fn threaded_compiler_matches_expected() {
+    check_all(Backend::Threaded);
 }
 
 #[test]

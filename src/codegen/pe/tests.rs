@@ -292,12 +292,15 @@ use fs
 use random
 use gui
 use net
+use thread
 print(args(), os.env(\"A\"), os.hostname(), os.cpu_count(), os.pid(), os.cwd())
 print(time.now(), time.clock(), random.randint(1, 6), input(\"\"))
 print(fs.read(\"a\"), fs.write(\"a\", \"b\"), fs.append(\"a\", \"b\"), fs.list_dir(\".\"))
 print(fs.exists(\"a\"), fs.remove(\"a\"), fs.make_dir(\"d\"))
 print(os.run(\"cmd\", [\"/c\"]))
 time.sleep(0)
+task = thread.spawn(|| os.pid())
+print(task.join())
 xs = [0]
 for i in range(100000):
     xs.append(i)
@@ -341,7 +344,9 @@ match net.listen(\"127.0.0.1\", 0):
     )
     .unwrap();
     assembly.push_str(&crate::codegen::gpu::image::assembly(&image));
-    for call in Sys::ALL {
+    // Linux's threads, which Windows starts through ThreadStart and leaves by returning
+    let linux_only = [Sys::Clone, Sys::ExitThread];
+    for call in Sys::ALL.into_iter().filter(|c| !linux_only.contains(c)) {
         assert!(
             assembly.contains(&format!("{}:", call.shim())),
             "no shim for {call:?}"

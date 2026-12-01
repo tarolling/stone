@@ -652,6 +652,14 @@ Builtin modules, imported with `use math` (or `use math.sqrt`):
   `json.value` is an enum: `null`, `boolean(bool)`, `integer(int)` (no fraction or exponent,
   fits in an int), `number(float)`, `text(str)`, `array(list[value])`, and
   `object(map[str, value])`, matched as `case json.value.integer(n):`
+- `thread`: `spawn(f)` starts a task that calls `f`, a function taking no arguments (usually a
+  closure such as `|| total(xs)`), on another thread and gives a `thread.task[T]` at once;
+  `t.join()` waits and gives what `f` returned, and `t.is_done()` tells without waiting.
+  `map(xs, f)` is `xs.map(f)` spread over every processor. A closure holds copies, so tasks share
+  nothing; a function a task calls may read only globals assigned once before any task starts
+  and never changed (pass anything else in through the closure), and a task takes and gives
+  back no `socket` or other handle and never reads input. What a task prints appears when it is
+  joined, and an error in a task stops the program when the task is joined.
 
 On Windows, programs cannot use `net.connect_unix` yet: building one for Windows, or running or
 checking one there, is an error.

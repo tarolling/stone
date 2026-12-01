@@ -11,6 +11,7 @@ pub mod macho;
 pub mod pe;
 pub mod regalloc;
 pub mod sha256;
+pub mod thread_block;
 pub mod x64;
 
 use std::fmt;

@@ -1720,7 +1720,10 @@ impl Arm64Generator {
                 // the return address a runtime error's walk up the calls finds
                 let returned = match callee {
                     Callee::User(_) | Callee::Value(_) => self.ctx.return_label(false, self.span),
-                    Callee::Helper(_) => self.ctx.return_label(true, self.span),
+                    // a join raises the error its task stopped with, from inside the runtime
+                    Callee::Helper(_) | Callee::Runtime("stone.task_join") => {
+                        self.ctx.return_label(true, self.span)
+                    }
                     _ => None,
                 };
                 if let Some(label) = returned {

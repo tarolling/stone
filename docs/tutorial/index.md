@@ -25,6 +25,7 @@ modules
 errors
 networking
 windows
+threads
 ```
 
 ## Your first program

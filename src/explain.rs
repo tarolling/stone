@@ -62,6 +62,9 @@ pub enum Code {
     Dependency,
     TraitValue,
     Constant,
+    TaskGlobal,
+    TaskHandle,
+    TaskInput,
 }
 
 /// What `stone explain` says about a [`Code`]: a title, a longer text, and a program that
@@ -140,6 +143,9 @@ impl Code {
         Code::Dependency,
         Code::TraitValue,
         Code::Constant,
+        Code::TaskGlobal,
+        Code::TaskHandle,
+        Code::TaskInput,
     ];
 
     /// Returns the code as written, such as `E0006` for [`Code::Mismatch`].
@@ -1981,6 +1987,114 @@ print(buffer)
             r#"const buffer = 64 * 1024
 
 print(buffer)
+"#,
+        )],
+        target: None,
+    },
+    Explanation {
+        code: Code::TaskGlobal,
+        id: "E0051",
+        title: r#"a task that reads a global that may change"#,
+        text: r#"A task runs on a thread of its own while the code that started it goes on, and the functions it
+calls read globals as they are when they read them. So a task may read, directly or through the
+functions it calls, only a global that is settled: one top-level statement, outside any block,
+assigns it before any statement that may start a task, and nothing assigns or changes it after.
+
+Pass any other value in instead: a closure takes a copy of each variable it uses where it is
+written, so `|| f(limit)` gives the task `limit` as it was then."#,
+        failing: &[(
+            r#"main.stn"#,
+            r#"use thread
+
+limit = 10
+
+fn clamp(n: int) -> int:
+    ret n.min(limit)
+
+t = thread.spawn(|| clamp(30))
+limit = 20
+print(t.join())
+"#,
+        )],
+        fixed: &[(
+            r#"main.stn"#,
+            r#"use thread
+
+fn clamp(n: int, limit: int) -> int:
+    ret n.min(limit)
+
+limit = 10
+t = thread.spawn(|| clamp(30, limit))
+limit = 20
+print(t.join(), limit)
+"#,
+        )],
+        target: None,
+    },
+    Explanation {
+        code: Code::TaskHandle,
+        id: "E0052",
+        title: r#"a task that takes or gives back a handle"#,
+        text: r#"A handle, a `socket`, `listener`, window, or `task`, is not a value: every copy of it is the same
+connection or thread, so two threads holding one could use it at once. A task's closure cannot
+capture one, a task cannot be given one, and a task cannot return one. Open the connection in
+the task instead, or pass in what it should send and give back what it read."#,
+        failing: &[(
+            r#"main.stn"#,
+            r#"use net
+use thread
+
+fn everything(s: socket) -> result[str, str]:
+    ret s.read_all()
+
+s = net.connect("localhost", 8080).unwrap()
+t = thread.spawn(|| everything(s))
+print(t.join())
+"#,
+        )],
+        fixed: &[(
+            r#"main.stn"#,
+            r#"use net
+use thread
+
+fn everything(host: str) -> result[str, str]:
+    s = net.connect(host, 8080)?
+    ret s.read_all()
+
+t = thread.spawn(|| everything("localhost"))
+print(t.join())
+"#,
+        )],
+        target: None,
+    },
+    Explanation {
+        code: Code::TaskInput,
+        id: "E0053",
+        title: r#"a task that reads input"#,
+        text: r#"The program's input belongs to its main thread: if tasks read it too, which line each got would
+depend on how the threads ran. A task cannot call `input` or `eof`, directly or through the
+functions it calls. Read the input before starting the task, and pass it in."#,
+        failing: &[(
+            r#"main.stn"#,
+            r#"use thread
+
+fn ask(prompt: str) -> str:
+    ret input(prompt).unwrap_or("")
+
+t = thread.spawn(|| ask("name? "))
+print(t.join())
+"#,
+        )],
+        fixed: &[(
+            r#"main.stn"#,
+            r#"use thread
+
+fn greet(name: str) -> str:
+    ret "hello, {name}"
+
+name = input("name? ").unwrap_or("")
+t = thread.spawn(|| greet(name))
+print(t.join())
 "#,
         )],
         target: None,

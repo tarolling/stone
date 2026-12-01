@@ -1,0 +1,23 @@
+// an error in a task its joiner runs reads as it does from any other task
+use os
+use thread
+use time
+
+fn nap() -> int:
+    time.sleep(0.2)
+    ret 1
+
+fn pick(xs: list[int], i: int) -> int:
+    print("picking {i}")
+    ret xs[i]
+
+fn outer(i: int) -> int:
+    inner = thread.spawn(|| pick([1, 2], i))
+    ret inner.join()
+
+busy = []
+for i in range(os.cpu_count()):
+    busy.append(thread.spawn(nap))
+late = thread.spawn(|| outer(5))
+print(late.join())
+print("never printed")

@@ -227,6 +227,36 @@ same moment under `stone run` and in a built program. A closure that captured on
 so the connection stays open until the closure, too, is used for the last time. `close()` closes
 one sooner.
 
+Value semantics is also what makes threads safe without asking anything of the programmer. Two
+threads can only race on a value both can reach and one can change, and stone has no such value:
+a task of the `thread` module runs a closure, which holds copies, so `thread.spawn(|| total(xs))`
+never sees a later change to `xs`. What is left is checked: the functions a task calls may read
+only globals assigned once before any task starts and never changed, and a task cannot take or
+give back a handle, since copies of a handle are the same connection. There is no `Send`, no
+lock, and no `mut`. A task's output is kept until it is joined and written then, so a program
+prints the same however its threads are scheduled, and a task nothing joins is joined right after
+its last use, as a connection closes there.
+
+Status: both backends run tasks on a pool of threads, one per processor, and the checker enforces the rules
+above (`E0051` to `E0053`). A compiled program that starts tasks keeps the runtime's own state,
+such as its allocator's free lists and its count of nested calls, in a block at the bottom of
+each thread's stack, which code finds by clearing the stack pointer's low bits, so no thread
+shares it and no lock guards it, and a call costs no more than before. Objects keep plain
+reference counts until a task is started with them: then every object the task's closure
+reaches, and every global it reads, is marked shared by making its count negative, and only a
+shared object's count changes atomically. A program that never starts a task assembles exactly
+as before. A spawn queues its task and wakes a parked worker, or starts one while there are
+fewer than the machine has processors; a worker's thread is a `clone` onto the runtime's stack
+on Linux, a `CreateThread` on Windows, and a `pthread_create` on macOS, whose start moves to the
+runtime's stack at once, and it parks on a word with `futex`, `WaitOnAddress`, or
+`__ulock_wait`. A join that finds its task still queued runs it on its own thread, on a stack
+of the task's, so a task waiting for the tasks it started never waits for a thread, and
+starting and joining a task costs a few microseconds. `stone run` keeps a pool too, each worker
+an interpreter that defines the program once. A task that fails leaves its stack as it was, so
+the thread that joins it writes the error with the task's calls and then its own, as
+`stone run` does. Next: a guard page below each stack, and tasks for I/O that a pool of one
+thread per processor would make wait for one another.
+
 ## Fast like Rust
 
 A compiled stone program should run about as fast as the equivalent C or Rust. The

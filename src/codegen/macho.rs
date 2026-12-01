@@ -35,7 +35,7 @@ pub const PAGE: u64 = 0x4000;
 
 /// The `libSystem` functions a program may call, each through `bl` with its C name, such as
 /// `bl write`. Any other undefined symbol is an error.
-pub const SYSTEM_FUNCTIONS: [&str; 37] = [
+pub const SYSTEM_FUNCTIONS: [&str; 40] = [
     "read",
     "write",
     "mmap",
@@ -72,6 +72,9 @@ pub const SYSTEM_FUNCTIONS: [&str; 37] = [
     "sendto",
     "recvfrom",
     "getsockopt",
+    "pthread_create",
+    "__ulock_wait",
+    "__ulock_wake",
     "__error",
 ];
 

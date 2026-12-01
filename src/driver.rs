@@ -559,7 +559,9 @@ fn compile_with(
         Os::Windows => Some(image::Carry::Modules),
         Os::MacOs => None,
     };
-    let launch = if !gpu_build || carry.is_none() {
+    // the planner keeps its state for one thread, so a program that starts tasks computes on the
+    // processor
+    let launch = if !gpu_build || carry.is_none() || starts_tasks(&checked.module) {
         codegen::gpu::Launch::Never
     } else if simulate {
         codegen::gpu::Launch::Simulated
@@ -943,6 +945,14 @@ pub fn unsupported(module: &Mod, sources: &SourceMap, os: Os) -> Vec<Diagnostic>
     }
     errors.sort_by_key(|d| (d.span.file, d.span.start));
     errors
+}
+
+/// Returns whether `module` has the `thread` module's `spawn`, and so may start tasks.
+fn starts_tasks(module: &Mod) -> bool {
+    let Mod::Module { body } = module;
+    body.iter().any(|stmt| {
+        matches!(&stmt.kind, crate::ast::StmtKind::FunctionDef { name, .. } if name == "thread.spawn")
+    })
 }
 
 /// The name of the directory, next to a program's entry file, that `stone build` writes to.

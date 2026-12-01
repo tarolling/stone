@@ -34,6 +34,17 @@ pub enum Sys {
     /// The number of processors, which only Windows asks for, since Linux reads it from
     /// [`CPU_ONLINE`](crate::codegen::context::CPU_ONLINE).
     CpuCount,
+    /// Linux's `clone`, which starts a task's thread on a stack of its own.
+    Clone,
+    /// Linux's `futex`, private to the process: waits while the 32-bit word `rdi` holds `rdx`
+    /// (`rsi` 128), or wakes `rdx` threads waiting on it (`rsi` 129). Windows waits with
+    /// `WaitOnAddress`.
+    Futex,
+    /// Linux's `exit`, which ends only the calling thread.
+    ExitThread,
+    /// Starts a thread at the code `rdi`, with `rsi` in `rcx`, returning its handle, which only
+    /// Windows asks for, since Linux starts threads with [`Sys::Clone`].
+    ThreadStart,
     Socket,
     Connect,
     Bind,
@@ -60,7 +71,7 @@ pub enum Sys {
 
 impl Sys {
     /// Every call, in the order the Windows shims are emitted.
-    pub const ALL: [Sys; 33] = [
+    pub const ALL: [Sys; 37] = [
         Sys::Read,
         Sys::Write,
         Sys::Close,
@@ -80,6 +91,10 @@ impl Sys {
         Sys::Faccessat,
         Sys::Getrandom,
         Sys::CpuCount,
+        Sys::Clone,
+        Sys::Futex,
+        Sys::ExitThread,
+        Sys::ThreadStart,
         Sys::Socket,
         Sys::Connect,
         Sys::Bind,
@@ -129,6 +144,10 @@ impl Sys {
             Sys::Faccessat => 269,
             Sys::Getrandom => 318,
             Sys::CpuCount => return None,
+            Sys::Clone => 56,
+            Sys::Futex => 202,
+            Sys::ExitThread => 60,
+            Sys::ThreadStart => return None,
             Sys::Socket => 41,
             Sys::Connect => 42,
             Sys::Bind => 49,
@@ -168,6 +187,10 @@ impl Sys {
             Sys::Faccessat => "faccessat",
             Sys::Getrandom => "getrandom",
             Sys::CpuCount => "cpu_count",
+            Sys::Clone => "clone",
+            Sys::Futex => "futex",
+            Sys::ExitThread => "exit",
+            Sys::ThreadStart => "thread_start",
             Sys::Socket => "socket",
             Sys::Connect => "connect",
             Sys::Bind => "bind",

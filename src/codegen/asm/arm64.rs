@@ -436,6 +436,20 @@ struct Access {
 
 /// Encodes a load or store of `rt` at the memory operand `mem`, followed by the post-index
 /// immediate `post` if there is one. `unscaled` forces the `ldur`/`stur` form.
+/// Parses the memory operand of an exclusive or ordered access, a 64-bit base register with no
+/// offset, as `[x9]` or `[sp]`, and returns the register's number.
+fn exclusive_base(text: &str) -> Result<u32> {
+    let inner = text
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .ok_or_else(|| format!("bad memory operand '{text}'"))?;
+    let rn = gpr_or_sp(inner.trim()).or_else(|_| xreg(inner.trim()))?;
+    if rn.kind != Kind::X {
+        return Err(format!("bad memory operand '{text}'"));
+    }
+    Ok(rn.num)
+}
+
 fn load_store(
     access: Access,
     rt: Reg,
@@ -1266,6 +1280,42 @@ fn encode(mnemonic: &str, operands: &[&str]) -> Result<Word> {
             count(0)?;
             Ok((0xd503201f, None))
         }
+        // exclusive and ordered accesses of a doubleword, which atomic counts are made of
+        "ldxr" | "ldaxr" | "ldar" | "stlr" => {
+            count(2)?;
+            let rt = gpr(operands[0])?;
+            let rn = exclusive_base(operands[1])?;
+            let opcode = match mnemonic {
+                "ldxr" => 0xc85f7c00,
+                "ldaxr" => 0xc85ffc00,
+                "ldar" => 0xc8dffc00,
+                _ => 0xc89ffc00,
+            };
+            // a 32-bit register clears the size's upper bit
+            let size = if rt.kind == Kind::W { 1 << 30 } else { 0 };
+            Ok((opcode & !size | rn << 5 | rt.num, None))
+        }
+        "stxr" | "stlxr" => {
+            count(3)?;
+            let rs = gpr(operands[0])?;
+            if rs.kind != Kind::W {
+                return Err(format!("'{}' must be a 32-bit register", operands[0]));
+            }
+            let rt = xreg(operands[1])?;
+            let rn = exclusive_base(operands[2])?;
+            let opcode = match mnemonic {
+                "stxr" => 0xc8007c00,
+                _ => 0xc800fc00,
+            };
+            Ok((opcode | rs.num << 16 | rn << 5 | rt.num, None))
+        }
+        "dmb" => {
+            count(1)?;
+            if operands[0] != "ish" {
+                return Err(format!("only dmb ish is supported, not '{}'", operands[0]));
+            }
+            Ok((0xd5033bbf, None))
+        }
         "dsb" => {
             count(1)?;
             if operands[0] != "sy" {
@@ -1697,6 +1747,14 @@ mod tests {
             ("blr x3", "d63f0060"),
             ("svc #0", "d4000001"),
             ("dsb sy", "d5033f9f"),
+            ("ldxr x16, [x9]", "c85f7d30"),
+            ("ldaxr x1, [x0]", "c85ffc01"),
+            ("stxr w2, x1, [x0]", "c8027c01"),
+            ("stlxr w17, x16, [x9]", "c811fd30"),
+            ("ldar x1, [x0]", "c8dffc01"),
+            ("ldar w2, [x0]", "88dffc02"),
+            ("stlr x16, [x9]", "c89ffd30"),
+            ("dmb ish", "d5033bbf"),
         ]);
     }
 

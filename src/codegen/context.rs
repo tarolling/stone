@@ -565,6 +565,10 @@ pub fn immortal_bytes(r#gen: &mut dyn AssemblyGenerator, label: &str, bytes: &[u
     r#gen.emit(&format!("\t.string \"{}\"", escape_bytes(bytes)));
 }
 
+/// The environment variable that makes every build lay out its runtime state as a program that
+/// starts threads does, which tests set to run every program that way.
+pub const FORCE_THREADED: &str = "STONE_FORCE_THREADED";
+
 /// What a backend knows about the program it is compiling, apart from the assembly it writes.
 #[derive(Default)]
 pub struct Context {
@@ -627,6 +631,9 @@ pub struct Context {
     pub tests: Option<Vec<String>>,
     /// What optimizing does beyond optimizing, such as keeping removed checks to verify them.
     pub optimizer: Options,
+    /// Whether the program may run on several threads, so each thread keeps its own runtime
+    /// state in a block at the bottom of its stack ([`crate::codegen::thread_block`]).
+    pub threaded: bool,
 }
 
 impl Context {
@@ -684,6 +691,8 @@ impl Context {
     /// Lowers the checked `module` to IR for a program that runs on `os`, then notes every
     /// runtime routine it calls and whether it counts references.
     pub fn lower(&mut self, module: &Mod, os: Os) -> Result<(), String> {
+        // tests build every program as one that starts threads would be
+        self.threaded |= std::env::var_os(FORCE_THREADED).is_some();
         let tests = self.tests.as_deref();
         self.program = lower_with(module, &self.analysis, os, self.gpu_launch, tests)?;
         for function in &mut self.program.functions {
@@ -730,6 +739,14 @@ impl Context {
         }
         if self.runtime.contains("stone.fs_list_dir") {
             self.runtime.insert("stone.list_sort_str");
+        }
+        // a program that starts tasks runs on several threads
+        if self.runtime.contains("stone.task_spawn") {
+            self.threaded = true;
+            // the pool starts a worker per processor
+            self.runtime.insert("stone.os_cpu_count");
+            // whoever joins a failed task writes its error
+            self.needs_fail = true;
         }
         self.counts_references = self.needs_strings() || self.needs_lists() || self.needs_enums();
         Ok(())
@@ -1136,6 +1153,7 @@ impl Context {
             "stone.net_listen",
             "stone.net_accept",
             "stone.win_open",
+            "stone.task_spawn",
         ])
     }
 

@@ -1,0 +1,17 @@
+// a task's random numbers start from one its starter draws, so a seeded program draws the same
+// numbers each run
+use random
+use thread
+
+fn rolls(n: int) -> list[int]:
+    out = []
+    for _ in range(n):
+        out.append(random.randint(1, 6))
+    ret out
+
+random.seed(42)
+a = thread.spawn(|| rolls(5))
+b = thread.spawn(|| rolls(5))
+print(a.join())
+print(b.join())
+print(rolls(5))

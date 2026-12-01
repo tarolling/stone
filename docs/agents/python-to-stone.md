@@ -16,9 +16,11 @@ since stone copies values.
    sometimes `None`, a name reused for an int and then a float, or a list that mixes types). Find
    arithmetic that could pass 64 bits, such as products in hashes and random number generators,
    and check that every intermediate value stays below 2^63, or the result will wrap. Decide how each will be translated
-   before converting anything. If something cannot be translated (threads, third-party
-   libraries, TLS, or on Windows, Unix sockets), say so up front and ask whether to
-   continue.
+   before converting anything. If something cannot be translated (threads that share
+   state through locks or queues, since stone's `thread` module only starts tasks and joins
+   them; third-party libraries; TLS; or on Windows, Unix sockets), say so up front and ask
+   whether to continue. A pool that maps a function over a list is `thread.map(xs, f)`, and a
+   `ThreadPoolExecutor` whose futures are awaited is `thread.spawn(|| f(x))` and `t.join()`.
 2. **Choose the types.** Write down a stone signature for every function: each parameter's type
    and the return type. A value that may be missing becomes `option[T]`; a value that is one of
    several shapes becomes an `enum`; a class becomes a `struct`; a function that mutates an

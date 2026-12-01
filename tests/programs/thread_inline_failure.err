@@ -1,0 +1,20 @@
+thread_inline_failure.stn:12:9: error: list index out of range (index 5, length 2)
+   |
+12 |     ret xs[i]
+   |         ^^^^^
+thread_inline_failure.stn:15:29: called from here
+   |
+15 |     inner = thread.spawn(|| pick([1, 2], i))
+   |                             ^^^^^^^^^^^^^^^
+thread_inline_failure.stn:16:9: called from here
+   |
+16 |     ret inner.join()
+   |         ^^^^^^^^^^^^
+thread_inline_failure.stn:21:24: called from here
+   |
+21 | late = thread.spawn(|| outer(5))
+   |                        ^^^^^^^^
+thread_inline_failure.stn:22:7: called from here
+   |
+22 | print(late.join())
+   |       ^^^^^^^^^^^

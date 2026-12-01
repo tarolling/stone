@@ -9,6 +9,7 @@ pub mod net;
 pub mod os;
 pub mod random;
 pub mod spec;
+pub mod thread;
 pub mod time;
 
 /// A module that is part of stone rather than a file of the program, such as `os`.
@@ -57,7 +58,7 @@ pub static MODULES: [BuiltinModule; 5] = [
 
 /// The builtin modules that only stone's own modules written in stone, such as `net`, may use,
 /// which editors and the reference do not list.
-pub static INTERNAL_MODULES: [BuiltinModule; 3] = [
+pub static INTERNAL_MODULES: [BuiltinModule; 4] = [
     BuiltinModule {
         name: net::SYS_MODULE,
         doc: net::SYS_MODULE_DOC,
@@ -73,14 +74,20 @@ pub static INTERNAL_MODULES: [BuiltinModule; 3] = [
         doc: gpu::SYS_MODULE_DOC,
         functions: &gpu::SYS_DOCS,
     },
+    BuiltinModule {
+        name: thread::SYS_MODULE,
+        doc: thread::SYS_MODULE_DOC,
+        functions: &thread::SYS_DOCS,
+    },
 ];
 
 /// The modules that are part of stone but written in stone, by name with their source, which a
 /// program that uses one is linked with like a module file of its own.
-pub static SOURCE_MODULES: [(&str, &str); 3] = [
+pub static SOURCE_MODULES: [(&str, &str); 4] = [
     (net::MODULE, net::SOURCE),
     (gui::MODULE, gui::SOURCE),
     (json::MODULE, json::SOURCE),
+    (thread::MODULE, thread::SOURCE),
 ];
 
 /// The modules written in stone that only stone's own modules may use, as they may use

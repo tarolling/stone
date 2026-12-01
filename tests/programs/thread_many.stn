@@ -1,0 +1,17 @@
+// many short tasks, each on a stack a finished one left
+use thread
+
+fn square(x: int) -> int:
+    ret x * x
+
+total = 0
+for i in range(2000):
+    total += thread.spawn(|| square(i)).join()
+print(total)
+batch = []
+for i in range(64):
+    batch.append(thread.spawn(|| "task {i}"))
+seen = 0
+for t in batch:
+    seen += t.join().len()
+print(seen)

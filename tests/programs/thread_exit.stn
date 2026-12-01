@@ -1,0 +1,13 @@
+// os.exit in a task ends the program where the task is joined, after what the task printed
+use os
+use thread
+
+fn finish() -> int:
+    print("finishing")
+    os.exit(0)
+    ret 1
+
+t = thread.spawn(|| finish())
+print("waiting")
+print(t.join())
+print("never printed")

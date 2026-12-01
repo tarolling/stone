@@ -207,6 +207,8 @@ fn prepare(
                     "-fwrapv".into(),
                     // stone never fuses a multiply and an add, so neither may C
                     "-ffp-contract=off".into(),
+                    // for the threads of the parallel benchmarks
+                    "-pthread".into(),
                     program.file("c").into(),
                     "-o".into(),
                     binary.clone().into(),

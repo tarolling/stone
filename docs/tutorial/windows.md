@@ -127,6 +127,4 @@ meshes with `math.sin` and `math.cos`, turns and lights them, sorts their faces 
 `stone build examples/spin.stn` and run as `examples/build/spin`, it draws a frame each time the
 screen refreshes.
 
-That is the whole tutorial. The {doc}`../reference/syntax` and {doc}`../reference/builtins`
-pages cover the details, including every method of a [socket](../reference/builtins.md#send)
-and of a [canvas and a window](../reference/builtins.md#the-gui-module).
+Next, {doc}`threads`.

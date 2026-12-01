@@ -3,6 +3,7 @@
 //! For example, running `x = 42` followed by `print(x)` prints `42`.
 
 mod code;
+mod task;
 
 use crate::ast::{Arg, BoolOp, CompOp, Constant, Expr, Mod, Operator, Stmt, StmtKind, UnaryOp};
 use crate::checker::{
@@ -200,6 +201,9 @@ pub enum Value {
     /// A Win32 window of the `gui` module, which copies share and which closes once nothing
     /// holds it.
     Window(Rc<RefCell<gui::NativeWindow>>),
+    /// A function running on a thread of its own, which copies share and which is joined once
+    /// nothing holds it.
+    Task(Rc<task::Task>),
     /// A trait value, such as a `Circle` given where a `Shape` was expected: the value, with
     /// its own type, through whose methods calls on it run.
     Trait(Rc<TraitValue>),
@@ -655,6 +659,7 @@ impl Value {
             Value::Socket(_) => out.push_str(Handle::Socket.name()),
             Value::Listener(_) => out.push_str(Handle::Listener.name()),
             Value::Window(_) => out.push_str(Handle::Window.name()),
+            Value::Task(_) => out.push_str(Handle::Task.name()),
             // a trait value is written as the value it holds
             Value::Trait(held) => held.value.write(out, nested, depth, custom)?,
             Value::List(items) => {
@@ -740,7 +745,7 @@ impl Value {
     fn drops_early(&self) -> bool {
         match self {
             Value::List(_) | Value::Map(_) | Value::Enum(_) | Value::Trait(_) => true,
-            Value::Socket(_) | Value::Listener(_) | Value::Window(_) => true,
+            Value::Socket(_) | Value::Listener(_) | Value::Window(_) | Value::Task(_) => true,
             Value::Tuple(fields) => fields.iter().any(Value::drops_early),
             Value::Struct(value) => value.fields.iter().any(Value::drops_early),
             // a closure that holds a connection closes it when it goes
@@ -1269,6 +1274,15 @@ pub struct Interpreter<'out> {
     /// The `random` module's generator, seeded from the system's entropy on first use unless
     /// `random.seed` seeds it first. It lasts the whole run.
     rng: Option<Rng>,
+    /// The whole program, for the tasks it starts, if it can start any.
+    program: Option<Arc<task::Program>>,
+    /// The tasks dropped before anything joined them, which the next statement's end joins.
+    pending: task::Pending,
+    /// The pool of threads that runs the program's tasks, which ends when the interpreter that
+    /// started the run is dropped.
+    pool: Option<task::PoolGuard>,
+    /// Whether this interpreter runs tasks on a worker thread of its run's pool.
+    in_pool: bool,
 }
 
 /// Returns where `eprint` writes by default: stderr, or nowhere under `cargo fuzz`, whose inputs
@@ -1326,6 +1340,10 @@ impl<'out> Interpreter<'out> {
             here: Span::default(),
             copies: 0,
             rng: None,
+            program: None,
+            pending: task::Pending::default(),
+            pool: None,
+            in_pool: false,
         }
     }
 
@@ -1454,7 +1472,9 @@ impl<'out> Interpreter<'out> {
                 break; // top-level return
             }
         }
-        Ok(())
+        // the program ends by releasing its globals, joining any task they hold
+        self.globals.clear();
+        self.join_pending()
     }
 
     /// Defines everything `module` defines and calls its function `name`, which takes no
@@ -1469,7 +1489,7 @@ impl<'out> Interpreter<'out> {
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.define_module(module);
         self.invoke(name, vec![], false)?;
-        Ok(())
+        self.join_pending()
     }
 
     /// Defines everything `module` defines and calls its function `name` with `args`, without
@@ -1491,6 +1511,18 @@ impl<'out> Interpreter<'out> {
     /// statements, resolved and ready to run.
     fn define_module(&mut self, module: &Mod) -> Vec<code::Stmt> {
         let Mod::Module { body } = module;
+        let starts_tasks = body.iter().any(|stmt| {
+            matches!(&stmt.kind, StmtKind::FunctionDef { name, .. } if name == "thread.spawn")
+        });
+        if starts_tasks && self.program.is_none() {
+            let program = Arc::new(task::Program {
+                module: module.clone(),
+                calls: (*self.resolved).clone(),
+                pool: task::Pool::default(),
+            });
+            self.program = Some(program.clone());
+            self.pool = Some(task::PoolGuard(program));
+        }
         let mut assigned = vec![];
         collect_assigned(body, &mut assigned);
         let globals = assigned.into_iter().map(|(name, _)| name).collect();
@@ -1526,6 +1558,10 @@ impl<'out> Interpreter<'out> {
                 for &var in &stmt.last_uses {
                     this.drop_var(var, None);
                 }
+            }
+            // a task nothing joined is joined where its last use left it
+            if !this.pending.borrow().is_empty() {
+                this.join_pending()?;
             }
             Ok(flow)
         })
@@ -3559,6 +3595,11 @@ impl<'out> Interpreter<'out> {
             ("gui_sys.window_set_title", [Value::Window(window), Value::Str(title)]) => {
                 window.borrow_mut().set_title(title);
                 return Ok(Value::Unit);
+            }
+            ("thread_sys.spawn", [f]) => return self.spawn_task(f),
+            ("thread_sys.join", [Value::Task(task)]) => return self.join_task(task),
+            ("thread_sys.done", [Value::Task(task)]) => {
+                return Ok(Value::Bool(Interpreter::task_done(task)));
             }
             ("gui_sys.window_close", [Value::Window(window)]) => {
                 window.borrow_mut().close();

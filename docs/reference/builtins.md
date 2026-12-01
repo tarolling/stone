@@ -2422,3 +2422,82 @@ json.at(v: value, index: int) -> option[value]
 
 Gives the item at `index` of `v`, counting a negative index from the end, or `none` if `v` is
 not an array or has no such item.
+
+## The `thread` module
+
+`thread` runs functions on other threads, as tasks, so a program can use every processor. Import
+it like a builtin module, with `use thread` to call `thread.spawn(f)`, or with
+`use thread.spawn` to call `spawn(f)`. Like `net`, it is written in stone. A file named
+`thread.stn` next to the entry file cannot be imported. Both `stone run` and `stone build` run
+tasks on a pool of threads, one per processor, which takes them in the order they started; a
+task no thread has taken yet when it is joined runs on the thread that joins it.
+
+A task is a `thread.task[T]`, a struct a signature can name, as in `fn wait(t: thread.task[int])`.
+It runs a function that takes no arguments, usually a closure, and gives what the function
+returns. A copy of a task is the same task, so tasks cannot be compared with `==`. Its methods
+are `t.join() -> T`, which waits for the task to finish and gives a copy of what its function
+returned, each time it is called, and `t.is_done() -> bool`, which tells whether it has finished
+without waiting.
+
+```stone
+use thread
+
+fn total(xs: list[int]) -> int:
+    s = 0
+    for x in xs:
+        s += x
+    ret s
+
+left = [1, 2, 3]
+right = [4, 5, 6]
+a = thread.spawn(|| total(left))
+b = thread.spawn(|| total(right))
+print(a.join() + b.join())   // 21
+```
+
+Tasks share nothing either could change, so no two threads ever race:
+
+- A closure holds copies of the variables it uses, taken where it is written, so changing
+  `left` after starting `a` changes nothing `a` sees.
+- A function a task calls may read a global only if one top-level statement, outside any block,
+  assigns it before any statement that may start a task, and nothing assigns or changes it
+  after. Reading any other global is the error
+  {ref}`E0051 <e0051>`; pass its value in instead.
+- A task cannot take or give back a handle, a `socket`, `listener`, or `task`, since every copy
+  of a handle is the same one ({ref}`E0052 <e0052>`), and cannot read input with `input` or
+  `eof`, which belongs to the main thread ({ref}`E0053 <e0053>`).
+
+What a task prints, with `print` or `eprint`, is kept until it is joined, and written then, so
+a program prints the same whatever order its threads run in. A task nothing joins is joined
+right after the last statement that uses it, as a connection closes there, so no task outlives
+the program and its output is never lost. A runtime error in a task stops the program where the
+task is joined, after what the task printed, with the calls that led to it in the task and then
+those to the join; `os.exit` in a task ends the program there too.
+
+If the program has seeded the `random` module, or drawn from it, each task's numbers start from
+one number drawn as the task starts, so a seeded program draws the same numbers each run.
+
+### `thread.spawn`
+
+```text
+thread.spawn[T](f: fn() -> T) -> task[T]
+```
+
+Starts calling `f` on another thread, and returns its task at once.
+
+### `thread.map`
+
+```text
+thread.map[T, U](xs: list[T], f: fn(T) -> U) -> list[U]
+```
+
+Returns `f` of each element of `xs`, in order, as `xs.map(f)` does, but calls `f` on every
+processor at once. It splits `xs` into runs of consecutive elements, four per processor (never
+more runs than elements), so a thread that finishes its run early takes another, starts a task
+per run, and joins them in order.
+
+```stone
+use thread
+
+print(thread.map([1, 2, 3, 4], |x| x * x))   // [1, 4, 9, 16]
+```

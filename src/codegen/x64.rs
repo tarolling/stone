@@ -18,6 +18,7 @@ pub mod process;
 pub mod process_windows;
 pub mod sort;
 pub mod system;
+pub mod thread;
 pub mod windows;
 
 use crate::ast::Mod;
@@ -28,7 +29,7 @@ use crate::codegen::context::{
 };
 use crate::codegen::x64::builtins::print;
 use crate::codegen::x64::system::{Sys, system_call};
-use crate::codegen::{AssemblyGenerator, Level, Os, Subsystem, Target};
+use crate::codegen::{Architecture, AssemblyGenerator, Level, Os, Subsystem, Target};
 use crate::diagnostic::{CALLED_FROM, MAX_FRAMES};
 use crate::project::SourceMap;
 use crate::span::Span;
@@ -67,6 +68,9 @@ impl AssemblyGenerator for X64Generator {
         // first pass lowers to IR, and the second allocates registers and emits
         self.scan(module)?;
         self.generate(module)?;
+        if self.ctx.threaded {
+            return super::thread_block::rewrite(&self.output, Architecture::X64);
+        }
         Ok(self.output.clone())
     }
 
@@ -85,7 +89,8 @@ impl AssemblyGenerator for X64Generator {
             self.emit("\t# Standard Library Functions");
             let strings = self.ctx.needs_strings();
             let eprints = self.ctx.uses(&["stone.text_eprint"]);
-            print(self, strings, eprints);
+            let tasks = self.ctx.uses(&["stone.task_spawn"]);
+            print(self, strings, eprints, tasks);
             if self.ctx.needs_bytes() {
                 bytes::print_bytes(self);
             }
@@ -98,13 +103,14 @@ impl AssemblyGenerator for X64Generator {
         let program_tables = std::mem::take(&mut self.ctx.program.tables);
         tables(self, &program_tables, "jmp");
 
+        let threaded = self.ctx.threaded;
         match self.target.os {
             Os::Windows => {
                 let args = self.ctx.uses(&["stone.args"]);
                 let env = self.ctx.needs_env();
-                windows::start_runtime(self, args, env)
+                windows::start_runtime(self, args, env, threaded)
             }
-            _ => builtins::start_runtime(self),
+            _ => builtins::start_runtime(self, threaded),
         }
         self.emit_io_runtime();
         self.emit_failures();
@@ -144,7 +150,22 @@ impl AssemblyGenerator for X64Generator {
                     self.ctx
                         .uses(&["stone.net_connect", "stone.net_listen", "stone.net_accept"]);
                 let windows = self.ctx.uses(&["stone.win_open"]);
-                builtins::enum_runtime(self, sockets, windows);
+                let tasks = self.ctx.uses(&["stone.task_spawn"]);
+                builtins::enum_runtime(self, sockets, windows, tasks);
+                if tasks {
+                    let features = thread::Features {
+                        walks: self.ctx.walks_calls(),
+                        counts: true,
+                        random: self.ctx.uses(&[
+                            "stone.random_seed",
+                            "stone.random_float",
+                            "stone.random_below",
+                        ]),
+                        prints,
+                        compacts: self.ctx.uses(&["stone.map_take"]),
+                    };
+                    thread::thread_runtime(self, features);
+                }
             }
         } else if prints {
             // the text print builds
@@ -338,6 +359,18 @@ impl X64Generator {
         self.emit("stone.fail:");
         self.emit("\txor\trbx, rbx");
         self.emit(&format!("{common}:"));
+        let tasks = self.ctx.uses(&["stone.task_spawn"]);
+        if tasks {
+            // a task's failure is written by whoever joins it, which goes on here
+            self.emit("\tcmp\tQWORD PTR [rip + stone.task], 0");
+            self.emit("\tjne\t.Lfail_in_task");
+            if self.ctx.walks_calls() {
+                self.emit("\tmov\trax, QWORD PTR [rip + stone.main_frame]");
+                self.emit("\tmov\tQWORD PTR [rip + stone.walk_end], rax");
+                self.emit("\tmov\tQWORD PTR [rip + stone.walk_next], 0");
+            }
+            self.emit("stone.fail_resume:");
+        }
         self.emit("\tmov\tr12, rdi");
         self.emit("\tmov\tr13, QWORD PTR [rip + stone.site]");
         self.emit("\ttest\tr13, r13");
@@ -383,6 +416,10 @@ impl X64Generator {
         self.emit(&format!("{done}:"));
         self.emit("\tmov\trdi, 1");
         system_call(self, Sys::Exit);
+        if tasks {
+            let walks = self.ctx.walks_calls();
+            thread::fail_in_task(self, walks);
+        }
 
         if !pieces.is_empty() {
             self.emit("\t.section\t.rodata");
@@ -442,7 +479,12 @@ impl X64Generator {
         self.emit(&format!("{walk}:"));
         self.emit("\ttest\trbp, rbp");
         self.emit(&format!("\tje\t{end}"));
-        self.emit("\tcmp\trbp, QWORD PTR [rip + stone.main_frame]");
+        let tasks = self.ctx.uses(&["stone.task_spawn"]);
+        match tasks {
+            // the calls go on through each task that failed, then its joiner
+            true => self.emit("\tcmp\trbp, QWORD PTR [rip + stone.walk_end]"),
+            false => self.emit("\tcmp\trbp, QWORD PTR [rip + stone.main_frame]"),
+        }
         self.emit(&format!("\tje\t{end}"));
         // the return address, looked up among the calls
         self.emit("\tmov\trax, QWORD PTR [rbp + 8]");
@@ -502,6 +544,20 @@ impl X64Generator {
         self.emit("\tmov\trbp, rax");
         self.emit(&format!("\tjmp\t{walk}"));
         self.emit(&format!("{end}:"));
+        if tasks {
+            use crate::codegen::thread_block::task::{SEGMENT_END, SEGMENT_FRAME, SEGMENT_NEXT};
+            let last = self.ctx.new_label("fail_last");
+            self.emit("\tmov\trax, QWORD PTR [rip + stone.walk_next]");
+            self.emit("\ttest\trax, rax");
+            self.emit(&format!("\tje\t{last}"));
+            self.emit(&format!("\tmov\trbp, QWORD PTR [rax + {SEGMENT_FRAME}]"));
+            self.emit(&format!("\tmov\trcx, QWORD PTR [rax + {SEGMENT_END}]"));
+            self.emit("\tmov\tQWORD PTR [rip + stone.walk_end], rcx");
+            self.emit(&format!("\tmov\trcx, QWORD PTR [rax + {SEGMENT_NEXT}]"));
+            self.emit("\tmov\tQWORD PTR [rip + stone.walk_next], rcx");
+            self.emit(&format!("\tjmp\t{walk}"));
+            self.emit(&format!("{last}:"));
+        }
         self.emit(&format!("\tcall\t{flush}"));
         self.emit("\ttest\tr15, r15");
         self.emit(&format!("\tje\t{done}"));
@@ -716,7 +772,8 @@ impl X64Generator {
             let cwd_failure = self
                 .ctx
                 .failure_of("stone.os_cwd", crate::stdlib::os::CWD_FAILURE);
-            builtins::os_runtime(self, &os, &cwd_failure);
+            let tasks = self.ctx.uses(&["stone.task_spawn"]);
+            builtins::os_runtime(self, &os, &cwd_failure, tasks);
         }
         let mut fs = self.ctx.module_routines("stone.fs_");
         fs.extend(run);
@@ -804,16 +861,18 @@ impl X64Generator {
             return Ok(());
         }
         let maps_shrink = self.ctx.uses(&["stone.map_take"]);
-        builtins::list_runtime(self, maps_shrink);
+        let threaded = self.ctx.threaded;
+        builtins::list_runtime(self, maps_shrink, threaded);
         let methods: Vec<&str> = LIST_ROUTINES
             .iter()
             .copied()
             .filter(|label| self.ctx.uses(&[label]))
             .collect();
-        builtins::list_methods(self, &methods);
+        builtins::list_methods(self, &methods, threaded);
         if self.ctx.uses(MAP_ROUTINES) {
             let strings = self.ctx.needs_strings();
-            builtins::map_runtime(self, strings);
+            let tasks = self.ctx.uses(&["stone.task_spawn"]);
+            builtins::map_runtime(self, strings, tasks);
         }
         for (label, element) in self.ctx.list_printers()? {
             builtins::print_list(self, &label, &element);

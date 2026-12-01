@@ -12,6 +12,22 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
 
 ### Added
 
+- The `thread` module runs functions on other threads: `thread.spawn(|| total(xs))` starts a
+  task and gives a `thread.task[int]` at once, `t.join()` waits for it and gives what it
+  returned, and `thread.map(xs, f)` maps a list over every processor. Tasks share nothing either
+  could change, since a closure holds copies, and the checker enforces the rest: a task may read
+  only globals assigned once before any task starts (`E0051`), takes and gives back no handle
+  (`E0052`), and reads no input (`E0053`). What a task prints is written when it is joined, so a
+  program prints the same however its threads run, and an error in a task stops the program
+  there. Both `stone run` and `stone build` run tasks, on every target, on a pool of threads, one
+  per processor, and a join runs a task no thread has taken yet itself, so starting and joining
+  a compiled task takes a few microseconds; compiled, an object's reference count changes
+  atomically only once a task can reach it.
+
+## [0.4.8] - 2026-11-29
+
+### Added
+
 - Compiled code keeps a list element's slots in registers across a loop that changes them in
   place, when facts about the indexes prove no other slot the loop reads or writes is one of
   them: a sum into one element, as `out[i] += row[j]` over `j`, adds in a register rather than

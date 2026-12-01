@@ -134,6 +134,7 @@ pub fn lower_with(
         type_patterns,
         constants,
         preconditions,
+        task_globals,
         ..
     } = analysis;
     let layouts = Layouts::new(enums, structs, held_types);
@@ -246,6 +247,7 @@ pub fn lower_with(
         layouts,
         returns,
         preconditions,
+        task_globals,
     };
 
     let mut functions = Vec::new();
@@ -404,6 +406,7 @@ pub fn lower_with(
             Helper::TraitMethod { trait_, ty, index } => {
                 lowerer.trait_method_thunk(&trait_, &ty, index)?
             }
+            Helper::TaskEntry(ty) => lowerer.task_entry(&ty)?,
         });
     }
 
@@ -647,6 +650,10 @@ enum Helper {
         ty: Type,
         index: usize,
     },
+    /// Runs a task: calls the function value it takes, which returns a value of type `T`, and
+    /// returns an object holding the values of what it returned, or 0 for a function without a
+    /// value, which the runtime keeps for the task's joins.
+    TaskEntry(Type),
 }
 
 impl Helper {
@@ -672,6 +679,7 @@ impl Helper {
             Helper::TraitMethod { trait_, ty, index } => {
                 format!("stone.dyn.{trait_}.{}.{index}", mangle(ty))
             }
+            Helper::TaskEntry(ty) => format!("stone.task_entry.{}", mangle(ty)),
         }
     }
 }
@@ -715,6 +723,8 @@ fn mangle(ty: &Type) -> String {
             format!("fn{}_{}_{ret}", params.len(), params.join("_"))
         }
         Type::Trait(name) => format!("dyn_{name}"),
+        // a generic function over what a function without a value gives, as `thread.spawn`
+        Type::Unit => "unit".to_string(),
         other => other.to_string(),
     }
 }
@@ -802,6 +812,9 @@ struct Context<'a> {
     /// The span of each test of the asserts a function starts with, by its linked name
     /// (`Analysis::preconditions`), which lowering records for callers to prove.
     preconditions: &'a HashMap<String, Vec<Span>>,
+    /// The globals a task may read (`Analysis::task_globals`), which each start of a task marks
+    /// as shared.
+    task_globals: &'a [String],
 }
 
 /// A copy of a function lowering makes: of a generic function for the types `instance` gives
@@ -8103,6 +8116,21 @@ impl<'a> Lowerer<'a> {
                 let simulated = self.context.gpu_launch == Launch::Simulated;
                 Ok(self.finish(Operand::Imm(simulated as i64), into))
             }
+            "thread_sys.spawn" => self.task_spawn(&args[0], into),
+            "thread_sys.join" => {
+                let values = self.task_join(call, &args[0])?;
+                Ok(match values[..] {
+                    [] => self.finish(Operand::Imm(0), into),
+                    [value] => self.finish(value, into),
+                    _ => self.flat_result(values),
+                })
+            }
+            "thread_sys.done" => {
+                let task = self.expr(&args[0])?;
+                let done = self.runtime_call("stone.task_done", vec![task], into);
+                self.release_temp(task);
+                Ok(done)
+            }
             _ if let Some(label) = module_routine(name) => {
                 let mut values = Vec::new();
                 for arg in args {
@@ -8936,6 +8964,124 @@ impl<'a> Lowerer<'a> {
     /// and then its own arguments, and calls `function` with the copies of types `captures` the
     /// value holds and then those arguments, retaining the counted values of each parameter
     /// `owned` says the function owns, and returns what it returns.
+    /// Lowers `thread_sys.spawn(f)`: marks the globals tasks read as shared, then starts the
+    /// task with the helper that calls `f` and keeps what it returns, giving the task, owned.
+    fn task_spawn(&mut self, f: &Expr, into: Option<VReg>) -> Result<Operand, String> {
+        let Type::Function { ret, .. } = self.type_of(f)? else {
+            return Err("only a function value runs as a task".to_string());
+        };
+        for name in self.context.task_globals {
+            let Some(ty) = self.context.variables.get(&(None, name.clone())).cloned() else {
+                continue;
+            };
+            let kinds = self.leaf_kinds_of(&ty);
+            for (leaf, kind) in self.leaf_names(name).into_iter().zip(kinds) {
+                if kind.is_none() || self.context.constant_globals.contains_key(&leaf) {
+                    continue;
+                }
+                let value = self.fresh();
+                self.push(Inst::LoadGlobal {
+                    dst: value,
+                    name: leaf,
+                    checked: false,
+                });
+                self.push(Inst::Call {
+                    dsts: vec![],
+                    callee: Callee::Runtime("stone.share"),
+                    args: vec![Operand::Reg(value), Operand::Imm(RcKind::code(kind))],
+                });
+            }
+        }
+        let value = self.expr(f)?;
+        let label = self.helper(Helper::TaskEntry(*ret));
+        let entry = self.fresh();
+        self.push(Inst::FunctionAddress { dst: entry, label });
+        let task = self.runtime_call("stone.task_spawn", vec![value, Operand::Reg(entry)], into);
+        self.release_temp(value);
+        self.own(task, Some(RcKind::Enum));
+        Ok(task)
+    }
+
+    /// Lowers `thread_sys.join(t)` at `call`: waits for the task, and gives what its function
+    /// returned, each value retained from the object the task keeps.
+    fn task_join(&mut self, call: Span, task: &Expr) -> Result<Vec<Operand>, String> {
+        let ty = self.span_type(call).ok_or("a join has no type")?;
+        let handle = self.expr(task)?;
+        let kept = self.runtime_call("stone.task_join", vec![handle], None);
+        self.release_temp(handle);
+        let kinds = match ty {
+            Type::Unit => Vec::new(),
+            _ => self.leaf_kinds_of(&ty),
+        };
+        let mut values = Vec::new();
+        for (slot, kind) in kinds.into_iter().enumerate() {
+            let dst = self.fresh();
+            self.push(Inst::FieldGet {
+                dst,
+                value: kept,
+                slot,
+            });
+            if kind.is_some() {
+                self.push(Inst::Retain {
+                    src: Operand::Reg(dst),
+                });
+            }
+            self.own(Operand::Reg(dst), kind);
+            values.push(Operand::Reg(dst));
+        }
+        Ok(values)
+    }
+
+    /// Makes the helper that runs a task whose function returns a value of type `ret`
+    /// ([`Helper::TaskEntry`]): it calls the function value it takes, then moves what that
+    /// returned into a new object, which it returns.
+    fn task_entry(mut self, ret: &Type) -> Result<Function, String> {
+        let entry = self.new_block();
+        self.start(entry);
+        let function = self.fresh();
+        let kinds = match ret {
+            Type::Unit => Vec::new(),
+            _ => self.leaf_kinds_of(ret),
+        };
+        if kinds.len() > crate::stdlib::MAX_ELEMENT_VALUES {
+            return Err(format!(
+                "a task gives back more than {} values",
+                crate::stdlib::MAX_ELEMENT_VALUES
+            ));
+        }
+        let dsts: Vec<VReg> = kinds.iter().map(|_| self.fresh()).collect();
+        // a function value's tag is its code, which takes the value first
+        let code = self.fresh();
+        self.push(Inst::EnumTag {
+            dst: code,
+            value: Operand::Reg(function),
+        });
+        self.push(Inst::Call {
+            dsts: dsts.clone(),
+            callee: Callee::Value(Operand::Reg(code)),
+            args: vec![Operand::Reg(function)],
+        });
+        let result = match ret {
+            Type::Unit => Operand::Imm(0),
+            _ => {
+                let kept = self.fresh();
+                let values = dsts.into_iter().map(Operand::Reg).collect();
+                self.new_object(kept, Operand::Imm(0), values, &kinds);
+                Operand::Reg(kept)
+            }
+        };
+        self.terminate(Terminator::Return(vec![result]));
+        Ok(Function {
+            name: self.name.clone(),
+            params: vec![function],
+            blocks: self.layout(),
+            vreg_count: self.vreg_count,
+            helper: true,
+            inlined: Vec::new(),
+            preconditions: Vec::new(),
+        })
+    }
+
     fn function_value_thunk(
         mut self,
         function: &str,
@@ -9725,6 +9871,9 @@ impl<'a> Lowerer<'a> {
                     self.construct(id, keywords)
                 }
                 ExprKind::Name { id, .. } if id == "random.choice" => self.choose_element(&args[0]),
+                ExprKind::Name { id, .. } if id == "thread_sys.join" => {
+                    self.task_join(expr.span, &args[0])
+                }
                 // a builtin that makes a flat enum hands it over or returns the runtime's object
                 ExprKind::Name { id, .. }
                     if self.is_flat_enum(expr) && !self.context.owned_params.contains_key(id) =>

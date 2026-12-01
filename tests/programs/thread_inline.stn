@@ -1,0 +1,40 @@
+// a task no thread has taken yet when it is joined runs on the thread that joins it, on a stack
+// of its own, and behaves as any other task does
+use os
+use thread
+use time
+
+fn nap(i: int) -> int:
+    time.sleep(0.2)
+    ret i
+
+fn count(depth: int, loud: bool) -> int:
+    if depth == 0:
+        if loud:
+            print("leaf")
+        ret 1
+    a = thread.spawn(|| count(depth - 1, loud))
+    b = thread.spawn(|| count(depth - 1, loud))
+    ret a.join() + b.join()
+
+fn deep(n: int) -> int:
+    if n == 0:
+        ret 0
+    ret deep(n - 1) + 1
+
+// every thread of the pool naps, so the next task waits for its joiner
+cpus = os.cpu_count()
+busy = []
+for i in range(cpus):
+    busy.append(thread.spawn(|| nap(i)))
+late = thread.spawn(|| count(3, true))
+print(late.join())
+// a task its joiner runs gets its own calls' depth, however deep its joiner is
+calls = thread.spawn(|| deep(900))
+print(calls.join())
+total = 0
+for t in busy:
+    total += t.join()
+print(total == cpus * (cpus - 1) / 2)
+// tasks that start more tasks than there are threads, and wait for them, all finish
+print(count(8, false))

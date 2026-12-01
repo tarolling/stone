@@ -1,0 +1,40 @@
+// tasks: the longest Collatz chain for starts below a limit, the starts split into parts that
+// run at once
+use thread
+
+fn chain(n: int) -> int:
+    steps = 0
+    while n != 1:
+        if n % 2 == 0:
+            n /= 2
+        else:
+            n = 3 * n + 1
+        steps += 1
+    ret steps
+
+// the longest chain of the starts from `lo` up to `hi`, and its first start
+fn longest(lo: int, hi: int) -> tuple[int, int]:
+    best = 0
+    best_start = 0
+    for start in range(lo, hi):
+        steps = chain(start)
+        if steps > best:
+            best = steps
+            best_start = start
+    ret (best, best_start)
+
+fn parallel(limit: int, parts: int) -> int:
+    indexes = []
+    for p in range(parts):
+        indexes.append(p)
+    size = (limit + parts - 1) / parts
+    found = thread.map(indexes, |p| longest((p * size).max(1), ((p + 1) * size).min(limit)))
+    best = 0
+    best_start = 0
+    for steps, start in found:
+        if steps > best:
+            best = steps
+            best_start = start
+    ret best_start
+
+print(parallel(int(args()[0]).unwrap(), 64))

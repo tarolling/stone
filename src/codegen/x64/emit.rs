@@ -18,6 +18,7 @@ use crate::codegen::ir::{
     RcKind, Rounding, Terminator, VReg, variable_of,
 };
 use crate::codegen::regalloc::{Location, float_vregs, hints, linear_scan, parallel_moves};
+use crate::codegen::thread_block::{CALL_DEPTH, STACK_SIZE};
 use crate::codegen::{AssemblyGenerator, magic_signed};
 use crate::stdlib::{INDEX_RANGE, MAX_CALL_DEPTH};
 use std::collections::{HashMap, HashSet};
@@ -313,7 +314,14 @@ impl X64Generator {
         if !frame.is_main && !function.helper {
             // the same limit as the interpreter, rather than overflowing the stack
             // each call checks the depth first, so the error points at the call
-            self.emit("\tinc\tQWORD PTR [rip + stone.call_depth]");
+            if self.ctx.threaded {
+                // the depth is the running thread's, at the bottom of its stack; rax is free
+                self.emit("\tmov\trax, rsp");
+                self.emit(&format!("\tand\trax, -{STACK_SIZE}"));
+                self.emit(&format!("\tinc\tQWORD PTR [rax + {CALL_DEPTH}]"));
+            } else {
+                self.emit("\tinc\tQWORD PTR [rip + stone.call_depth]");
+            }
         }
 
         // arguments arrive in ARG_REGS and, past the sixth, on the caller's stack
@@ -355,7 +363,14 @@ impl X64Generator {
             self.emit("\tcall\tstone.leak_check");
         }
         if !frame.is_main && !function.helper {
-            self.emit("\tdec\tQWORD PTR [rip + stone.call_depth]");
+            if self.ctx.threaded {
+                // the results are in rax, rdx, and rcx, and nothing is in r11
+                self.emit("\tmov\tr11, rsp");
+                self.emit(&format!("\tand\tr11, -{STACK_SIZE}"));
+                self.emit(&format!("\tdec\tQWORD PTR [r11 + {CALL_DEPTH}]"));
+            } else {
+                self.emit("\tdec\tQWORD PTR [rip + stone.call_depth]");
+            }
         }
         if allocation.used_callee_saved.is_empty() {
             self.emit("\tmov\trsp, rbp");
@@ -1863,7 +1878,10 @@ impl X64Generator {
                 // the return address a runtime error's walk up the calls finds
                 let returned = match callee {
                     Callee::User(_) | Callee::Value(_) => self.ctx.return_label(false, self.span),
-                    Callee::Helper(_) => self.ctx.return_label(true, self.span),
+                    // a join raises the error its task stopped with, from inside the runtime
+                    Callee::Helper(_) | Callee::Runtime("stone.task_join") => {
+                        self.ctx.return_label(true, self.span)
+                    }
                     _ => None,
                 };
                 if let Some(label) = returned {
@@ -2077,9 +2095,18 @@ impl X64Generator {
         let too_deep = self.fail_here(&format!(
             "recursion is too deep (more than {MAX_CALL_DEPTH} nested calls)"
         ));
-        self.emit(&format!(
-            "\tcmp\tQWORD PTR [rip + stone.call_depth], {MAX_CALL_DEPTH}"
-        ));
+        if self.ctx.threaded {
+            // before the arguments move, so rax, which no value is kept in, is free
+            self.emit("\tmov\trax, rsp");
+            self.emit(&format!("\tand\trax, -{STACK_SIZE}"));
+            self.emit(&format!(
+                "\tcmp\tQWORD PTR [rax + {CALL_DEPTH}], {MAX_CALL_DEPTH}"
+            ));
+        } else {
+            self.emit(&format!(
+                "\tcmp\tQWORD PTR [rip + stone.call_depth], {MAX_CALL_DEPTH}"
+            ));
+        }
         self.emit(&format!("\tjge\t{too_deep}"));
     }
 

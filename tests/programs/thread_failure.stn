@@ -1,0 +1,12 @@
+// an error in a task stops the program where the task is joined, after what it printed
+use thread
+
+fn divide(a: int, b: int) -> int:
+    print("dividing {a} by {b}")
+    ret a / b
+
+good = thread.spawn(|| divide(6, 3))
+bad = thread.spawn(|| divide(1, 0))
+print("got", good.join())
+print(bad.join())
+print("never printed")

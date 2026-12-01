@@ -1,0 +1,4 @@
+outer waits for 1
+11
+main waits
+outer waits for 5

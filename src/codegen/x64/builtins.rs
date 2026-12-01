@@ -4,6 +4,7 @@ use crate::codegen::context::{
     SMALL_MAP, SMALLEST_CLASS, STDIN_BUFFER, TEXT_BLOCK,
 };
 pub use crate::codegen::context::{IMMORTAL, immortal_string};
+use crate::codegen::thread_block::STACK_SIZE;
 use crate::codegen::x64::bmi;
 use crate::codegen::x64::cpu::level_check;
 use crate::codegen::x64::sort::sort_runtime;
@@ -104,7 +105,10 @@ pub fn lowest_set_bit(r#gen: &mut dyn AssemblyGenerator, reg: &str) {
 /// `rdi`, the arguments in `rsi`, and the environment in `rdx`, as a C program's `main` gets them,
 /// then ends the program with the status `main` returns. Above the baseline level, it first
 /// checks the processor has the level's features ([`level_check`]).
-pub fn start_runtime(r#gen: &mut dyn AssemblyGenerator) {
+///
+/// A program that may run on several threads (`threaded`) moves to a stack of its own first, at
+/// whose bottom its thread block is ([`thread_stack`]).
+pub fn start_runtime(r#gen: &mut dyn AssemblyGenerator, threaded: bool) {
     r#gen.emit("\t.globl\t_start");
     r#gen.emit("_start:");
     r#gen.emit("\txor\tebp, ebp"); // the outermost frame
@@ -113,9 +117,55 @@ pub fn start_runtime(r#gen: &mut dyn AssemblyGenerator) {
     r#gen.emit("\tlea\trsi, [rsp + 8]");
     r#gen.emit("\tlea\trdx, [rsi + rdi * 8 + 8]");
     r#gen.emit("\tand\trsp, -16");
+    if threaded {
+        r#gen.emit("\tcall\tstone.thread_stack");
+        r#gen.emit("\tmov\trsp, rax");
+    }
     r#gen.emit("\tcall\tmain");
     r#gen.emit("\tmov\tedi, eax");
     system_call(r#gen, Sys::Exit);
+    if threaded {
+        thread_stack(r#gen);
+    }
+}
+
+/// Emits `stone.thread_stack`, which maps a new thread's stack and returns its top in `rax`,
+/// preserving every other register: [`STACK_SIZE`] bytes that start at a multiple of
+/// [`STACK_SIZE`], whose bottom holds the thread's block, zeroed. Twice the size is mapped, and
+/// the stack is the aligned part of it; the system commits pages only as they are touched.
+pub fn thread_stack(r#gen: &mut dyn AssemblyGenerator) {
+    let saved = ["rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"];
+    r#gen.emit("stone.thread_stack:");
+    for reg in saved {
+        r#gen.emit(&format!("\tpush\t{reg}"));
+    }
+    r#gen.emit("\txor\tedi, edi"); // anywhere
+    r#gen.emit(&format!("\tmov\tesi, {}", 2 * STACK_SIZE));
+    r#gen.emit("\tmov\tedx, 3"); // PROT_READ | PROT_WRITE
+    r#gen.emit("\tmov\tr10d, 0x4022"); // MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
+    r#gen.emit("\tmov\tr8, -1"); // no file
+    r#gen.emit("\txor\tr9d, r9d");
+    system_call(r#gen, Sys::Mmap);
+    r#gen.emit("\tcmp\trax, -4095");
+    r#gen.emit("\tjae\t.Lthread_no_stack");
+    r#gen.emit(&format!("\tadd\trax, {}", STACK_SIZE - 1));
+    r#gen.emit(&format!("\tand\trax, -{STACK_SIZE}"));
+    r#gen.emit(&format!("\tadd\trax, {STACK_SIZE}"));
+    for reg in saved.iter().rev() {
+        r#gen.emit(&format!("\tpop\t{reg}"));
+    }
+    r#gen.emit("\tret");
+    r#gen.emit(".Lthread_no_stack:");
+    r#gen.emit("\tmov\tedi, 2"); // stderr
+    r#gen.emit("\tlea\trsi, [rip + .Lthread_out_of_memory]");
+    r#gen.emit(&format!("\tmov\tedx, {OUT_OF_MEMORY_LENGTH}"));
+    system_call(r#gen, Sys::Write);
+    r#gen.emit("\tmov\tedi, 1");
+    system_call(r#gen, Sys::Exit);
+    r#gen.emit("\t.section\t.rodata");
+    r#gen.emit(".Lthread_out_of_memory:");
+    r#gen.emit(&format!("\t.string \"{OUT_OF_MEMORY}\""));
+    r#gen.emit("\t.text");
 }
 
 /// Emits the allocator, which takes memory from the system with the `mmap` syscall instead of
@@ -578,8 +628,8 @@ pub fn memory_runtime(r#gen: &mut dyn AssemblyGenerator, enums: bool) {
 /// A value whose tag is negative is a handle, closed first, before the tag becomes the queue's
 /// link: with `sockets`, a socket or listener, whose descriptor `net::free_handle` closes, and
 /// with `windows`, a Windows window, which `gui_windows::free_handle` closes.
-pub fn enum_runtime(r#gen: &mut dyn AssemblyGenerator, sockets: bool, windows: bool) {
-    let handles = sockets || windows;
+pub fn enum_runtime(r#gen: &mut dyn AssemblyGenerator, sockets: bool, windows: bool, tasks: bool) {
+    let handles = sockets || windows || tasks;
     r#gen.emit("stone.enum_new:");
     r#gen.emit("\tpush\trdi");
     r#gen.emit("\tpush\trsi");
@@ -665,10 +715,28 @@ pub fn enum_runtime(r#gen: &mut dyn AssemblyGenerator, sockets: bool, windows: b
     r#gen.emit("\tpop\trbx");
     r#gen.emit(".Lfree_enum_queued:");
     r#gen.emit("\tret");
+    // a task is told from the other handles by its tag
+    let others = match tasks {
+        true => {
+            r#gen.emit(".Lfree_handle:");
+            r#gen.emit(&format!(
+                "\tcmp\tQWORD PTR [rax], {}",
+                crate::codegen::thread_block::task::TAG
+            ));
+            r#gen.emit("\tje\t.Lfree_task");
+            if sockets || windows {
+                r#gen.emit("\tjmp\t.Lfree_other");
+            } else {
+                r#gen.emit("\tret");
+            }
+            ".Lfree_other"
+        }
+        false => ".Lfree_handle",
+    };
     match (sockets, windows) {
         (true, true) => {
             // Windows has both kinds of handle, told apart by their tags
-            r#gen.emit(".Lfree_handle:");
+            r#gen.emit(&format!("{others}:"));
             r#gen.emit(&format!(
                 "\tcmp\tQWORD PTR [rax], {}",
                 super::gui_windows::WINDOW_TAG
@@ -677,8 +745,8 @@ pub fn enum_runtime(r#gen: &mut dyn AssemblyGenerator, sockets: bool, windows: b
             super::net::free_handle(r#gen, ".Lfree_socket");
             super::gui_windows::free_handle(r#gen, ".Lfree_window");
         }
-        (true, false) => super::net::free_handle(r#gen, ".Lfree_handle"),
-        (false, true) => super::gui_windows::free_handle(r#gen, ".Lfree_handle"),
+        (true, false) => super::net::free_handle(r#gen, others),
+        (false, true) => super::gui_windows::free_handle(r#gen, others),
         (false, false) => {}
     }
 }
@@ -762,7 +830,7 @@ pub fn env_runtime(r#gen: &mut dyn AssemblyGenerator) {
 /// They write into the text being built (see [`text_runtime`]), which `print` then writes to
 /// stdout in one go and `str` makes a string of, and clobber `rax`, `rcx`, `rdx`, `rsi`, `rdi`,
 /// `r8`, and `r11`. `stone.text_eprint` is emitted only if the program `eprints`.
-pub fn print(r#gen: &mut dyn AssemblyGenerator, strings: bool, eprints: bool) {
+pub fn print(r#gen: &mut dyn AssemblyGenerator, strings: bool, eprints: bool, tasks: bool) {
     r#gen.emit("\t.section\t.rodata");
     r#gen.emit(".Lstone_true:");
     r#gen.emit("\t.string \"true\"");
@@ -830,7 +898,7 @@ pub fn print(r#gen: &mut dyn AssemblyGenerator, strings: bool, eprints: bool) {
     r#gen.emit("\tret");
 
     print_str_quoted(r#gen);
-    text_runtime(r#gen, strings, eprints);
+    text_runtime(r#gen, strings, eprints, tasks);
 }
 
 /// Emits the text builder that every `stone.print_*` routine writes into. The text being built
@@ -855,7 +923,7 @@ pub fn print(r#gen: &mut dyn AssemblyGenerator, strings: bool, eprints: bool) {
 /// clobber `rax`, `rcx`, `rdx`, `rsi`, `rdi`, and `r11`, as a `write` syscall does.
 /// `stone.text_end` is emitted only if the program has `strings`, since it counts the string it
 /// makes in `stone.live`, and `stone.text_eprint` only if the program `eprints`.
-fn text_runtime(r#gen: &mut dyn AssemblyGenerator, strings: bool, eprints: bool) {
+fn text_runtime(r#gen: &mut dyn AssemblyGenerator, strings: bool, eprints: bool, tasks: bool) {
     r#gen.emit("\t.bss");
     r#gen.emit("\t.p2align\t3");
     r#gen.emit("stone.text:");
@@ -947,6 +1015,11 @@ fn text_runtime(r#gen: &mut dyn AssemblyGenerator, strings: bool, eprints: bool)
     r#gen.emit("stone.write_out:");
     r#gen.emit("\tmov\tedi, 1"); // stdout
     r#gen.emit(".Lwrite_fd:");
+    if tasks {
+        // a task keeps what it writes until it is joined
+        r#gen.emit("\tcmp\tQWORD PTR [rip + stone.task], 0");
+        r#gen.emit("\tjne\t.Ltask_keep");
+    }
     r#gen.emit("\ttest\trdx, rdx");
     r#gen.emit("\tjz\t.Lwrite_out_done");
     system_call(r#gen, Sys::Write);
@@ -959,6 +1032,9 @@ fn text_runtime(r#gen: &mut dyn AssemblyGenerator, strings: bool, eprints: bool)
     r#gen.emit("\tjmp\t.Lwrite_fd");
     r#gen.emit(".Lwrite_out_done:");
     r#gen.emit("\tret");
+    if tasks {
+        super::thread::keep_output(r#gen);
+    }
 }
 
 /// Emits `stone.print_str_quoted`, which prints a string inside a list the way
@@ -1322,7 +1398,7 @@ fn str_append(r#gen: &mut dyn AssemblyGenerator) {
 ///   a map that has removed entries (see [`map_runtime`]).
 ///
 /// Indexing is generated inline by `X64Generator::list_slot` (in `emit.rs`) rather than called here.
-pub fn list_runtime(r#gen: &mut dyn AssemblyGenerator, maps_shrink: bool) {
+pub fn list_runtime(r#gen: &mut dyn AssemblyGenerator, maps_shrink: bool, threaded: bool) {
     // rbx holds the list, r12 its length, r13 what its elements are, and r14 their width
     r#gen.emit("stone.list_new:");
     r#gen.emit("\tmov\trdx, 1");
@@ -1428,6 +1504,11 @@ pub fn list_runtime(r#gen: &mut dyn AssemblyGenerator, maps_shrink: bool) {
     // rbx holds the original, r12 the copy, rdi and rsi their elements, and r8 what they are
     let saved = ["rdi", "rsi", "r8", "r9", "r10", "r11", "rbx", "r12"];
     r#gen.emit("stone.list_copy:");
+    if threaded {
+        sole_holder(r#gen, "rax", ".Llist_copy_shared");
+        r#gen.emit("\tret");
+        r#gen.emit(".Llist_copy_shared:");
+    }
     r#gen.emit("\tpush\trbp");
     r#gen.emit("\tmov\trbp, rsp");
     for reg in saved {
@@ -1478,6 +1559,13 @@ pub fn list_runtime(r#gen: &mut dyn AssemblyGenerator, maps_shrink: bool) {
     r#gen.emit(".Llist_copy_retained:");
     // the variable or slot that held the original now holds the copy instead
     r#gen.emit("\tdec\tQWORD PTR [rbx - 8]");
+    if threaded {
+        // the threads that shared it may have let go of it while it was copied
+        r#gen.emit("\tjnz\t.Llist_copy_kept");
+        r#gen.emit("\tmov\trax, rbx");
+        r#gen.emit("\tcall\tstone.free_list");
+        r#gen.emit(".Llist_copy_kept:");
+    }
     r#gen.emit("\tmov\trax, r12");
     r#gen.emit(&format!("\tlea\trsp, [rbp - {}]", 8 * saved.len()));
     for reg in saved.iter().rev() {
@@ -1515,7 +1603,7 @@ pub fn list_runtime(r#gen: &mut dyn AssemblyGenerator, maps_shrink: bool) {
 /// - `stone.map_settle` closes up map `rdi` if more than half of its entries were removed
 /// - `stone.map_compact` closes up map `rdi` if any of its entries were removed
 /// - `stone.map_holes` returns how many entries were removed from map `rdi` and not closed up
-pub fn map_runtime(r#gen: &mut dyn AssemblyGenerator, strings: bool) {
+pub fn map_runtime(r#gen: &mut dyn AssemblyGenerator, strings: bool, tasks: bool) {
     // rbx holds the map, r12 the key, and r13 whether it is a string
     let saved = ["rbx", "r12", "r13", "r14", "r15"];
     let enter = |r#gen: &mut dyn AssemblyGenerator| {
@@ -1546,7 +1634,12 @@ pub fn map_runtime(r#gen: &mut dyn AssemblyGenerator, strings: bool) {
     r#gen.emit("\tmov\trcx, QWORD PTR [rbx + 32]");
     r#gen.emit(&format!("\tshl\trcx, {SMALL_MAP}"));
     r#gen.emit("\tcmp\trcx, QWORD PTR [rbx]");
-    r#gen.emit("\tjl\t.Lmap_find_build");
+    r#gen.emit(if tasks {
+        "\tjl\t.Lmap_find_large"
+    } else {
+        "\tjl\t.Lmap_find_build"
+    });
+    r#gen.emit(".Lmap_find_scan_all:");
     r#gen.emit("\txor\tr14d, r14d");
     r#gen.emit(".Lmap_find_scan:");
     r#gen.emit("\tcmp\tr14, QWORD PTR [rbx]");
@@ -1575,6 +1668,12 @@ pub fn map_runtime(r#gen: &mut dyn AssemblyGenerator, strings: bool) {
     r#gen.emit(".Lmap_find_none:");
     r#gen.emit("\tmov\trax, -1");
     leave(r#gen);
+    if tasks {
+        // threads may read a shared map at once, so none of them builds its index
+        r#gen.emit(".Lmap_find_large:");
+        r#gen.emit("\tcmp\tQWORD PTR [rbx - 8], 0");
+        r#gen.emit("\tjl\t.Lmap_find_scan_all");
+    }
     r#gen.emit(".Lmap_find_build:");
     r#gen.emit("\tcall\t.Lmap_rebuild");
     r#gen.emit(".Lmap_find_indexed:");
@@ -1949,7 +2048,7 @@ pub fn map_runtime(r#gen: &mut dyn AssemblyGenerator, strings: bool) {
 ///   (see [`sort_runtime`]).
 ///
 /// [`LIST_ROUTINES`]: crate::codegen::context::LIST_ROUTINES
-pub fn list_methods(r#gen: &mut dyn AssemblyGenerator, labels: &[&str]) {
+pub fn list_methods(r#gen: &mut dyn AssemblyGenerator, labels: &[&str], threaded: bool) {
     sort_runtime(r#gen, labels);
     if labels.contains(&"stone.list_slice") {
         list_slice(r#gen);
@@ -1966,16 +2065,42 @@ pub fn list_methods(r#gen: &mut dyn AssemblyGenerator, labels: &[&str]) {
     if labels.contains(&"stone.list_reuse") {
         r#gen.emit("stone.list_reuse:");
         r#gen.emit("\tcmp\tQWORD PTR [rdi - 8], 1");
-        r#gen.emit("\tjne\t.Llist_reuse_new");
+        if threaded {
+            r#gen.emit("\tje\t.Llist_reuse_own");
+            sole_holder(r#gen, "rdi", ".Llist_reuse_new");
+            r#gen.emit(".Llist_reuse_own:");
+        } else {
+            r#gen.emit("\tjne\t.Llist_reuse_new");
+        }
         r#gen.emit("\tmov\trax, rdi");
         r#gen.emit("\tret");
         r#gen.emit(".Llist_reuse_new:");
         // something else still holds it, so this only drops a reference
         r#gen.emit("\tdec\tQWORD PTR [rdi - 8]");
+        if threaded {
+            // the threads that shared it may have let go of it since, leaving it this thread's
+            r#gen.emit("\tjnz\t.Llist_reuse_alloc");
+            r#gen.emit("\tmov\tQWORD PTR [rdi - 8], 1");
+            r#gen.emit("\tmov\trax, rdi");
+            r#gen.emit("\tret");
+            r#gen.emit(".Llist_reuse_alloc:");
+        }
         r#gen.emit("\tmov\trdi, rsi");
         r#gen.emit("\txor\tesi, esi");
         r#gen.emit("\tjmp\tstone.list_new");
     }
+}
+
+/// Emits code that falls through if the object `reg` is shared and holds a count of one, so
+/// this thread holds the only reference to it, which no other thread can then reach: it stops
+/// being shared, and is this thread's to change in place. Otherwise it jumps to `other`.
+///
+/// For example, a list two tasks shared, which the other task has released, is changed in place
+/// rather than copied, and its count, -1, never reaches 0 where a copy drops it.
+fn sole_holder(r#gen: &mut dyn AssemblyGenerator, reg: &str, other: &str) {
+    r#gen.emit(&format!("\tcmp\tQWORD PTR [{reg} - 8], -1"));
+    r#gen.emit(&format!("\tjne\t{other}"));
+    r#gen.emit(&format!("\tmov\tQWORD PTR [{reg} - 8], 1"));
 }
 
 /// Emits `stone.list_pop` (see [`list_methods`]).
@@ -3748,7 +3873,12 @@ fn str_join(r#gen: &mut dyn AssemblyGenerator) {
 /// - `stone.os_exit` ends the program with the status in `rdi`, so it never returns
 ///
 /// The routines that return strings need the string runtime.
-pub fn os_runtime(r#gen: &mut dyn AssemblyGenerator, used: &[&str], cwd_failure: &str) {
+pub fn os_runtime(
+    r#gen: &mut dyn AssemblyGenerator,
+    used: &[&str],
+    cwd_failure: &str,
+    tasks: bool,
+) {
     let uses = |label: &str| used.contains(&label);
     r#gen.emit("\t.data");
     immortal_string(r#gen, ".Lstone_os_empty", "");
@@ -3863,7 +3993,7 @@ pub fn os_runtime(r#gen: &mut dyn AssemblyGenerator, used: &[&str], cwd_failure:
             r#gen.emit("\ttest\trax, rax");
             r#gen.emit("\tcmovz\trax, rcx");
             r#gen.emit("\tret");
-            return os_runtime_rest(r#gen, used, cwd_failure);
+            return os_runtime_rest(r#gen, used, cwd_failure, tasks);
         }
         r#gen.emit("\tpush\trbp");
         r#gen.emit("\tmov\trbp, rsp");
@@ -3911,11 +4041,16 @@ pub fn os_runtime(r#gen: &mut dyn AssemblyGenerator, used: &[&str], cwd_failure:
         r#gen.emit("\tleave");
         r#gen.emit("\tret");
     }
-    os_runtime_rest(r#gen, used, cwd_failure);
+    os_runtime_rest(r#gen, used, cwd_failure, tasks);
 }
 
 /// Emits the routines of [`os_runtime`] after `stone.os_cpu_count`.
-fn os_runtime_rest(r#gen: &mut dyn AssemblyGenerator, used: &[&str], cwd_failure: &str) {
+fn os_runtime_rest(
+    r#gen: &mut dyn AssemblyGenerator,
+    used: &[&str],
+    cwd_failure: &str,
+    tasks: bool,
+) {
     let uses = |label: &str| used.contains(&label);
     if uses("stone.os_pid") {
         r#gen.emit("stone.os_pid:");
@@ -3946,6 +4081,17 @@ fn os_runtime_rest(r#gen: &mut dyn AssemblyGenerator, used: &[&str], cwd_failure
     }
     if uses("stone.os_exit") {
         r#gen.emit("stone.os_exit:");
+        if tasks {
+            // a task ends its thread with the status, for its joiner to exit with
+            use crate::codegen::thread_block::task::{EXITED, STATE, STATUS};
+            r#gen.emit("\tcmp\tQWORD PTR [rip + stone.task], 0");
+            r#gen.emit("\tje\t.Los_exit_main");
+            r#gen.emit("\tmov\trbx, QWORD PTR [rip + stone.task]");
+            r#gen.emit(&format!("\tmov\tQWORD PTR [rbx + {STATUS}], rdi"));
+            r#gen.emit(&format!("\tmov\tQWORD PTR [rbx + {STATE}], {EXITED}"));
+            r#gen.emit("\tjmp\t.Ltask_end");
+            r#gen.emit(".Los_exit_main:");
+        }
         system_call(r#gen, Sys::Exit);
     }
 }

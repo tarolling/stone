@@ -1746,8 +1746,10 @@ fn cleanup(r#gen: &mut dyn AssemblyGenerator, label: &str, way: &str) {
 /// Emits `.Lfree_handle`, which `stone.free_enum` calls for a handle in `x9` whose count reached
 /// 0: it closes the descriptor unless closed already, and frees a socket's buffer, changing only
 /// the registers the free routines may change.
-pub fn free_handle(r#gen: &mut dyn AssemblyGenerator) {
-    r#gen.emit(".Lfree_handle:");
+///
+/// Its label is `label`, `.Lfree_handle` unless tasks are told apart first.
+pub fn free_handle(r#gen: &mut dyn AssemblyGenerator, label: &str) {
+    r#gen.emit(&format!("{label}:"));
     r#gen.emit("\tstp\tx0, x9, [sp, #-16]!");
     r#gen.emit("\tstr\tx30, [sp, #-16]!");
     r#gen.emit("\tldr\tx0, [x9, #16]");

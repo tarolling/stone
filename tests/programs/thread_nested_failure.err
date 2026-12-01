@@ -1,0 +1,20 @@
+thread_nested_failure.stn:6:12: error: assertion failed: 5 is too big
+  |
+6 |     assert n < 3, "{n} is too big"
+  |            ^^^^^
+thread_nested_failure.stn:10:29: called from here
+   |
+10 |     inner = thread.spawn(|| check(n))
+   |                             ^^^^^^^^
+thread_nested_failure.stn:12:9: called from here
+   |
+12 |     ret inner.join() + 1
+   |         ^^^^^^^^^^^^
+thread_nested_failure.stn:15:21: called from here
+   |
+15 | t = thread.spawn(|| outer(5))
+   |                     ^^^^^^^^
+thread_nested_failure.stn:17:7: called from here
+   |
+17 | print(t.join())
+   |       ^^^^^^^^

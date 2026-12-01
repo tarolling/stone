@@ -1488,3 +1488,111 @@ const buffer = 64 * 1024
 
 print(buffer)
 ```
+
+(e0051)=
+## E0051: a task that reads a global that may change
+
+A task runs on a thread of its own while the code that started it goes on, and the functions it
+calls read globals as they are when they read them. So a task may read, directly or through the
+functions it calls, only a global that is settled: one top-level statement, outside any block,
+assigns it before any statement that may start a task, and nothing assigns or changes it after.
+
+Pass any other value in instead: a closure takes a copy of each variable it uses where it is
+written, so `|| f(limit)` gives the task `limit` as it was then.
+
+This program fails with E0051:
+
+```stone
+use thread
+
+limit = 10
+
+fn clamp(n: int) -> int:
+    ret n.min(limit)
+
+t = thread.spawn(|| clamp(30))
+limit = 20
+print(t.join())
+```
+
+This one is fixed:
+
+```stone
+use thread
+
+fn clamp(n: int, limit: int) -> int:
+    ret n.min(limit)
+
+limit = 10
+t = thread.spawn(|| clamp(30, limit))
+limit = 20
+print(t.join(), limit)
+```
+
+(e0052)=
+## E0052: a task that takes or gives back a handle
+
+A handle, a `socket`, `listener`, window, or `task`, is not a value: every copy of it is the same
+connection or thread, so two threads holding one could use it at once. A task's closure cannot
+capture one, a task cannot be given one, and a task cannot return one. Open the connection in
+the task instead, or pass in what it should send and give back what it read.
+
+This program fails with E0052:
+
+```stone
+use net
+use thread
+
+fn everything(s: socket) -> result[str, str]:
+    ret s.read_all()
+
+s = net.connect("localhost", 8080).unwrap()
+t = thread.spawn(|| everything(s))
+print(t.join())
+```
+
+This one is fixed:
+
+```stone
+use net
+use thread
+
+fn everything(host: str) -> result[str, str]:
+    s = net.connect(host, 8080)?
+    ret s.read_all()
+
+t = thread.spawn(|| everything("localhost"))
+print(t.join())
+```
+
+(e0053)=
+## E0053: a task that reads input
+
+The program's input belongs to its main thread: if tasks read it too, which line each got would
+depend on how the threads ran. A task cannot call `input` or `eof`, directly or through the
+functions it calls. Read the input before starting the task, and pass it in.
+
+This program fails with E0053:
+
+```stone
+use thread
+
+fn ask(prompt: str) -> str:
+    ret input(prompt).unwrap_or("")
+
+t = thread.spawn(|| ask("name? "))
+print(t.join())
+```
+
+This one is fixed:
+
+```stone
+use thread
+
+fn greet(name: str) -> str:
+    ret "hello, {name}"
+
+name = input("name? ").unwrap_or("")
+t = thread.spawn(|| greet(name))
+print(t.join())
+```

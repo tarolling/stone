@@ -16,6 +16,7 @@
 
 use crate::codegen::AssemblyGenerator;
 use crate::codegen::context::{INVALID_TEXT_CODE, UTSNAME_FIELD};
+use crate::codegen::thread_block::STACK_SIZE;
 use crate::codegen::x64::cpu::level_check;
 use crate::codegen::x64::system::{Sys, system_call};
 use crate::stdlib::fs::{WINDOWS_ERRNO, WINDOWS_ERROR_BASE};
@@ -58,7 +59,7 @@ const FIND_DATA_SIZE: i64 = 600;
 /// and an odd one left over makes the quote literal. For example, `prog a "b c" d\"e` gives
 /// `a`, `b c`, and `d"e`. Its text is UTF-8 before it is split, since every byte that matters is
 /// ASCII, which UTF-8 never uses inside a character.
-pub fn start_runtime(r#gen: &mut dyn AssemblyGenerator, args: bool, env: bool) {
+pub fn start_runtime(r#gen: &mut dyn AssemblyGenerator, args: bool, env: bool, threaded: bool) {
     let emit = |r#gen: &mut dyn AssemblyGenerator, line: &str| r#gen.emit(line);
     emit(r#gen, "\t.globl\t_start");
     emit(r#gen, "_start:");
@@ -77,12 +78,26 @@ pub fn start_runtime(r#gen: &mut dyn AssemblyGenerator, args: bool, env: bool) {
     if env {
         environment(r#gen);
     }
+    if threaded {
+        // a stack of its own, whose bottom holds the thread's block, which the thread's
+        // environment block must know of, since system code checks its stack against it
+        emit(r#gen, "\tcall\tstone.thread_stack");
+        emit(r#gen, "\tmov\trsp, rax");
+        emit(r#gen, "\tmov\trcx, QWORD PTR gs:[48]");
+        emit(r#gen, "\tmov\tQWORD PTR [rcx + 8], rax");
+        emit(r#gen, &format!("\tlea\trdx, [rax - {STACK_SIZE}]"));
+        emit(r#gen, "\tmov\tQWORD PTR [rcx + 16], rdx");
+        emit(r#gen, "\tsub\trsp, 80");
+    }
     emit(r#gen, "\tmov\tedi, ebx");
     emit(r#gen, "\tmov\trsi, r12");
     emit(r#gen, "\tmov\trdx, r13");
     emit(r#gen, "\tcall\tmain");
     emit(r#gen, "\tmov\tedi, eax");
     system_call(r#gen, Sys::Exit);
+    if threaded {
+        super::builtins::thread_stack(r#gen);
+    }
 }
 
 /// Emits a call of `WideCharToMultiByte` to UTF-8 from the UTF-16 at `source`, `units` code units
@@ -720,6 +735,43 @@ fn shim_body(r#gen: &mut dyn AssemblyGenerator, call: Sys, done: &str) {
             emit(r#gen, "\txor\teax, eax");
         }
         Sys::Getpid => emit(r#gen, "\tcall\tGetCurrentProcessId"),
+        Sys::ThreadStart => {
+            // a small stack, since the thread moves to one of the runtime's at once
+            emit(r#gen, "\txor\tecx, ecx");
+            emit(r#gen, "\tmov\tedx, 65536");
+            emit(r#gen, "\tmov\tr8, rdi");
+            emit(r#gen, "\tmov\tr9, rsi");
+            emit(r#gen, "\tmov\tQWORD PTR [rsp + 32], 0");
+            emit(r#gen, "\tmov\tQWORD PTR [rsp + 40], 0");
+            emit(r#gen, "\tcall\tCreateThread");
+            emit(r#gen, "\ttest\trax, rax");
+            emit(r#gen, &format!("\tjnz\t{done}"));
+            fail(r#gen);
+        }
+        Sys::Futex => {
+            // waits while the word holds the value, or wakes one waiter or all of them
+            emit(r#gen, "\tmov\trcx, rdi");
+            emit(r#gen, "\ttest\tesi, 1");
+            emit(r#gen, &format!("\tjnz\t{}", label("wake")));
+            emit(r#gen, &format!("\tmov\t{}, rdx", local(0)));
+            emit(r#gen, "\tlea\trdx, [rsp + 64]");
+            emit(r#gen, "\tmov\tr8d, 4");
+            emit(r#gen, "\tmov\tr9d, -1"); // INFINITE
+            emit(r#gen, "\tcall\tWaitOnAddress");
+            emit(r#gen, "\txor\teax, eax");
+            emit(r#gen, &format!("\tjmp\t{done}"));
+            emit(r#gen, &format!("{}:", label("wake")));
+            emit(r#gen, "\tcmp\tedx, 1");
+            emit(r#gen, &format!("\tjne\t{}", label("all")));
+            emit(r#gen, "\tcall\tWakeByAddressSingle");
+            emit(r#gen, "\txor\teax, eax");
+            emit(r#gen, &format!("\tjmp\t{done}"));
+            emit(r#gen, &format!("{}:", label("all")));
+            emit(r#gen, "\tcall\tWakeByAddressAll");
+            emit(r#gen, "\txor\teax, eax");
+        }
+        // Linux's alone, which Windows programs never make
+        Sys::Clone | Sys::ExitThread => emit(r#gen, "\tmov\trax, -38"), // ENOSYS
         Sys::Uname => {
             // only the host name, which is all the runtime reads
             emit(r#gen, &format!("\tmov\t{}, 256", local(0)));

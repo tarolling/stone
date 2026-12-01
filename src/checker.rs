@@ -39,6 +39,7 @@ use crate::stdlib::{
     SET_METHODS, STR_METHODS, changes_receiver, is_builtin, is_reserved, prelude_method,
 };
 
+mod tasks;
 #[cfg(test)]
 mod tests;
 
@@ -96,11 +97,19 @@ pub enum Handle {
     /// A Win32 window, which `gui_sys.window_open` makes for the `gui` module on Windows. It has
     /// no methods: only `gui_sys`'s functions take it.
     Window,
+    /// A function running on a thread of its own, which `thread_sys.spawn` starts for the
+    /// `thread` module's `task[T]`. It has no methods: only `thread_sys`'s functions take it.
+    Task,
 }
 
 impl Handle {
     /// Every kind of handle.
-    pub const ALL: [Handle; 3] = [Handle::Socket, Handle::Listener, Handle::Window];
+    pub const ALL: [Handle; 4] = [
+        Handle::Socket,
+        Handle::Listener,
+        Handle::Window,
+        Handle::Task,
+    ];
 
     /// Returns the name a signature writes this type by, such as `socket`.
     pub fn name(self) -> &'static str {
@@ -108,6 +117,7 @@ impl Handle {
             Handle::Socket => "socket",
             Handle::Listener => "listener",
             Handle::Window => "native_window",
+            Handle::Task => "native_task",
         }
     }
 
@@ -928,6 +938,9 @@ pub struct Analysis {
     /// The postconditions of each function that has any, by its linked name (see
     /// [`Postconditions`]).
     pub postconditions: HashMap<String, Postconditions>,
+    /// The globals a task may read, sorted, each settled before any task starts, which compiled
+    /// code marks as shared when it starts one.
+    pub task_globals: Vec<String>,
     /// The variants of every enum the program defines.
     pub enums: Enums,
     /// The fields of every struct the program defines.
@@ -1109,7 +1122,16 @@ impl TypeChecker {
         let Mod::Module { body } = ast;
         let mut inference = Inference::default();
         inference.check_module(body);
-        inference.finish()
+        let mut analysis = inference.finish();
+        let (errors, task_globals) = tasks::check(body, &analysis);
+        analysis.task_globals = task_globals;
+        if !errors.is_empty() {
+            analysis.diagnostics.extend(errors);
+            analysis
+                .diagnostics
+                .sort_by_key(|d| (d.span.file, d.span.start));
+        }
+        analysis
     }
 }
 
@@ -10300,6 +10322,23 @@ impl Inference {
                     "gpu_sys.peek_float" => (ints(1), Ty::Float),
                     "gpu_sys.poke_float" => (vec![Ty::Int, Ty::Float], Ty::Unit),
                     _ => (vec![], Ty::Int),
+                };
+                if args.len() == params.len() {
+                    for ((arg, ty), param) in args.iter().zip(arg_types).zip(&params) {
+                        self.expect(param, ty, arg.span);
+                    }
+                } else {
+                    self.arity_error(call.span, name, &params.len().to_string(), args.len());
+                }
+                ret
+            }
+            "thread_sys.spawn" | "thread_sys.join" | "thread_sys.done" => {
+                let task = Ty::Handle(Handle::Task);
+                let value = self.fresh();
+                let (params, ret) = match name {
+                    "thread_sys.spawn" => (vec![Ty::Fn(vec![], Box::new(value))], task),
+                    "thread_sys.join" => (vec![task], value),
+                    _ => (vec![task], Ty::Bool),
                 };
                 if args.len() == params.len() {
                     for ((arg, ty), param) in args.iter().zip(arg_types).zip(&params) {

@@ -7308,3 +7308,72 @@ fn a_constant_is_never_assigned() {
         [("'limit' is already defined".to_string(), 1, 7)]
     );
 }
+
+/// Returns the code and position of each error of `source`, linked first.
+fn linked_codes(source: &str) -> Vec<(String, usize, usize)> {
+    crate::driver::analyze(source)
+        .diagnostics
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| {
+            let code = d.code().unwrap_or("none").to_string();
+            (code, d.span.start.line, d.span.start.col)
+        })
+        .collect()
+}
+
+#[test]
+fn a_task_reads_only_settled_globals() {
+    let reads = "use thread\nlimit = 10\nfn clamp(n: int) -> int:\n    ret n.min(limit)\n";
+    // assigned once before any task starts, and never changed
+    let settled = format!("{reads}t = thread.spawn(|| clamp(30))\nprint(t.join())\n");
+    assert_eq!(linked_codes(&settled), []);
+    // assigned again after
+    let again = format!("{reads}t = thread.spawn(|| clamp(30))\nlimit = 2\nprint(t.join())\n");
+    assert_eq!(linked_codes(&again), [("E0051".to_string(), 5, 18)]);
+    // changed
+    let list = "use thread\nxs = [1]\nfn first() -> int:\n    ret xs[0]\n";
+    let changed = format!("{list}xs.append(2)\nt = thread.spawn(first)\nprint(t.join())\n");
+    assert_eq!(linked_codes(&changed), [("E0051".to_string(), 6, 18)]);
+    // assigned in a block
+    let block = "use thread\nif true:\n    g = 1\nelse:\n    g = 2\nfn get() -> int:\n    ret g\n\
+                 print(thread.spawn(get).join())\n";
+    assert_eq!(linked_codes(block), [("E0051".to_string(), 8, 20)]);
+    // assigned only after the first task starts
+    let late = "use thread\nfn get() -> int:\n    ret g\nt = thread.spawn(|| 1)\ng = 1\n\
+                print(t.join(), thread.spawn(get).join())\n";
+    assert_eq!(linked_codes(late), [("E0051".to_string(), 6, 30)]);
+    // through a parameter of a function that starts the task, as thread.map does
+    let map = format!("{reads}limit = 3\nprint(thread.map([1, 2], clamp))\n");
+    assert_eq!(linked_codes(&map), [("E0051".to_string(), 6, 26)]);
+    // a closure's copy is not a read
+    let copied = "use thread\nn = 1\nn += 1\nprint(thread.spawn(|| n * 2).join())\n";
+    assert_eq!(linked_codes(copied), []);
+}
+
+#[test]
+fn a_task_takes_and_gives_no_handle() {
+    let socket = "use net\nuse thread\ns = net.connect(\"\", 1).unwrap()\n";
+    let taken = format!("{socket}print(thread.spawn(|| s.close()).join())\n");
+    assert!(
+        linked_codes(&taken).contains(&("E0052".to_string(), 4, 23)),
+        "{:?}",
+        linked_codes(&taken)
+    );
+    let given = "use net\nuse thread\nt = thread.spawn(|| net.connect(\"\", 1))\nprint(t.join())\n";
+    assert_eq!(linked_codes(given), [("E0052".to_string(), 3, 18)]);
+    let tasks =
+        "use thread\na = thread.spawn(|| 1)\nb = thread.spawn(|| a.join())\nprint(b.join())\n";
+    assert_eq!(linked_codes(tasks), [("E0052".to_string(), 3, 21)]);
+    let mapped = format!("{socket}print(thread.map([s], |x| 1))\n");
+    assert_eq!(linked_codes(&mapped), [("E0052".to_string(), 4, 18)]);
+}
+
+#[test]
+fn a_task_reads_no_input() {
+    let source = "use thread\nfn ask() -> str:\n    ret input().unwrap_or(\"\")\n\
+                  print(thread.spawn(ask).join())\n";
+    assert_eq!(linked_codes(source), [("E0053".to_string(), 4, 20)]);
+    let at_eof = "use thread\nprint(thread.map([1], |x| eof()))\n";
+    assert_eq!(linked_codes(at_eof), [("E0053".to_string(), 2, 23)]);
+}

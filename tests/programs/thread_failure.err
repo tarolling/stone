@@ -1,0 +1,12 @@
+thread_failure.stn:6:9: error: division by zero
+  |
+6 |     ret a / b
+  |         ^^^^^
+thread_failure.stn:9:23: called from here
+  |
+9 | bad = thread.spawn(|| divide(1, 0))
+  |                       ^^^^^^^^^^^^
+thread_failure.stn:11:7: called from here
+   |
+11 | print(bad.join())
+   |       ^^^^^^^^^^

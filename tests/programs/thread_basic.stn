@@ -1,0 +1,99 @@
+// tasks run functions on threads of their own and give back what they return
+use thread
+
+struct Point:
+    x: float
+    y: float
+
+enum Shape:
+    Circle(float)
+    Rect(w: float, h: float)
+
+fn total(xs: list[int]) -> int:
+    s = 0
+    for x in xs:
+        s += x
+    ret s
+
+fn area(s: Shape) -> float:
+    match s:
+        case Shape.Circle(r):
+            ret 3.0 * r * r
+        case Shape.Rect(w, h):
+            ret w * h
+
+fn fib(n: int) -> int:
+    if n < 2:
+        ret n
+    ret fib(n - 1) + fib(n - 2)
+
+// a generic function's closure captures a value of its type parameter
+fn twice[T](x: T) -> list[T]:
+    t = thread.spawn(|| [x, x])
+    ret t.join()
+
+fn greet():
+    print("hello from a task")
+
+// a task may start tasks of its own
+fn tree(depth: int) -> int:
+    if depth == 0:
+        ret 1
+    left = thread.spawn(|| tree(depth - 1))
+    right = thread.spawn(|| tree(depth - 1))
+    ret left.join() + right.join()
+
+// a global assigned once before any task starts, and never changed, is settled, so tasks may
+// read it
+primes = [2, 3, 5, 7, 11]
+
+fn nth_prime(i: int) -> int:
+    ret primes[i]
+
+left = [1, 2, 3]
+right = [4, 5, 6]
+a = thread.spawn(|| total(left))
+b = thread.spawn(|| total(right))
+print(a.join() + b.join())
+
+// a closure's copies are the task's own: changing the list after leaves the task's alone
+xs = [10, 20]
+t = thread.spawn(|| total(xs))
+xs.append(30)
+print(t.join(), total(xs))
+
+// values of every kind cross both ways, sharing what they shared
+p = Point(x=1.0, y=2.0)
+shapes = [Shape.Circle(1.0), Shape.Rect(w=2.0, h=3.0)]
+counts = {"a": 1, "b": 2}
+names = {"x", "y"}
+word = "shared"
+pair = [word, word]
+moved = thread.spawn(|| (p, shapes.map(area), counts, names, pair))
+print(moved.join())
+
+// joining again gives the same value
+f = thread.spawn(|| fib(20))
+print(f.join(), f.join(), f.is_done())
+
+// a function by name, and a closure over another function value
+double = |x: int| x * 2
+print(thread.spawn(|| double(21)).join())
+print(thread.map([1, 2, 3, 4, 5, 6, 7, 8, 9], |x| x * x))
+print(thread.map([], |x: int| x + 1))
+print(thread.map(["a", "bb", "ccc"], |s| s.len()))
+print(tree(4))
+print(thread.map([0, 2, 4], nth_prime))
+
+// a list of tasks, joined in order
+tasks = []
+for i in range(4):
+    tasks.append(thread.spawn(|| i * 10))
+sum = 0
+for t in tasks:
+    sum += t.join()
+print(sum, twice("ab"), twice(3))
+
+// a task of a function that returns no value is joined as a statement
+g = thread.spawn(greet)
+g.join()

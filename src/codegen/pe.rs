@@ -46,7 +46,7 @@ pub const STACK_SIZE: u64 = 8 << 20;
 
 /// The functions a program may call, each through `call` with its name, such as
 /// `call WriteFile`, by the DLL that has them. Any other undefined symbol is an error.
-pub const IMPORTS: [(&str, &[&str]); 6] = [
+pub const IMPORTS: [(&str, &[&str]); 7] = [
     (
         "KERNEL32.dll",
         &[
@@ -103,6 +103,11 @@ pub const IMPORTS: [(&str, &[&str]); 6] = [
         ],
     ),
     ("bcrypt.dll", &["BCryptGenRandom"]),
+    // waiting on a word, for the thread module's tasks, which Windows 8 and later have
+    (
+        "api-ms-win-core-synch-l1-2-0.dll",
+        &["WaitOnAddress", "WakeByAddressAll", "WakeByAddressSingle"],
+    ),
     // the net module's sockets
     (
         "WS2_32.dll",

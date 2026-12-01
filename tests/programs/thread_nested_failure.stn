@@ -1,0 +1,18 @@
+// an error in a task that a task joins stops that task too, and the program where it is joined,
+// with every call that led to it
+use thread
+
+fn check(n: int) -> int:
+    assert n < 3, "{n} is too big"
+    ret n * 10
+
+fn outer(n: int) -> int:
+    inner = thread.spawn(|| check(n))
+    print("outer waits for", n)
+    ret inner.join() + 1
+
+print(thread.spawn(|| outer(1)).join())
+t = thread.spawn(|| outer(5))
+print("main waits")
+print(t.join())
+print("never printed")

@@ -22,6 +22,7 @@ pub mod gpu;
 pub mod net;
 pub mod process;
 pub mod sort;
+pub mod thread;
 
 use crate::ast::Mod;
 use crate::codegen::context::{
@@ -29,7 +30,7 @@ use crate::codegen::context::{
     STRING_METHOD_ROUTINES, escape, function_statics, global_label, immortal_bytes,
     immortal_string, tables, variant_statics,
 };
-use crate::codegen::{AssemblyGenerator, Os, Subsystem, Target};
+use crate::codegen::{Architecture, AssemblyGenerator, Os, Subsystem, Target};
 use crate::diagnostic::{CALLED_FROM, MAX_FRAMES};
 use crate::project::SourceMap;
 use crate::span::Span;
@@ -72,6 +73,9 @@ impl AssemblyGenerator for Arm64Generator {
         // first pass lowers to IR, and the second allocates registers and emits
         self.scan(module)?;
         self.generate(module)?;
+        if self.ctx.threaded {
+            return super::thread_block::rewrite(&self.output, Architecture::Arm64);
+        }
         Ok(self.output.clone())
     }
 
@@ -89,7 +93,8 @@ impl AssemblyGenerator for Arm64Generator {
             self.emit("\t// Standard Library Functions");
             let strings = self.ctx.needs_strings();
             let eprints = self.ctx.uses(&["stone.text_eprint"]);
-            builtins::print(self, strings, eprints);
+            let tasks = self.ctx.uses(&["stone.task_spawn"]);
+            builtins::print(self, strings, eprints, tasks);
             if self.ctx.needs_bytes() {
                 bytes::print_bytes(self);
             }
@@ -102,7 +107,8 @@ impl AssemblyGenerator for Arm64Generator {
         let program_tables = std::mem::take(&mut self.ctx.program.tables);
         tables(self, &program_tables, "b");
 
-        builtins::start_runtime(self);
+        let threaded = self.ctx.threaded;
+        builtins::start_runtime(self, threaded);
         self.emit_io_runtime();
         self.emit_failures();
         self.emit_list_runtime()?;
@@ -140,8 +146,25 @@ impl AssemblyGenerator for Arm64Generator {
             let enums = self.ctx.needs_enums();
             builtins::memory_runtime(self, enums);
             if enums {
-                let handles = self.ctx.needs_handles();
-                builtins::enum_runtime(self, handles);
+                let sockets =
+                    self.ctx
+                        .uses(&["stone.net_connect", "stone.net_listen", "stone.net_accept"]);
+                let tasks = self.ctx.uses(&["stone.task_spawn"]);
+                builtins::enum_runtime(self, sockets, tasks);
+                if tasks {
+                    let features = crate::codegen::x64::thread::Features {
+                        walks: self.ctx.walks_calls(),
+                        counts: true,
+                        random: self.ctx.uses(&[
+                            "stone.random_seed",
+                            "stone.random_float",
+                            "stone.random_below",
+                        ]),
+                        prints,
+                        compacts: self.ctx.uses(&["stone.map_take"]),
+                    };
+                    thread::thread_runtime(self, features);
+                }
             }
         } else if prints {
             // the text print builds
@@ -311,6 +334,22 @@ impl Arm64Generator {
         self.emit("stone.fail:");
         self.emit("\tmov\tx21, #0");
         self.emit(&format!("{common}:"));
+        let tasks = self.ctx.uses(&["stone.task_spawn"]);
+        if tasks {
+            // a task's failure is written by whoever joins it, which goes on here
+            self.emit("\tadrp\tx16, stone.task");
+            self.emit("\tldr\tx16, [x16, :lo12:stone.task]");
+            self.emit("\tcbnz\tx16, .Lfail_in_task");
+            if self.ctx.walks_calls() {
+                self.emit("\tadrp\tx16, stone.main_frame");
+                self.emit("\tldr\tx9, [x16, :lo12:stone.main_frame]");
+                self.emit("\tadrp\tx16, stone.walk_end");
+                self.emit("\tstr\tx9, [x16, :lo12:stone.walk_end]");
+                self.emit("\tadrp\tx16, stone.walk_next");
+                self.emit("\tstr\txzr, [x16, :lo12:stone.walk_next]");
+            }
+            self.emit("stone.fail_resume:");
+        }
         self.emit("\tmov\tx19, x0");
         self.emit("\tadrp\tx16, stone.site");
         self.emit("\tldr\tx20, [x16, :lo12:stone.site]");
@@ -354,6 +393,10 @@ impl Arm64Generator {
         self.emit(&format!("{done}:"));
         self.emit("\tmov\tx0, #1");
         system_call(self, Sys::Exit);
+        if tasks {
+            let walks = self.ctx.walks_calls();
+            thread::fail_in_task(self, walks);
+        }
 
         if !pieces.is_empty() {
             self.emit("\t.section\t.rodata");
@@ -412,8 +455,15 @@ impl Arm64Generator {
         self.emit("\tmov\tx24, #0");
         self.emit(&format!("{walk}:"));
         self.emit(&format!("\tcbz\tx29, {end}"));
-        self.emit("\tadrp\tx9, stone.main_frame");
-        self.emit("\tldr\tx9, [x9, :lo12:stone.main_frame]");
+        let tasks = self.ctx.uses(&["stone.task_spawn"]);
+        // the calls go on through each task that failed, then its joiner
+        let stop = if tasks {
+            "stone.walk_end"
+        } else {
+            "stone.main_frame"
+        };
+        self.emit(&format!("\tadrp\tx9, {stop}"));
+        self.emit(&format!("\tldr\tx9, [x9, :lo12:{stop}]"));
         self.emit("\tcmp\tx29, x9");
         self.emit(&format!("\tb.eq\t{end}"));
         // the return address, looked up among the calls
@@ -472,6 +522,22 @@ impl Arm64Generator {
         self.emit("\tmov\tx29, x9");
         self.emit(&format!("\tb\t{walk}"));
         self.emit(&format!("{end}:"));
+        if tasks {
+            use crate::codegen::thread_block::task::{SEGMENT_END, SEGMENT_FRAME, SEGMENT_NEXT};
+            let last = self.ctx.new_label("fail_last");
+            self.emit("\tadrp\tx16, stone.walk_next");
+            self.emit("\tldr\tx9, [x16, :lo12:stone.walk_next]");
+            self.emit(&format!("\tcbz\tx9, {last}"));
+            self.emit(&format!("\tldr\tx29, [x9, #{SEGMENT_FRAME}]"));
+            self.emit(&format!("\tldr\tx10, [x9, #{SEGMENT_END}]"));
+            self.emit("\tadrp\tx16, stone.walk_end");
+            self.emit("\tstr\tx10, [x16, :lo12:stone.walk_end]");
+            self.emit(&format!("\tldr\tx10, [x9, #{SEGMENT_NEXT}]"));
+            self.emit("\tadrp\tx16, stone.walk_next");
+            self.emit("\tstr\tx10, [x16, :lo12:stone.walk_next]");
+            self.emit(&format!("\tb\t{walk}"));
+            self.emit(&format!("{last}:"));
+        }
         self.emit(&format!("\tbl\t{flush}"));
         self.emit(&format!("\tcbz\tx28, {done}"));
         address(self, "x1", &and);
@@ -682,7 +748,8 @@ impl Arm64Generator {
             let cwd_failure = self
                 .ctx
                 .failure_of("stone.os_cwd", crate::stdlib::os::CWD_FAILURE);
-            builtins::os_runtime(self, &os, &cwd_failure);
+            let tasks = self.ctx.uses(&["stone.task_spawn"]);
+            builtins::os_runtime(self, &os, &cwd_failure, tasks);
         }
         let mut fs = self.ctx.module_routines("stone.fs_");
         fs.extend(run);
@@ -768,16 +835,18 @@ impl Arm64Generator {
             return Ok(());
         }
         let maps_shrink = self.ctx.uses(&["stone.map_take"]);
-        builtins::list_runtime(self, maps_shrink);
+        let threaded = self.ctx.threaded;
+        builtins::list_runtime(self, maps_shrink, threaded);
         let methods: Vec<&str> = LIST_ROUTINES
             .iter()
             .copied()
             .filter(|label| self.ctx.uses(&[label]))
             .collect();
-        builtins::list_methods(self, &methods);
+        builtins::list_methods(self, &methods, threaded);
         if self.ctx.uses(MAP_ROUTINES) {
             let strings = self.ctx.needs_strings();
-            builtins::map_runtime(self, strings);
+            let tasks = self.ctx.uses(&["stone.task_spawn"]);
+            builtins::map_runtime(self, strings, tasks);
         }
         for (label, element) in self.ctx.list_printers()? {
             builtins::print_list(self, &label, &element);

@@ -1,0 +1,68 @@
+// The builtin `thread` module, which a program that says `use thread` is linked with: running
+// functions on other threads, as tasks, and waiting for what they give.
+//
+// `thread.spawn(|| total(left))` starts a task that calls the closure on another thread and
+// gives a `task[int]` at once, and `t.join()` waits for it and gives what the closure returned.
+// Tasks run on a pool of threads, one per processor, that takes them in the order they started;
+// a task no thread has taken yet when it is joined runs on the thread that joins it.
+// A task holds copies of the values its closure captured, as any closure does, so nothing a task
+// does changes a value the code that started it holds, and nothing that code does later changes
+// what the task sees.
+//
+// What a task prints is kept until it is joined, then written in the order the program joins its
+// tasks, so a program prints the same whatever order its threads run in. A task nothing joins is
+// joined right after the last statement that uses it, and an error in a task stops the program
+// when the task is joined, after what the task printed.
+use os
+use thread_sys
+
+// A function running on another thread, which gives a `T` when it returns. Copies of a task
+// are the same task.
+pub struct task[T]:
+    handle: native_task
+
+impl task:
+    // Waits for the task to finish and returns what its function returned, a copy each time it
+    // is joined. The first join writes what the task printed, and if the task stopped with an
+    // error, stops the program with it.
+    fn join(self) -> T:
+        ret thread_sys.join(self.handle)
+
+    // Returns whether the task has finished, without waiting for it.
+    fn is_done(self) -> bool:
+        ret thread_sys.done(self.handle)
+
+// Starts calling `f` on another thread, and returns the task at once.
+pub fn spawn[T](f: fn() -> T) -> task[T]:
+    ret task(handle=thread_sys.spawn(f))
+
+// Returns how many tasks `thread.map` splits `count` pieces of work into: four per processor,
+// so a thread that finishes its part early takes another while others are still busy, but never
+// more than `count`.
+fn parts(count: int) -> int:
+    ret (os.cpu_count() * 4).clamp(1, count.max(1))
+
+// Returns `f` of the elements of `xs` from `start` up to `stop`, in order.
+fn part[T, U](xs: list[T], start: int, stop: int, f: fn(T) -> U) -> list[U]:
+    out = []
+    for i in range(start, stop):
+        out.append(f(xs[i]))
+    ret out
+
+// Returns `f` of every element of `xs`, in order, as `xs.map(f)` does, but calls `f` on several
+// threads at once, each taking one run of consecutive elements. The tasks share `xs` rather than
+// copy it.
+pub fn map[T, U](xs: list[T], f: fn(T) -> U) -> list[U]:
+    n = xs.len()
+    count = parts(n)
+    size = (n + count - 1) / count
+    tasks = []
+    start = 0
+    while start < n:
+        stop = (start + size).min(n)
+        tasks.append(spawn(|| part(xs, start, stop, f)))
+        start = stop
+    out = []
+    for t in tasks:
+        out.extend(t.join())
+    ret out

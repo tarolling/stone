@@ -1,0 +1,23 @@
+// what a task prints is kept until it is joined, then written in join order, whatever order
+// the threads ran in
+use thread
+use time
+
+fn work(name: str, wait: float) -> int:
+    time.sleep(wait)
+    print("{name}: done")
+    eprint("{name}: note")
+    ret name.len()
+
+slow = thread.spawn(|| work("slow", 0.2))
+quick = thread.spawn(|| work("quick", 0.0))
+print("started both")
+print("quick gave", quick.join())
+print("slow gave", slow.join())
+
+// a task nothing joins is joined right after the last statement that uses it
+thread.spawn(|| work("unused", 0.0))
+print("after unused")
+kept = thread.spawn(|| work("kept", 0.1))
+print("kept is", kept.is_done() or true)
+print("end")

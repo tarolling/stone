@@ -1,0 +1,44 @@
+// what tasks share stays theirs to read while the main thread goes on changing its own copies
+use thread
+
+fn words(n: int) -> list[str]:
+    out = []
+    for i in range(n):
+        out.append("word{i}")
+    ret out
+
+fn letters(xs: list[str]) -> int:
+    total = 0
+    for x in xs:
+        total += x.len()
+    ret total
+
+fn lookups(m: map[str, int], xs: list[str]) -> int:
+    total = 0
+    for x in xs:
+        total += m.get(x).unwrap_or(0)
+    ret total
+
+names = words(2000)
+counts = {}
+for i in range(names.len()):
+    counts[names[i]] = i
+// removed entries close up before the map is shared
+for i in range(2000):
+    if i % 3 == 0:
+        counts.pop("word{i}")
+tasks = []
+for part in range(8):
+    tasks.append(thread.spawn(|| letters(names) + part))
+lookup = thread.spawn(|| lookups(counts, names))
+// the main thread's own changes, which the tasks never see
+names.append("extra")
+names[0] = "changed"
+counts["extra"] = 1
+for t in tasks:
+    print(t.join())
+print(lookup.join(), names.len(), names[0], counts.len())
+
+// a task's result shares what it kept of its copies
+pair = thread.spawn(|| (names[1], names)).join()
+print(pair[0], pair[1].len())

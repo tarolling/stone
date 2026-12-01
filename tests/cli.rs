@@ -2730,3 +2730,34 @@ app/geo/vec.stn
         (Some(0), "no tests found\n".to_string())
     );
 }
+
+#[test]
+fn tasks_run_at_once_under_both_backends() {
+    // four tasks that each sleep 0.3 seconds take 1.2 seconds one after another
+    let source = "use thread\nuse time\n\nfn nap(n: int) -> int:\n    time.sleep(0.3)\n    ret n\n\nstart = time.clock()\na = thread.spawn(|| nap(1))\nb = thread.spawn(|| nap(2))\nc = thread.spawn(|| nap(3))\nd = thread.spawn(|| nap(4))\ntotal = a.join() + b.join() + c.join() + d.join()\nprint(total, time.clock() - start < 0.9)\n";
+    let (_, outputs) = run_and_build_in("tasks_run_at_once", source);
+    for output in outputs {
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "10 true\n");
+    }
+}
+
+#[test]
+fn many_tasks_share_a_pool_of_threads_under_both_backends() {
+    // ten thousand tasks one after another, then ten thousand at once, which a thread per
+    // processor runs, each freeing everything
+    let source = "use thread\n\nfn square(x: int) -> int:\n    ret x * x\n\ntotal = 0\nfor i in range(10000):\n    total += thread.spawn(|| square(i)).join()\nbatch = []\nfor i in range(10000):\n    batch.append(thread.spawn(|| \"task {i}\"))\nletters = 0\nfor t in batch:\n    letters += t.join().len()\nprint(total, letters)\n";
+    let (_, outputs) = run_and_build_env(
+        "many_tasks_share_a_pool",
+        source,
+        |_| {},
+        &[("STONE_LEAK_CHECK", "1")],
+    );
+    for output in outputs {
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "333283335000 88890\n"
+        );
+    }
+}

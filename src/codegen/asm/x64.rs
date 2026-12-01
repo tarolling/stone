@@ -42,6 +42,31 @@ impl Encoder for X64Encoder {
     }
 
     fn instruction(&self, mnemonic: &str, operands: &[&str]) -> Result<Encoded, String> {
+        // `lock inc QWORD PTR [rax - 8]` is the instruction after the prefix, made atomic
+        if mnemonic == "lock" {
+            let (inner, first) = operands
+                .first()
+                .and_then(|text| text.trim().split_once(char::is_whitespace))
+                .ok_or("'lock' needs an instruction")?;
+            if !LOCKABLE.contains(&inner) {
+                return Err(format!("'{inner}' cannot be locked"));
+            }
+            let mut rest = vec![first.trim()];
+            rest.extend_from_slice(&operands[1..]);
+            let Encoded::Fixed(bytes, fixups) = self.instruction(inner, &rest)? else {
+                return Err(format!("'{inner}' cannot be locked"));
+            };
+            let mut locked = vec![0xf0];
+            locked.extend(bytes);
+            let fixups = fixups
+                .into_iter()
+                .map(|fixup| LocalFixup {
+                    offset: fixup.offset + 1,
+                    ..fixup
+                })
+                .collect();
+            return Ok(Encoded::Fixed(locked, fixups));
+        }
         let mut decorations = Decorations::default();
         let operands = operands
             .iter()
@@ -142,6 +167,9 @@ struct Mem {
     disp: i64,
     /// The label of a `[rip + label]` operand.
     rip: Option<String>,
+    /// The segment override prefix of a `gs:[...]` or `fs:[...]` operand, which reaches the
+    /// running thread's own block, such as Windows' thread environment block.
+    segment: Option<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -246,7 +274,15 @@ fn parse_memory(text: &str) -> Result<Mem, String> {
     let bad = || format!("bad memory operand '{text}'");
     let open = text.find('[').ok_or_else(bad)?;
     let inner = text[open + 1..].strip_suffix(']').ok_or_else(bad)?;
-    let size = match text[..open].trim().to_ascii_lowercase().as_str() {
+    let before = text[..open].trim().to_ascii_lowercase();
+    let (before, segment) = match before.strip_suffix("gs:") {
+        Some(rest) => (rest.trim().to_string(), Some(0x65)),
+        None => match before.strip_suffix("fs:") {
+            Some(rest) => (rest.trim().to_string(), Some(0x64)),
+            None => (before, None),
+        },
+    };
+    let size = match before.as_str() {
         "" => None,
         "byte ptr" => Some(1),
         "word ptr" => Some(2),
@@ -263,6 +299,7 @@ fn parse_memory(text: &str) -> Result<Mem, String> {
         index: None,
         disp: 0,
         rip: None,
+        segment,
     };
     let mut rip = false;
     // split into signed terms, such as `rbp`, `-8`, and `rcx * 8`
@@ -468,7 +505,19 @@ impl<'a> Inst<'a> {
     }
 
     fn finish(self) -> Result<Encoded, String> {
-        let mut bytes = self.prefixes.clone();
+        let mut bytes = Vec::new();
+        // a segment override comes first, as GNU as writes it
+        if let Some((
+            _,
+            Rm::Mem(Mem {
+                segment: Some(segment),
+                ..
+            }),
+        )) = &self.modrm
+        {
+            bytes.push(*segment);
+        }
+        bytes.extend_from_slice(&self.prefixes);
         let mut rex = 0x40 | if self.w { 8 } else { 0 };
         if self.opcode_b {
             rex |= 1;
@@ -711,6 +760,10 @@ const ARITHMETIC: [(&str, u8); 8] = [
     ("xor", 6),
     ("cmp", 7),
 ];
+
+/// The instructions the `lock` prefix may make atomic, which the runtime uses on reference
+/// counts that threads share.
+const LOCKABLE: [&str; 3] = ["inc", "dec", "add"];
 
 /// Instructions on one register or memory operand, with their opcode for bytes, their opcode
 /// otherwise, and their extension.
@@ -1189,6 +1242,13 @@ fn encode(
         ("nop", []) => fixed(&[0x90]),
         ("syscall", []) => fixed(&[0x0f, 0x05]),
         ("mfence", []) => fixed(&[0x0f, 0xae, 0xf0]),
+        ("pause", []) => fixed(&[0xf3, 0x90]),
+        // an exchange with memory, which is atomic without a prefix
+        ("xchg", [Mem(mem), Reg(src)] | [Reg(src), Mem(mem)])
+            if src.kind == Kind::General && src.size == 8 && mem.size.is_none_or(|s| s == 8) =>
+        {
+            Inst::new(&[0x87]).size(8).reg(*src, Rm::Mem(mem)).finish()
+        }
         ("cpuid", []) => fixed(&[0x0f, 0xa2]),
         ("xgetbv", []) => fixed(&[0x0f, 0x01, 0xd0]),
         ("movsb", []) => fixed(&[0xa4]),
@@ -1608,6 +1668,9 @@ fn is_known(mnemonic: &str) -> bool {
         "nop",
         "syscall",
         "mfence",
+        "pause",
+        "xchg",
+        "lock",
         "cpuid",
         "xgetbv",
         "movsb",
@@ -1737,6 +1800,8 @@ mod tests {
                 "48 b8 00 00 00 00 00 00 f0 7f",
             ),
             ("mov rax, QWORD PTR [rbp - 8]", "48 8b 45 f8"),
+            ("mov rax, QWORD PTR gs:[48]", "65 48 8b 04 25 30 00 00 00"),
+            ("mov QWORD PTR [rax + 8], rcx", "48 89 48 08"),
             ("mov QWORD PTR [rsp], rax", "48 89 04 24"),
             ("mov QWORD PTR [r12 + 16], 0", "49 c7 44 24 10 00 00 00 00"),
             ("mov rcx, QWORD PTR [rdi + 32 + r8 * 8]", "4a 8b 4c c7 20"),
@@ -2199,6 +2264,12 @@ mod tests {
             ("syscall", "0f 05"),
             ("mfence", "0f ae f0"),
             ("leave", "c9"),
+            ("lock inc QWORD PTR [rax - 8]", "f0 48 ff 40 f8"),
+            ("lock dec QWORD PTR [r12 - 8]", "f0 49 ff 4c 24 f8"),
+            ("lock dec QWORD PTR [rdi - 8]", "f0 48 ff 4f f8"),
+            ("lock inc QWORD PTR [r15 - 8]", "f0 49 ff 47 f8"),
+            ("xchg QWORD PTR [rcx], rdx", "48 87 11"),
+            ("pause", "f3 90"),
         ]);
     }
 

@@ -1110,7 +1110,7 @@ impl Display for Pattern {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Mod {
     Module { body: Vec<Stmt> },
 }

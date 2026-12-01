@@ -2964,3 +2964,40 @@ fn a_constant_renames_in_every_file() {
         ]
     );
 }
+
+#[test]
+fn a_task_hovers_completes_and_leads_to_the_thread_module() {
+    let builtins = Builtins::new("file:///cache/builtins.stn".parse().unwrap());
+    let thread: Uri = "file:///cache/thread.stn".parse().unwrap();
+    let program = doc("use thread\nt = thread.spawn(|| 6 * 7)\nprint(t.join())\nt.\n");
+    let hovered = hover_text(&program, at(2, 1)).unwrap();
+    assert!(hovered.contains("task[int]"), "{hovered}");
+    let joined = hover_text(&program, at(3, 9)).unwrap();
+    assert!(joined.contains("join(self) -> T"), "{joined}");
+    let labels: Vec<String> = completion(&program, at(4, 3), &MapSources::default())
+        .into_iter()
+        .map(|item| item.label)
+        .collect();
+    assert!(labels.contains(&"join".to_string()), "{labels:?}");
+    assert!(labels.contains(&"is_done".to_string()), "{labels:?}");
+    let spawn = definition(&program, &uri(), at(2, 12), Some(&builtins)).unwrap();
+    let line = stone::stdlib::thread::SOURCE
+        .lines()
+        .position(|line| line.starts_with("pub fn spawn["))
+        .unwrap() as u32;
+    assert_eq!(
+        (spawn.uri, spawn.range),
+        (
+            thread,
+            Range::new(Position::new(line, 7), Position::new(line, 12))
+        )
+    );
+    assert_eq!(prepare_rename(&program, at(2, 12)), None);
+    let partial = doc("use thread.\n");
+    let labels: Vec<String> = completion(&partial, at(1, 12), &MapSources::default())
+        .into_iter()
+        .map(|item| item.label)
+        .collect();
+    assert!(labels.contains(&"spawn".to_string()), "{labels:?}");
+    assert!(labels.contains(&"map".to_string()), "{labels:?}");
+}

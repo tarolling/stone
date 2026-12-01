@@ -1,0 +1,46 @@
+// work spread over threads: tasks, what they print, and thread.map
+use thread
+
+fn is_prime(n: int) -> bool:
+    if n < 2:
+        ret false
+    d = 2
+    while d * d <= n:
+        if n % d == 0:
+            ret false
+        d += 1
+    ret true
+
+// how many primes lie from `lo` up to `hi`
+fn count_primes(lo: int, hi: int) -> int:
+    count = 0
+    for n in range(lo, hi):
+        if is_prime(n):
+            count += 1
+    ret count
+
+fn report(name: str, xs: list[int]) -> int:
+    print("{name} has {xs.len()} numbers")
+    ret xs.len()
+
+// a global assigned once, before any task starts, which tasks may read
+names = ["Ada", "Grace", "Alan"]
+
+fn greeting(i: int) -> str:
+    ret "hello, {names[i]}"
+
+// two tasks run at once, and joining each gives what it returned
+low = thread.spawn(|| count_primes(0, 50000))
+high = thread.spawn(|| count_primes(50000, 100000))
+print("primes below 100000:", low.join() + high.join())
+
+// a task holds copies of what its closure captured, and what it prints waits for its join
+xs = [1, 2, 3]
+t = thread.spawn(|| report("the task's list", xs))
+xs.append(4)
+print("main's list has {xs.len()} numbers")
+print("the task returned", t.join())
+
+// thread.map is xs.map(f) spread over every processor
+print(thread.map([1, 2, 3, 4, 5], |x| x * x))
+print(thread.map([0, 1, 2], greeting))

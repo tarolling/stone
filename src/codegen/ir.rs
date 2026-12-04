@@ -22,6 +22,7 @@ pub mod lower;
 pub mod opt;
 pub mod stats;
 pub mod trig;
+pub mod webs;
 
 use crate::ast::CompOp;
 use crate::checker::Type;

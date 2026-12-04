@@ -1683,8 +1683,14 @@ impl Arm64Generator {
             }
 
             Inst::Call { dsts, callee, args } => {
-                if dsts.len() > 1 && !matches!(callee, Callee::User(_) | Callee::Value(_)) {
-                    return Err(format!("{callee} returns one value"));
+                // a runtime routine may give two values, in the first two result registers
+                let most = match callee {
+                    Callee::User(_) | Callee::Value(_) => usize::MAX,
+                    Callee::Runtime(_) => 2,
+                    _ => 1,
+                };
+                if dsts.len() > most {
+                    return Err(format!("{callee} returns at most {most} values"));
                 }
                 if let Callee::User(_) | Callee::Value(_) = callee {
                     self.depth_check();

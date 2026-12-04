@@ -71,6 +71,9 @@ pub(super) enum Slot {
     /// The number of elements of the list in the parameter at this position, which the function
     /// never writes, whose elements are this many slots each.
     Len(usize, usize),
+    /// The number of bytes of the string or bytes in the parameter at this position, which the
+    /// function never writes.
+    Size(usize),
 }
 
 /// What holds whenever a function returns, its postconditions, inferred at each `ret` and kept
@@ -111,6 +114,10 @@ enum Term {
     /// The fewest slots of the lists that are the first elements of the list in the vreg, as
     /// many as [`State::rows`] says, which an [`Inst::MinRowLen`] measured.
     Rows(VReg),
+    /// The number of bytes of the string or bytes in the vreg, which no call changes, since a
+    /// string never changes once made: `stone.str_append` writes in place only into a string
+    /// nothing else holds, and its result is a write of the vreg.
+    Size(VReg),
 }
 
 impl Term {
@@ -123,7 +130,7 @@ impl Term {
     }
 
     fn mentions(self, reg: VReg) -> bool {
-        matches!(self, Term::Reg(r) | Term::Len(r, _) | Term::Rows(r) if r == reg)
+        matches!(self, Term::Reg(r) | Term::Len(r, _) | Term::Rows(r) | Term::Size(r) if r == reg)
     }
 
     /// Returns the list whose length or rows the term is about, if it is about one.
@@ -171,9 +178,29 @@ impl State {
     }
 
     /// Forgets everything about `reg`, which is about to be written.
+    ///
+    /// What the bounds about `reg` imply about other terms stays: `a - reg <= c1` and
+    /// `reg - b <= c2` leave `a - b <= c1 + c2`, so after `v7 = add v1, 1` and a write of `v1`,
+    /// `v7` keeps the bounds it had through `v1`.
     fn kill(&mut self, reg: VReg) {
+        let mut into = Vec::new();
+        let mut out = Vec::new();
+        for (&(x, y), &c) in &self.bounds {
+            match (x.mentions(reg), y.mentions(reg)) {
+                (false, true) => into.push((x, y, c)),
+                (true, false) => out.push((x, y, c)),
+                _ => {}
+            }
+        }
         self.bounds
             .retain(|(x, y), _| !x.mentions(reg) && !y.mentions(reg));
+        for &(a, through, c1) in &into {
+            for &(from, b, c2) in &out {
+                if through == from && useful(c1 + c2) {
+                    self.add(a, b, c1 + c2);
+                }
+            }
+        }
         self.not_negative.remove(&reg);
         self.rows
             .retain(|&list, count| list != reg && *count != Operand::Reg(reg));
@@ -251,7 +278,7 @@ impl State {
                     edges.push((i, zero, i64::MAX as i128));
                     edges.push((zero, i, -(i64::MIN as i128)));
                 }
-                Term::Len(..) | Term::Rows(_) => {
+                Term::Len(..) | Term::Rows(_) | Term::Size(_) => {
                     edges.push((i, zero, MAX_LEN));
                     edges.push((zero, i, 0));
                 }
@@ -432,14 +459,15 @@ impl State {
                 if let Term::Reg(src) = t {
                     let renamed = |t: Term| match t {
                         Term::Len(r, width) if r == src => Term::Len(dst, width),
+                        Term::Size(r) if r == src => Term::Size(dst),
                         t => t,
                     };
                     let lengths: Vec<_> = self
                         .bounds
                         .iter()
                         .filter(|((x, y), _)| {
-                            matches!(x, Term::Len(r, _) if *r == src)
-                                || matches!(y, Term::Len(r, _) if *r == src)
+                            matches!(x, Term::Len(r, _) | Term::Size(r) if *r == src)
+                                || matches!(y, Term::Len(r, _) | Term::Size(r) if *r == src)
                         })
                         .map(|(&(x, y), &c)| (renamed(x), renamed(y), c))
                         .collect();
@@ -486,8 +514,29 @@ impl State {
                             }
                             _ => None,
                         };
+                        // `d = a + b` is `b` plus something in `a`'s range, and `a` plus
+                        // something in `b`'s, so a negative index plus its list's length stays
+                        // below the length
+                        let sums: Vec<(VReg, i128, i128)> = match (op, lhs, rhs) {
+                            (BinOp::Add, Operand::Reg(a), Operand::Reg(b)) if fits => {
+                                [(b, l1, h1), (a, l2, h2)]
+                                    .into_iter()
+                                    .filter(|&(other, _, _)| other != dst)
+                                    .collect()
+                            }
+                            _ => Vec::new(),
+                        };
                         self.kill(dst);
                         self.bound(dst, low, high);
+                        for (other, l, h) in sums {
+                            let (d, other) = (Term::Reg(dst), Term::Reg(other));
+                            if useful(h) {
+                                self.add(d, other, h);
+                            }
+                            if useful(l) {
+                                self.add(other, d, -l);
+                            }
+                        }
                         if let Some((a, l2, h2, above, below)) = related {
                             let d = Term::Reg(dst);
                             // d - a is -b
@@ -589,6 +638,15 @@ impl State {
                 self.kill(dst);
                 self.equal(Term::Reg(dst), Term::Len(list, 1), 0);
             }
+            Inst::StrLen {
+                dst,
+                text: Operand::Reg(text),
+            } => {
+                self.kill(dst);
+                if dst != text {
+                    self.equal(Term::Reg(dst), Term::Size(text), 0);
+                }
+            }
             // a list made unique keeps its elements, and so its length
             Inst::ListUnique {
                 dst,
@@ -655,14 +713,29 @@ impl State {
                     let keep = self.keeps_frozen(callee, args);
                     self.kill_lengths(keep);
                 }
+                // the one routine that may grow a string in place, its first argument
+                if matches!(callee, Callee::Runtime("stone.str_append"))
+                    && let Some(&Operand::Reg(sum)) = args.first()
+                {
+                    self.bounds
+                        .retain(|(x, y), _| *x != Term::Size(sum) && *y != Term::Size(sum));
+                }
+                let callees = Rc::clone(&self.callees.0);
+                let summary = match callee {
+                    Callee::User(label) => callees.get(label),
+                    _ => None,
+                };
+                let carried = summary
+                    .map(|summary| self.carried(summary, dsts, args))
+                    .unwrap_or_default();
                 for &dst in dsts {
                     self.kill(dst);
                 }
-                if let Callee::User(label) = callee {
-                    let callees = Rc::clone(&self.callees.0);
-                    if let Some(summary) = callees.get(label) {
-                        self.learn(summary, dsts, args);
-                    }
+                if let Some(summary) = summary {
+                    self.learn(summary, dsts, args);
+                }
+                for (x, y, c) in carried {
+                    self.add(x, y, c);
                 }
             }
             // every caller proved this precondition
@@ -768,6 +841,10 @@ impl State {
                 Operand::Reg(reg) if !dsts.contains(&reg) => Some((Term::Len(reg, width), 0)),
                 _ => None,
             },
+            Slot::Size(i) => match *args.get(i)? {
+                Operand::Reg(reg) if !dsts.contains(&reg) => Some((Term::Size(reg), 0)),
+                _ => None,
+            },
         };
         for &(x, y, c) in &summary.bounds {
             if let (Some((tx, kx)), Some((ty, ky))) = (term(x), term(y))
@@ -782,6 +859,49 @@ impl State {
                 self.not_negative.insert(dst);
             }
         }
+    }
+
+    /// Returns the bounds a call that writes one of its own arguments keeps through `summary`,
+    /// which relates the result to that parameter: the argument's old bounds, moved by the
+    /// summary's, which [`State::learn`] cannot give once the call has written the argument.
+    ///
+    /// For example, `v1 = call skip(v0, v1)` of a `skip` whose `Param(1) - Ret(0) <= 0`, where
+    /// `0 - v1 <= 0` held before, keeps `0 - v1 <= 0`.
+    fn carried(
+        &self,
+        summary: &Summary,
+        dsts: &[VReg],
+        args: &[Operand],
+    ) -> Vec<(Term, Term, i128)> {
+        let written = |t: &Term| dsts.iter().any(|&dst| t.mentions(dst));
+        let mut carried = Vec::new();
+        for &(x, y, c) in &summary.bounds {
+            // `forward`: the result minus the parameter is at most `c`; else the other way
+            let (j, i, forward) = match (x, y) {
+                (Slot::Ret(j), Slot::Param(i)) => (j, i, true),
+                (Slot::Param(i), Slot::Ret(j)) => (j, i, false),
+                _ => continue,
+            };
+            let (Some(&dst), Some(&Operand::Reg(old))) = (dsts.get(j), args.get(i)) else {
+                continue;
+            };
+            if !dsts.contains(&old) {
+                continue;
+            }
+            // `old - t <= d` gives `dst - t <= c + d`, and `t - old <= d` gives `t - dst <= c + d`
+            let Some(distances) = self.distances(Term::Reg(old), &[], !forward) else {
+                continue;
+            };
+            for (t, d) in distances {
+                if !written(&t) && useful(c + d) {
+                    carried.push(match forward {
+                        true => (Term::Reg(dst), t, c + d),
+                        false => (t, Term::Reg(dst), c + d),
+                    });
+                }
+            }
+        }
+        carried
     }
 
     /// Notes what `dst = a * c` tells, for a `c` of at least 1 and a `dst` other than `a`, past
@@ -1424,15 +1544,15 @@ fn summarize(function: &Function, entry: &[Option<State>]) -> Option<Summary> {
         returns.push((state, values));
     }
     // the lengths of the parameters' lists any `ret` knows about, asked of every one
-    let lengths: BTreeSet<(usize, VReg, usize)> = returns
+    let lengths: BTreeSet<(usize, Term)> = returns
         .iter()
         .flat_map(|(state, _)| state.bounds.keys())
         .flat_map(|&(x, y)| [x, y])
         .filter_map(|t| match t {
-            Term::Len(list, width) => params
+            Term::Len(list, _) | Term::Size(list) => params
                 .iter()
                 .find(|(_, param)| *param == list)
-                .map(|&(i, _)| (i, list, width)),
+                .map(|&(i, _)| (i, t)),
             _ => None,
         })
         .collect();
@@ -1447,8 +1567,12 @@ fn summarize(function: &Function, entry: &[Option<State>]) -> Option<Summary> {
         for &(i, param) in &params {
             slots.push((Slot::Param(i), Term::Reg(param), 0));
         }
-        for &(i, list, width) in &lengths {
-            slots.push((Slot::Len(i, width), Term::Len(list, width), 0));
+        for &(i, t) in &lengths {
+            let slot = match t {
+                Term::Len(_, width) => Slot::Len(i, width),
+                _ => Slot::Size(i),
+            };
+            slots.push((slot, t, 0));
         }
         slots.truncate(MAX_SLOTS);
         let mut here = HashMap::new();
@@ -1744,13 +1868,16 @@ mod tests {
             state.bounds
         );
         assert!(state.holds(Term::Zero, r(124), 0), "{:?}", state.bounds);
-        // a factor written again no longer says where its product is
-        state.step(&Inst::Copy {
-            dst: VReg(5),
-            src: Operand::Imm(0),
+        // a factor written again no longer says where a new product of it is, though the old
+        // product keeps what it was known to be
+        state.step(&Inst::Call {
+            dsts: vec![VReg(5)],
+            callee: Callee::User("unknown".to_string()),
+            args: vec![],
         });
-        state.step(&times(25, 6, 7));
-        assert!(!state.holds(r(124), r(25), -7), "{:?}", state.bounds);
+        state.step(&times(25, 5, 7));
+        assert!(!state.holds(r(25), r(24), -7), "{:?}", state.bounds);
+        assert!(state.holds(r(124), r(24), -7), "{:?}", state.bounds);
     }
 
     #[test]
@@ -1761,6 +1888,71 @@ mod tests {
         state.step(&times(10, 5, 8));
         state.step(&times(11, 6, 8));
         assert!(!state.holds(r(10), r(11), -8), "{:?}", state.bounds);
+    }
+
+    #[test]
+    fn a_call_keeps_every_string_length() {
+        let mut state = State::default();
+        state.step(&Inst::StrLen {
+            dst: VReg(1),
+            text: Operand::Reg(VReg(0)),
+        });
+        state.add(r(2), r(1), -1);
+        state.step(&Inst::Call {
+            dsts: vec![],
+            callee: Callee::User("f".to_string()),
+            args: vec![Operand::Reg(VReg(0))],
+        });
+        // a later `v3 = str_len v0` is the same length
+        state.step(&Inst::StrLen {
+            dst: VReg(3),
+            text: Operand::Reg(VReg(0)),
+        });
+        assert!(state.holds(r(2), r(3), -1), "{:?}", state.bounds);
+        // but growing it in place is a new length
+        state.step(&Inst::Call {
+            dsts: vec![VReg(0)],
+            callee: Callee::Runtime("stone.str_append"),
+            args: vec![Operand::Reg(VReg(0)), Operand::Reg(VReg(5))],
+        });
+        assert!(!state.holds(r(2), Term::Size(VReg(0)), -1));
+    }
+
+    #[test]
+    fn a_negative_index_plus_its_length_stays_below_the_length() {
+        let mut state = State::default();
+        // v5 < 0 and v4 is a length: v5 = add v5, v4
+        state.add(r(5), Term::Zero, -1);
+        state.step(&Inst::StrLen {
+            dst: VReg(4),
+            text: Operand::Reg(VReg(0)),
+        });
+        state.step(&Inst::Binary {
+            op: BinOp::Add,
+            dst: VReg(5),
+            lhs: Operand::Reg(VReg(5)),
+            rhs: Operand::Reg(VReg(4)),
+        });
+        assert!(state.holds(r(5), r(4), -1), "{:?}", state.bounds);
+    }
+
+    #[test]
+    fn writing_a_vreg_keeps_what_others_knew_through_it() {
+        let mut state = State::default();
+        // 0 <= v1 <= 100, v7 = v1 + 1, then v1 is written
+        state.add(Term::Zero, r(1), 0);
+        state.add(r(1), Term::Zero, 100);
+        state.step(&Inst::Binary {
+            op: BinOp::Add,
+            dst: VReg(7),
+            lhs: Operand::Reg(VReg(1)),
+            rhs: Operand::Imm(1),
+        });
+        state.step(&Inst::Copy {
+            dst: VReg(1),
+            src: Operand::Reg(VReg(9)),
+        });
+        assert!(state.holds(Term::Zero, r(7), -1), "{:?}", state.bounds);
     }
 
     #[test]

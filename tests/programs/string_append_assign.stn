@@ -1,0 +1,32 @@
+// `s = s + t` grows `s` in place, and any other sum onto its own variable is an ordinary sum
+
+fn grow(u: str, n: int) -> str:
+    for i in range(n):
+        u = u + str(i) + ","
+    ret u
+
+fn twice(v: str) -> str:
+    v = v + v
+    ret v
+
+s = "a"
+t = s
+s = s + "b"
+kept = [s]
+s = s + s + "!"
+print(s, t, kept)
+print(grow("", 5), grow(s, 2), s)
+print(twice("ab"), twice(""))
+n = 1
+n = n + 2 + 3
+x = 0.5
+x = x + 0.25
+xs = [1, 2]
+xs = xs + [10, 20]
+b = b"ab"
+b = b + b"c"
+print(n, x, xs, b)
+long = ""
+for i in range(1000):
+    long = long + "{i % 10}"
+print(long.len(), long[0:12])

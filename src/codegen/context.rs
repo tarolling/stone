@@ -36,7 +36,7 @@ pub const LIST_ROUTINES: &[&str] = &[
 /// program calls them.
 pub const MAP_ROUTINES: &[&str] = &[
     "stone.map_find",
-    "stone.map_add",
+    "stone.map_slot",
     "stone.map_take",
     "stone.map_settle",
     "stone.map_compact",
@@ -83,8 +83,8 @@ pub const BYTES_ROUTINES: &[&str] = &[
 /// Runtime routines that need the string runtime, even in a program where no expression is a
 /// `str`, such as one that only prints `args()`.
 const STRING_ROUTINES: &[&str] = &[
-    "stone.parse_int_result",
-    "stone.parse_float_result",
+    "stone.parse_int",
+    "stone.parse_float",
     "stone.str_strip",
     "stone.str_split_ws",
     "stone.str_split",

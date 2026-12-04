@@ -113,7 +113,7 @@ impl AssemblyGenerator for Arm64Generator {
         self.emit_failures();
         self.emit_list_runtime()?;
         let formats_floats = self.ctx.prints_floats || self.ctx.uses(&["stone.str_float"]);
-        let parses_floats = self.ctx.uses(&["stone.parse_float_result"]);
+        let parses_floats = self.ctx.uses(&["stone.parse_float"]);
         let spec_floats = self
             .ctx
             .uses(&["stone.print_float_fixed", "stone.print_float_exp"]);
@@ -800,8 +800,8 @@ impl Arm64Generator {
             builtins::time_runtime(self, &time, (&negative, &too_large));
         }
         let parsing: Vec<&str> = [
-            "stone.parse_int_result",
-            "stone.parse_float_result",
+            "stone.parse_int",
+            "stone.parse_float",
             "stone.map_missing_str",
         ]
         .into_iter()
@@ -1462,7 +1462,7 @@ mod tests {
         for label in [
             "stone.input:",
             "stone.args:",
-            "stone.parse_int_result:",
+            "stone.parse_int:",
             "stone.format_float:",
             "stone.alloc:",
             "stone.fmod:",

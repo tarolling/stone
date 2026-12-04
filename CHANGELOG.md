@@ -25,6 +25,24 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
   takes a few microseconds; compiled, an object's reference count changes atomically only once
   a task can reach it, and each thread's stack ends in a guard page.
 
+### Changed
+
+- Compiled code reads a byte of a string or `bytes` in a loop without checking its index when
+  the loop's test already keeps it below the length, as in `while j < n: c = b[j]` with
+  `n = b.len()`, even when the loop calls functions, since strings never change; a function such
+  as `skip(b, i)` that returns a position at least `i` tells its callers so.
+- Storing a new key in a map finds where it goes once rather than twice.
+- Compiled code writes a float whose exact value has at most 15 significant digits, such as
+  `999.75` or `0.000125`, or is a whole number below 2^53, without the big-number arithmetic
+  the shortest digits of other floats need.
+- `float(s)` and `int(s)` build their result in registers rather than in an object that was
+  taken apart again.
+- Compiled functions keep more values in registers: a value is only kept through a call it is
+  still needed after, and each value a variable holds is placed on its own, so a variable reused
+  after a call no longer takes one of the registers calls keep.
+- `stone run` grows a string in place for `s = s + t`, as it already did for `s += t`, so
+  building a string that way takes time in proportion to its length.
+
 ## [0.4.8] - 2026-11-29
 
 ### Added

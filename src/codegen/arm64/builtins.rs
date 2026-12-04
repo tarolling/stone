@@ -1931,8 +1931,10 @@ pub fn list_runtime(r#gen: &mut dyn AssemblyGenerator, maps_shrink: bool, thread
 ///
 /// - `stone.map_find` returns the first slot of the entry of key `x1` in map `x0`, or -1 if there
 ///   is none, with `x2` 1 for a string key
-/// - `stone.map_add` adds an entry for key `x1`, which the map does not have, at the end of map
-///   `x0`, retaining a string key, and returns its first slot. The caller fills in its values.
+/// - `stone.map_slot` returns the first slot of the entry of key `x1` in map `x0`, or, if there
+///   is none, adds one at the end, retaining a string key and zeroing its values, and returns the
+///   complement of its first slot, which is negative. The caller fills in the values. It looks
+///   the key up once, adding the entry where the lookup found it missing.
 /// - `stone.map_take` removes the entry of key `x1` from map `x0` and returns its first slot, or
 ///   -1 if there is none. The caller takes its values and zeroes the counted ones.
 /// - `stone.map_settle` closes up map `x0` if more than half of its entries were removed
@@ -1961,11 +1963,40 @@ pub fn map_runtime(r#gen: &mut dyn AssemblyGenerator, strings: bool, tasks: bool
         }
     };
 
+    // scans a small map without an index for the key, its keys in x22 in turn, going to
+    // `found` with the key's first slot in x22 or to `none`
+    let scan = |r#gen: &mut dyn AssemblyGenerator, name: &str, found: &str, none: &str| {
+        r#gen.emit(&format!(".L{name}_scan_all:"));
+        r#gen.emit("\tmov\tx22, #0");
+        r#gen.emit(&format!(".L{name}_scan:"));
+        r#gen.emit("\tldr\tx11, [x19]");
+        r#gen.emit("\tcmp\tx22, x11");
+        r#gen.emit(&format!("\tb.ge\t{none}"));
+        r#gen.emit("\tldr\tx9, [x19, #16]");
+        r#gen.emit("\tldr\tx0, [x9, x22, lsl #3]");
+        r#gen.emit("\tcmp\tx0, x20");
+        r#gen.emit(&format!("\tb.eq\t{found}"));
+        if strings {
+            r#gen.emit(&format!("\tcbz\tx21, .L{name}_skip"));
+            r#gen.emit("\tldur\tx9, [x0, #-16]");
+            r#gen.emit("\tldur\tx10, [x20, #-16]");
+            r#gen.emit("\tcmp\tx9, x10");
+            r#gen.emit(&format!("\tb.ne\t.L{name}_skip"));
+            r#gen.emit("\tmov\tx1, x20");
+            r#gen.emit("\tbl\tstone.str_eq");
+            r#gen.emit(&format!("\tcbnz\tx0, {found}"));
+            r#gen.emit(&format!(".L{name}_skip:"));
+        }
+        r#gen.emit("\tldr\tx9, [x19, #32]");
+        r#gen.emit("\tadd\tx22, x22, x9");
+        r#gen.emit(&format!("\tb\t.L{name}_scan"));
+    };
+
     r#gen.emit("stone.map_find:");
     enter(r#gen);
     r#gen.emit("\tldr\tx9, [x19, #40]");
     r#gen.emit("\tcbnz\tx9, .Lmap_find_indexed");
-    // a small map without an index is scanned, its keys in x22 in turn
+    // a small map without an index is scanned
     r#gen.emit("\tldr\tx10, [x19, #32]");
     r#gen.emit(&format!("\tlsl\tx10, x10, #{SMALL_MAP}"));
     r#gen.emit("\tldr\tx11, [x19]");
@@ -1975,30 +2006,7 @@ pub fn map_runtime(r#gen: &mut dyn AssemblyGenerator, strings: bool, tasks: bool
     } else {
         "\tb.gt\t.Lmap_find_build"
     });
-    r#gen.emit(".Lmap_find_scan_all:");
-    r#gen.emit("\tmov\tx22, #0");
-    r#gen.emit(".Lmap_find_scan:");
-    r#gen.emit("\tldr\tx11, [x19]");
-    r#gen.emit("\tcmp\tx22, x11");
-    r#gen.emit("\tb.ge\t.Lmap_find_none");
-    r#gen.emit("\tldr\tx9, [x19, #16]");
-    r#gen.emit("\tldr\tx0, [x9, x22, lsl #3]");
-    r#gen.emit("\tcmp\tx0, x20");
-    r#gen.emit("\tb.eq\t.Lmap_find_found");
-    if strings {
-        r#gen.emit("\tcbz\tx21, .Lmap_find_skip");
-        r#gen.emit("\tldur\tx9, [x0, #-16]");
-        r#gen.emit("\tldur\tx10, [x20, #-16]");
-        r#gen.emit("\tcmp\tx9, x10");
-        r#gen.emit("\tb.ne\t.Lmap_find_skip");
-        r#gen.emit("\tmov\tx1, x20");
-        r#gen.emit("\tbl\tstone.str_eq");
-        r#gen.emit("\tcbnz\tx0, .Lmap_find_found");
-        r#gen.emit(".Lmap_find_skip:");
-    }
-    r#gen.emit("\tldr\tx9, [x19, #32]");
-    r#gen.emit("\tadd\tx22, x22, x9");
-    r#gen.emit("\tb\t.Lmap_find_scan");
+    scan(r#gen, "map_find", ".Lmap_find_found", ".Lmap_find_none");
     r#gen.emit(".Lmap_find_found:");
     r#gen.emit("\tmov\tx0, x22");
     pop_frame(r#gen, &saved);
@@ -2019,22 +2027,51 @@ pub fn map_runtime(r#gen: &mut dyn AssemblyGenerator, strings: bool, tasks: bool
     r#gen.emit("\tsub\tx0, x0, #1");
     pop_frame(r#gen, &saved);
 
+    // finds the key's entry, or adds one whose values are zeros, returning its first slot, or
+    // for a new entry the slot's complement, which is negative; it probes the index once, and
+    // x24 keeps the index slot the probe found empty (0 until one did) and x25 the key's tag;
     // x22 is the first slot of the new entry, and x23 counts the slots appended
-    r#gen.emit("stone.map_add:");
-    enter(r#gen);
-    // a bigger index when one more entry would fill more than half of it: 2 * (len + width)
-    // slots must be at most capacity * width
+    let slot_saved = ["x19", "x20", "x21", "x22", "x23", "x24", "x25"];
+    r#gen.emit("stone.map_slot:");
+    push_frame(r#gen, &slot_saved);
+    r#gen.emit("\tmov\tx19, x0");
+    r#gen.emit("\tmov\tx20, x1");
+    r#gen.emit("\tmov\tx21, x2");
+    r#gen.emit("\tmov\tx24, #0");
     r#gen.emit("\tldr\tx9, [x19, #40]");
-    r#gen.emit("\tcbnz\tx9, .Lmap_add_indexed");
+    r#gen.emit("\tcbnz\tx9, .Lmap_slot_indexed");
+    r#gen.emit("\tldr\tx10, [x19, #32]");
+    r#gen.emit(&format!("\tlsl\tx10, x10, #{SMALL_MAP}"));
+    r#gen.emit("\tldr\tx11, [x19]");
+    r#gen.emit("\tcmp\tx11, x10");
+    r#gen.emit("\tb.gt\t.Lmap_slot_build");
+    scan(r#gen, "map_slot", ".Lmap_slot_found", ".Lmap_slot_small");
+    r#gen.emit(".Lmap_slot_found:");
+    r#gen.emit("\tmov\tx0, x22");
+    pop_frame(r#gen, &slot_saved);
     // a map without an index gets one only when it would pass the small maps' entries
+    r#gen.emit(".Lmap_slot_small:");
     r#gen.emit("\tldr\tx10, [x19, #32]");
     r#gen.emit(&format!("\tlsl\tx11, x10, #{SMALL_MAP}"));
     r#gen.emit("\tldr\tx16, [x19]");
     r#gen.emit("\tadd\tx16, x16, x10");
     r#gen.emit("\tcmp\tx16, x11");
-    r#gen.emit("\tb.le\t.Lmap_add_room");
-    r#gen.emit("\tb\t.Lmap_add_rebuild");
-    r#gen.emit(".Lmap_add_indexed:");
+    r#gen.emit("\tb.le\t.Lmap_slot_room");
+    r#gen.emit("\tb\t.Lmap_slot_rebuild");
+    r#gen.emit(".Lmap_slot_build:");
+    r#gen.emit("\tbl\t.Lmap_rebuild");
+    r#gen.emit(".Lmap_slot_indexed:");
+    r#gen.emit("\tbl\t.Lmap_probe");
+    r#gen.emit("\tldr\tw9, [x0]");
+    r#gen.emit("\tcbz\tx9, .Lmap_slot_new");
+    r#gen.emit("\tsub\tx0, x9, #1");
+    pop_frame(r#gen, &slot_saved);
+    r#gen.emit(".Lmap_slot_new:");
+    r#gen.emit("\tmov\tx24, x0");
+    r#gen.emit("\tmov\tx25, x12");
+    // a bigger index when one more entry would fill more than half of it: 2 * (len + width)
+    // slots must be at most capacity * width
+    r#gen.emit("\tldr\tx9, [x19, #40]");
     r#gen.emit("\tldr\tx10, [x19]");
     r#gen.emit("\tldr\tx11, [x19, #32]");
     r#gen.emit("\tadd\tx10, x10, x11");
@@ -2042,12 +2079,13 @@ pub fn map_runtime(r#gen: &mut dyn AssemblyGenerator, strings: bool, tasks: bool
     r#gen.emit("\tldr\tx16, [x9]");
     r#gen.emit("\tmul\tx16, x16, x11");
     r#gen.emit("\tcmp\tx10, x16");
-    r#gen.emit("\tb.le\t.Lmap_add_room");
-    r#gen.emit(".Lmap_add_rebuild:");
-    // removed entries make room first
+    r#gen.emit("\tb.le\t.Lmap_slot_room");
+    r#gen.emit(".Lmap_slot_rebuild:");
+    // removed entries make room first, and the new index has its own empty slot for the key
+    r#gen.emit("\tmov\tx24, #0");
     r#gen.emit("\tbl\t.Lmap_squeeze");
     r#gen.emit("\tbl\t.Lmap_rebuild");
-    r#gen.emit(".Lmap_add_room:");
+    r#gen.emit(".Lmap_slot_room:");
     r#gen.emit("\tldr\tx22, [x19]");
     r#gen.emit("\tldr\tx23, [x19, #32]");
     // room for the entry's slots at once: twice the capacity, at least the entry and four
@@ -2055,7 +2093,7 @@ pub fn map_runtime(r#gen: &mut dyn AssemblyGenerator, strings: bool, tasks: bool
     r#gen.emit("\tadd\tx1, x22, x23");
     r#gen.emit("\tldr\tx9, [x19, #8]");
     r#gen.emit("\tcmp\tx1, x9");
-    r#gen.emit("\tb.le\t.Lmap_add_fits");
+    r#gen.emit("\tb.le\t.Lmap_slot_fits");
     r#gen.emit("\tadd\tx9, x9, x9");
     r#gen.emit("\tcmp\tx9, x1");
     r#gen.emit("\tcsel\tx9, x9, x1, ge");
@@ -2067,34 +2105,38 @@ pub fn map_runtime(r#gen: &mut dyn AssemblyGenerator, strings: bool, tasks: bool
     r#gen.emit("\tldr\tx0, [x19, #16]");
     r#gen.emit("\tbl\tstone.mem_realloc");
     r#gen.emit("\tstr\tx0, [x19, #16]");
-    r#gen.emit(".Lmap_add_fits:");
+    r#gen.emit(".Lmap_slot_fits:");
     // the key, then zeros for the values, which the caller fills in
     r#gen.emit("\tldr\tx9, [x19, #16]");
     r#gen.emit("\tstr\tx20, [x9, x22, lsl #3]");
     r#gen.emit("\tadd\tx10, x22, x23");
     r#gen.emit("\tadd\tx11, x22, #1");
-    r#gen.emit(".Lmap_add_zero:");
+    r#gen.emit(".Lmap_slot_zero:");
     r#gen.emit("\tcmp\tx11, x10");
-    r#gen.emit("\tb.ge\t.Lmap_add_filled");
+    r#gen.emit("\tb.ge\t.Lmap_slot_filled");
     r#gen.emit("\tstr\txzr, [x9, x11, lsl #3]");
     r#gen.emit("\tadd\tx11, x11, #1");
-    r#gen.emit("\tb\t.Lmap_add_zero");
-    r#gen.emit(".Lmap_add_filled:");
+    r#gen.emit("\tb\t.Lmap_slot_zero");
+    r#gen.emit(".Lmap_slot_filled:");
     r#gen.emit("\tstr\tx10, [x19]");
-    r#gen.emit("\tcbz\tx21, .Lmap_add_key");
+    r#gen.emit("\tcbz\tx21, .Lmap_slot_key");
     r#gen.emit("\tldur\tx9, [x20, #-8]");
     r#gen.emit("\tadd\tx9, x9, #1");
     r#gen.emit("\tstur\tx9, [x20, #-8]");
-    r#gen.emit(".Lmap_add_key:");
+    r#gen.emit(".Lmap_slot_key:");
     r#gen.emit("\tldr\tx9, [x19, #40]");
-    r#gen.emit("\tcbz\tx9, .Lmap_add_done");
+    r#gen.emit("\tcbz\tx9, .Lmap_slot_done");
+    r#gen.emit("\tcbnz\tx24, .Lmap_slot_probed");
     r#gen.emit("\tbl\t.Lmap_probe");
+    r#gen.emit("\tmov\tx24, x0");
+    r#gen.emit("\tmov\tx25, x12");
+    r#gen.emit(".Lmap_slot_probed:");
     r#gen.emit("\tadd\tx9, x22, #1");
-    r#gen.emit("\torr\tx9, x9, x12"); // the key's tag
-    r#gen.emit("\tstr\tx9, [x0]");
-    r#gen.emit(".Lmap_add_done:");
-    r#gen.emit("\tmov\tx0, x22");
-    pop_frame(r#gen, &saved);
+    r#gen.emit("\torr\tx9, x9, x25"); // the key's tag
+    r#gen.emit("\tstr\tx9, [x24]");
+    r#gen.emit(".Lmap_slot_done:");
+    r#gen.emit("\tmvn\tx0, x22");
+    pop_frame(r#gen, &slot_saved);
 
     r#gen.emit("stone.map_take:");
     enter(r#gen);
@@ -2990,9 +3032,9 @@ pub fn args_runtime(r#gen: &mut dyn AssemblyGenerator) {
 /// `stdlib::parse_float` with the same messages, each emitted only if named in `used`. They need
 /// the string runtime.
 ///
-/// - `stone.parse_int_result` returns a new result of the int in the string in `x0`: `ok` of
+/// - `stone.parse_int` returns a new result of the int in the string in `x0`: `ok` of
 ///   the number (tag 0), or `err` (tag 1) of the message saying why it is none
-/// - `stone.parse_float_result` does the same for a float, checking the grammar before
+/// - `stone.parse_float` does the same for a float, checking the grammar before
 ///   `stone.decimal_to_float` reads it
 /// - `stone.fail_quoted` stops the program with the message `x0` followed by the string `x1`
 ///   and a closing quote
@@ -3038,34 +3080,30 @@ pub fn parse_runtime(r#gen: &mut dyn AssemblyGenerator, used: &[&str]) {
     }
 
     // each core returns the number in x0 and 0 in x2, or the start of the message in x2 and the
-    // text in x1, for the entry points to make an err of
-    let ints = used.contains(&"stone.parse_int_result");
-    let floats = used.contains(&"stone.parse_float_result");
-    let result_saved = ["x19", "x20"];
+    // text in x1; the entry points give the number and 0, or a new message and 1, from which
+    // lowering makes the result
+    let ints = used.contains(&"stone.parse_int");
+    let floats = used.contains(&"stone.parse_float");
+    let message_saved = ["x19", "x20"];
     for (label, core) in [
-        ("stone.parse_int_result", ".Lparse_int_core"),
-        ("stone.parse_float_result", ".Lparse_float_core"),
+        ("stone.parse_int", ".Lparse_int_core"),
+        ("stone.parse_float", ".Lparse_float_core"),
     ] {
         if used.contains(&label) {
             r#gen.emit(&format!("{label}:"));
-            push_frame(r#gen, &result_saved);
+            push_frame(r#gen, &message_saved);
             r#gen.emit(&format!("\tbl\t{core}"));
-            r#gen.emit("\tb\t.Lparse_result");
+            r#gen.emit("\tb\t.Lparse_value");
         }
     }
-    if used.contains(&"stone.parse_int_result") || used.contains(&"stone.parse_float_result") {
-        // the frame of the entry point that branched here, with x19 holding the number, then the
-        // first piece of the message, and x20 the message
-        r#gen.emit(".Lparse_result:");
-        r#gen.emit("\tcbnz\tx2, .Lparse_result_err");
-        r#gen.emit("\tmov\tx19, x0");
-        r#gen.emit("\tmov\tx0, #0"); // ok
-        r#gen.emit("\tmov\tx1, #0"); // an uncounted slot
-        r#gen.emit("\tmov\tx2, #1");
-        r#gen.emit("\tbl\tstone.enum_new");
-        r#gen.emit("\tstr\tx19, [x0, #16]");
-        r#gen.emit("\tb\t.Lparse_result_done");
-        r#gen.emit(".Lparse_result_err:");
+    if ints || floats {
+        // the frame of the entry point that branched here, with x19 holding the first piece of
+        // the message, and x20 the message
+        r#gen.emit(".Lparse_value:");
+        r#gen.emit("\tcbnz\tx2, .Lparse_message");
+        r#gen.emit("\tmov\tx1, #0");
+        r#gen.emit("\tb\t.Lparse_value_done");
+        r#gen.emit(".Lparse_message:");
         r#gen.emit("\tmov\tx0, x2");
         r#gen.emit("\tbl\tstone.str_concat");
         r#gen.emit("\tmov\tx19, x0");
@@ -3076,17 +3114,14 @@ pub fn parse_runtime(r#gen: &mut dyn AssemblyGenerator, used: &[&str]) {
         r#gen.emit("\tldur\tx16, [x19, #-8]");
         r#gen.emit("\tsubs\tx16, x16, #1");
         r#gen.emit("\tstur\tx16, [x19, #-8]");
-        r#gen.emit("\tb.ne\t.Lparse_result_joined");
+        r#gen.emit("\tb.ne\t.Lparse_message_joined");
         r#gen.emit("\tmov\tx9, x19");
         r#gen.emit("\tbl\tstone.free_str");
-        r#gen.emit(".Lparse_result_joined:");
-        r#gen.emit("\tmov\tx0, #1"); // err
-        r#gen.emit("\tmov\tx1, #1"); // a string slot
-        r#gen.emit("\tmov\tx2, #1");
-        r#gen.emit("\tbl\tstone.enum_new");
-        r#gen.emit("\tstr\tx20, [x0, #16]");
-        r#gen.emit(".Lparse_result_done:");
-        pop_frame(r#gen, &result_saved);
+        r#gen.emit(".Lparse_message_joined:");
+        r#gen.emit("\tmov\tx0, x20");
+        r#gen.emit("\tmov\tx1, #1");
+        r#gen.emit(".Lparse_value_done:");
+        pop_frame(r#gen, &message_saved);
     }
 
     if ints {

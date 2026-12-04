@@ -1,0 +1,12 @@
+// a byte read past the end still fails where the interpreter does
+
+fn sum_to(b: bytes, n: int) -> int:
+    total = 0
+    j = 0
+    while j < n:
+        total += b[j]
+        j += 1
+    ret total
+
+print(sum_to(b"abc", 3))
+print(sum_to(b"abc", 4))

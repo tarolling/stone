@@ -147,7 +147,8 @@ pub fn analyze(function: &Function) -> Liveness {
         end[i] = end[i].max(pos);
     };
 
-    let mut calls = Vec::new();
+    // the vregs live past some call, which must keep their values through it
+    let mut crossing = Set::new(count);
     let mut vectors = Vec::new();
     let mut slot = 0u32;
     for (b, block) in blocks.iter().enumerate() {
@@ -172,7 +173,11 @@ pub fn analyze(function: &Function) -> Liveness {
         for (i, inst) in block.insts.iter().enumerate().rev() {
             let use_pos = 2 * (first + i as u32);
             if inst.is_call() {
-                calls.push(use_pos);
+                let mut past = live.clone();
+                for reg in inst.defs() {
+                    past.remove(reg);
+                }
+                crossing.union(&past);
             }
             if matches!(inst, super::Inst::Packed { .. }) {
                 vectors.push(use_pos);
@@ -192,15 +197,14 @@ pub fn analyze(function: &Function) -> Liveness {
             extend(reg, block_start);
         }
     }
-    calls.sort_unstable();
 
     let mut intervals: Vec<Interval> = (0..count)
         .filter(|&i| start[i as usize] != u32::MAX)
         .map(|i| {
             let (s, e) = (start[i as usize], end[i as usize]);
-            // the first call after the start, which must also be before the end's write slot
-            let next_call = calls.partition_point(|&call| call <= s);
-            let crosses_call = calls.get(next_call).is_some_and(|&call| e > call + 1);
+            // only a value live past a call crosses it, though a call may lie between where the
+            // vreg is first and last used: there it is dead, so a call may clobber it
+            let crosses_call = crossing.contains(VReg(i));
             let touches_vector = vectors.iter().any(|&p| s <= p + 1 && p <= e);
             Interval {
                 vreg: VReg(i),
@@ -283,6 +287,18 @@ mod tests {
         assert_eq!(span(&liveness, 0), (0, 2));
         assert_eq!(span(&liveness, 2), (3, 4));
         assert_eq!(span(&liveness, 3), (5, 6));
+    }
+
+    #[test]
+    fn a_variable_dead_at_a_call_between_its_lives_does_not_cross_it() {
+        // c is v2: written, read, then dead at the call before it is written again, while b,
+        // v1, is read after the call
+        let liveness = liveness(
+            "fn f(a: int, b: int) -> int:\n    c = a * 2\n    s = c + 1\n    t = g(s)\n    \
+             c = b * 3\n    ret c + t\nfn g(x: int) -> int:\n    ret x\n",
+        );
+        assert!(!crosses(&liveness, 2));
+        assert!(crosses(&liveness, 1));
     }
 
     #[test]

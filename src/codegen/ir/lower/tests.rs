@@ -517,6 +517,22 @@ fn modulo_and_power_lower_to_arithmetic() {
 }
 
 #[test]
+fn parsing_a_number_makes_its_result_without_an_object() {
+    let source = "fn g(s: str) -> float:\n    match float(s):\n        case ok(x):\n            \
+                  ret x\n        case err(e):\n            print(e)\n            ret float(int(s).unwrap())\n\
+                  print(g(\"1.5\"))\n";
+    let text = dump(source);
+    for call in [
+        "v3, v4 = call stone.parse_float(v0)",
+        "call stone.parse_int(v0)",
+    ] {
+        assert!(text.contains(call), "{call} in\n{text}");
+    }
+    assert!(!text.contains("enum_new"), "{text}");
+    assert!(!text.contains("field_get"), "{text}");
+}
+
+#[test]
 fn io_and_string_builtins_call_the_runtime() {
     let source = "fn f(s: str, n: int, x: float, b: bool) -> list[str]:\n    \
                   ret [input().unwrap(), input(s).unwrap(), str(n), str(x), str(b), str(s), s.strip()]\n\
@@ -531,8 +547,8 @@ fn io_and_string_builtins_call_the_runtime() {
         "call stone.str_float(v2)",
         "call stone.str_bool(v3)",
         "call stone.str_strip(v0)",
-        "call stone.parse_int_result(v0)",
-        "call stone.parse_float_result(v0)",
+        "call stone.parse_int(v0)",
+        "call stone.parse_float(v0)",
         "call stone.args()",
         "call stone.str_split_ws(v0)",
         "call stone.str_split(v0, v0)",
@@ -1549,7 +1565,17 @@ fn an_augmented_map_entry_finds_its_key_once() {
     );
     let f = ir.split("fn main").next().unwrap();
     assert_eq!(f.matches("stone.map_find").count(), 1, "{f}");
-    assert!(!f.contains("stone.map_add"), "{f}");
+    assert!(!f.contains("stone.map_slot"), "{f}");
+}
+
+#[test]
+fn storing_a_map_entry_finds_or_adds_its_key_once() {
+    let ir = dump(
+        "fn f(m: map[str, int], k: str) -> map[str, int]:\n    m[k] = 1\n    ret m\nprint(f({}, \"a\"))\n",
+    );
+    let f = ir.split("fn main").next().unwrap();
+    assert_eq!(f.matches("call stone.map_slot").count(), 1, "{f}");
+    assert!(!f.contains("stone.map_find"), "{f}");
 }
 
 #[test]

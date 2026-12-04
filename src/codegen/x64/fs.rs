@@ -3,7 +3,7 @@
 //! `stdlib::fs` does through Rust's `std::fs` for the interpreter.
 //!
 //! Each routine takes counted strings, which it borrows, and returns a new result, as
-//! `stone.parse_int_result` does: `ok` (tag 0) of its value, or `err` (tag 1) of a message worded
+//! `stone.os_run` does: `ok` (tag 0) of its value, or `err` (tag 1) of a message worded
 //! from the same tables as the interpreter's (`stdlib::fs::errors`), such as
 //! `no such file or directory: 'notes.txt'`.
 

@@ -166,6 +166,10 @@ pub fn optimize_with(program: &mut Program, options: Options) {
         }
     }
     remove_uncalled(program, &retargeted);
+    // each value a variable holds gets its own vreg, and so its own interval
+    for function in &mut program.functions {
+        super::webs::split(function);
+    }
 }
 
 /// Returns the positions of `program`'s functions in an order where each comes after the
@@ -2851,6 +2855,44 @@ mod tests {
             assert_eq!(kept, params.starts_with('x'), "{body}: {text}");
             assert!(!text.contains("math domain error"), "{body}: {text}");
         }
+    }
+
+    #[test]
+    fn a_byte_read_below_the_length_is_not_checked_even_across_calls() {
+        for body in [
+            "j = 0\n    while j < n:\n        s += b[j]\n        j += 1",
+            // a call in the loop forgets lists' lengths, never a string's or bytes'
+            "j = 0\n    while j < n:\n        s += b[j]\n        print(s)\n        j += 1",
+            "for j in range(n):\n        s += t.bytes()[0] + b[j]\n        g(s)",
+        ] {
+            let f = optimized(
+                &format!(
+                    "fn g(x: int):\n    print(x)\nfn f(b: bytes, t: str) -> int:\n    \
+                     n = b.len()\n    s = 0\n    {body}\n    ret s\n"
+                ),
+                "f",
+            );
+            let text = f.to_string();
+            let range = crate::stdlib::BYTES_INDEX_RANGE;
+            let checks = text.matches(&range[..16]).count();
+            // `t.bytes()[0]` is the one read nothing proves
+            let expected = body.contains("t.bytes") as usize;
+            assert_eq!(checks, expected, "{body}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_function_returning_a_position_within_its_bytes_says_so_to_its_callers() {
+        let f = optimized(
+            "fn skip(b: bytes, i: int) -> int:\n    j = i\n    while j < b.len() and b[j] == 32:\n        \
+             j += 1\n    ret j\n\
+             fn f(b: bytes) -> int:\n    i = skip(b, 0)\n    s = 0\n    while i < b.len():\n        \
+             s += b[i]\n        i = skip(b, i + 1)\n        i = skip(b, i)\n    ret s\n",
+            "f",
+        );
+        let text = f.to_string();
+        let range = crate::stdlib::BYTES_INDEX_RANGE;
+        assert!(!text.contains(&range[..16]), "{text}");
     }
 
     /// Parses, checks, lowers, and optimizes `source` as [`optimized_with`] does, returning

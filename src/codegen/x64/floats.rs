@@ -5,7 +5,7 @@
 //! 64-bit limbs, each stored in `.bss` as its length followed by its limbs, lowest first, with
 //! no zero limbs on top. For example, 2^64 + 5 is `[2, 5, 1]`, and 0 is `[0]`.
 
-use super::builtins::jump_if_space;
+use super::builtins::{jump_if_space, lowest_set_bit, shift_by_cl};
 use crate::codegen::AssemblyGenerator;
 use crate::codegen::context::{
     BIG_LIMBS, EXPONENT_LIMIT, FUNCTION_PREFIX, MAX_DIGITS, REDUCE_PIO2,
@@ -339,8 +339,84 @@ pub fn float_runtime(r#gen: &mut dyn AssemblyGenerator) {
     r#gen.emit("\tmov\tDWORD PTR [r12], 0x302e30"); // "0.0"
     r#gen.emit("\tjmp\t.Lformat_float_done");
 
-    // decoded as Rust's flt2dec::decode does: v = mant * 2^rbx, with plus in r8 and minus 1
+    // a normal float whose exact value is an integer below 2^53, or has at most 15 significant
+    // digits, is written as those digits: no other text that short reads back as the float,
+    // since every decimal of at most 15 digits is a float of its own, and below 2^53 the floats
+    // are at most 1 apart; v = m * 2^e with m odd, so v * 10^k is a whole number for k = -e
     r#gen.emit(".Lformat_float_nonzero:");
+    r#gen.emit("\tmov\tr15, rax");
+    r#gen.emit("\tmov\trdx, rax");
+    r#gen.emit("\tshr\trdx, 52"); // the biased exponent
+    r#gen.emit("\ttest\trdx, rdx");
+    r#gen.emit("\tjz\t.Lformat_float_slow");
+    r#gen.emit("\tmov\trsi, rax");
+    r#gen.emit("\tshl\trsi, 12");
+    r#gen.emit("\tshr\trsi, 12");
+    r#gen.emit("\tbts\trsi, 52");
+    r#gen.emit("\tmov\trcx, rsi");
+    lowest_set_bit(r#gen, "rcx");
+    shift_by_cl(r#gen, "shr", "rsi");
+    r#gen.emit("\tlea\trbx, [rdx + rcx - 1075]");
+    r#gen.emit("\ttest\trbx, rbx");
+    r#gen.emit("\tjs\t.Lformat_float_exact_fraction");
+    // a whole number m * 2^e below 2^53
+    r#gen.emit("\tbsr\trcx, rsi");
+    r#gen.emit("\tlea\trcx, [rcx + rbx + 1]");
+    r#gen.emit("\tcmp\trcx, 53");
+    r#gen.emit("\tja\t.Lformat_float_slow");
+    r#gen.emit("\tmov\trcx, rbx");
+    shift_by_cl(r#gen, "shl", "rsi");
+    r#gen.emit("\txor\tebx, ebx");
+    r#gen.emit("\tjmp\t.Lformat_float_exact_digits");
+    // m / 2^k is m * 5^k / 10^k, where 5^k is 10^k / 2^k, for the powers of ten that fit
+    r#gen.emit(".Lformat_float_exact_fraction:");
+    r#gen.emit("\tneg\trbx");
+    r#gen.emit("\tcmp\trbx, 19");
+    r#gen.emit("\tja\t.Lformat_float_slow");
+    r#gen.emit("\tlea\trcx, [rip + .Lstone_pow10]");
+    r#gen.emit("\tmov\trax, QWORD PTR [rcx + rbx * 8]");
+    r#gen.emit("\tmov\trcx, rbx");
+    shift_by_cl(r#gen, "shr", "rax");
+    r#gen.emit("\tmul\trsi");
+    r#gen.emit("\ttest\trdx, rdx");
+    r#gen.emit("\tjnz\t.Lformat_float_slow");
+    r#gen.emit("\tmovabs\trcx, 1000000000000000");
+    r#gen.emit("\tcmp\trax, rcx");
+    r#gen.emit("\tjae\t.Lformat_float_slow");
+    r#gen.emit("\tmov\trsi, rax");
+    // v is rsi / 10^rbx: r14 counts rsi's digits, and the point goes r14 - rbx digits in
+    r#gen.emit(".Lformat_float_exact_digits:");
+    r#gen.emit("\tlea\trdi, [rip + .Lstone_pow10]");
+    r#gen.emit("\tmov\tecx, 1");
+    r#gen.emit(".Lformat_float_exact_count:");
+    r#gen.emit("\tcmp\trsi, QWORD PTR [rdi + rcx * 8]");
+    r#gen.emit("\tjb\t.Lformat_float_exact_counted");
+    r#gen.emit("\tinc\trcx");
+    r#gen.emit("\tjmp\t.Lformat_float_exact_count");
+    r#gen.emit(".Lformat_float_exact_counted:");
+    r#gen.emit("\tmov\tr14, rcx");
+    r#gen.emit("\tmov\tr13, rcx");
+    r#gen.emit("\tsub\tr13, rbx");
+    r#gen.emit("\tmov\trax, rsi");
+    r#gen.emit("\tmov\tr8d, 10");
+    r#gen.emit(".Lformat_float_exact_write:");
+    r#gen.emit("\tdec\trcx");
+    r#gen.emit("\txor\tedx, edx");
+    r#gen.emit("\tdiv\tr8");
+    r#gen.emit("\tadd\tdl, 48"); // '0'
+    r#gen.emit("\tmov\tbyte ptr [rbp - 80 + rcx], dl");
+    r#gen.emit("\ttest\trcx, rcx");
+    r#gen.emit("\tjnz\t.Lformat_float_exact_write");
+    // a whole number's trailing zeros are left to the layout, as the shortest digits leave them
+    r#gen.emit(".Lformat_float_exact_strip:");
+    r#gen.emit("\tcmp\tbyte ptr [rbp - 81 + r14], 48");
+    r#gen.emit("\tjne\t.Lformat_float_layout");
+    r#gen.emit("\tdec\tr14");
+    r#gen.emit("\tjmp\t.Lformat_float_exact_strip");
+
+    // decoded as Rust's flt2dec::decode does: v = mant * 2^rbx, with plus in r8 and minus 1
+    r#gen.emit(".Lformat_float_slow:");
+    r#gen.emit("\tmov\trax, r15");
     r#gen.emit("\tmov\trdx, rax");
     r#gen.emit("\tshl\trdx, 12");
     r#gen.emit("\tshr\trdx, 12"); // the fraction

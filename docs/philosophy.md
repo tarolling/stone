@@ -280,10 +280,12 @@ loop only when it is sure to end, so a program that never stops still never stop
 index checks, reads, and uniqueness checks it can prove repeated (moving those a loop repeats
 before it) and index checks a loop's own test proves (comparing a loop's bound with a list's
 length once, before the loop, when the bound is not the length itself), removes checks that
-facts about values prove never fail (an index from 0 to below its list's length, by any loop's
-test or by the appends that built the list, a branch whose comparison those bounds decide, and
-the domain check of `math.sqrt` on a sum of squares), allocates registers with linear scan, keeping floats in the processor's
-floating-point registers, and specializes a few cases such as division and
+facts about values prove never fail (an index from 0 to below its list's or string's length, by
+any loop's test or by the appends that built the list, a branch whose comparison those bounds
+decide, and the domain check of `math.sqrt` on a sum of squares), allocates registers with
+linear scan over each value a variable holds on its own, keeping in the registers calls preserve
+only values needed after a call and floats in the processor's floating-point registers, and
+specializes a few cases such as division and
 remainder by a constant, which multiply by a magic number, and constants and globals that hold
 one literal for the whole program, which read as that literal. Arithmetic on whole lists, such as `a * 2.0 + b`,
 compiles to one loop with no intermediate lists and no index checks, which handles two elements

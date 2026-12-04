@@ -1,0 +1,46 @@
+// byte reads in loops, whose index checks the compiler proves away, agree under both backends
+
+fn skip(b: bytes, i: int) -> int:
+    j = i
+    while j < b.len() and b[j] == 32:
+        j += 1
+    ret j
+
+fn words(b: bytes) -> int:
+    count = 0
+    i = skip(b, 0)
+    while i < b.len():
+        count += 1
+        while i < b.len() and b[i] != 32:
+            i += 1
+        i = skip(b, i)
+    ret count
+
+fn checksum(b: bytes) -> int:
+    n = b.len()
+    h = 0
+    j = 0
+    while j < n:
+        h = (h * 31 + b[j]) % 1000003
+        print(h % 10)
+        j += 1
+    ret h
+
+fn last_bytes(b: bytes) -> int:
+    total = 0
+    for k in range(1, 4):
+        total += b[-k]
+    ret total
+
+fn text_bytes(s: str) -> int:
+    total = 0
+    for i in range(s.len()):
+        if s[i] == "a":
+            total += i
+    ret total
+
+data = b"  stone reads   bytes  "
+print(words(data))
+print(checksum(b"hash"))
+print(last_bytes(b"abcdef"))
+print(text_bytes("banana"))

@@ -1791,6 +1791,36 @@ impl<'out> Interpreter<'out> {
                 }
                 Ok(ControlFlow::None)
             }
+            S::Append {
+                var,
+                span,
+                pieces,
+                whole,
+            } => {
+                let old = self.read_var(*var).map_err(|e| located(e, *span))?;
+                if !matches!(old, Value::Str(_)) {
+                    drop(old);
+                    let new = self.eval_expr(whole)?;
+                    self.set_var(*var, new);
+                    return Ok(ControlFlow::None);
+                }
+                // `s = s + t` writes onto `s` itself, as `s += t` does, every piece evaluated
+                // first, as the sum evaluates them
+                let mut values = Vec::with_capacity(pieces.len());
+                for piece in pieces {
+                    values.push(self.eval_expr(piece)?);
+                }
+                drop(old);
+                if let Some(Value::Str(text)) = self.variable_mut(*var) {
+                    let text = Rc::make_mut(text);
+                    for value in &values {
+                        if let Value::Str(piece) = value {
+                            text.push_str(piece);
+                        }
+                    }
+                }
+                Ok(ControlFlow::None)
+            }
             S::AugAssign {
                 target,
                 op,
@@ -4358,6 +4388,31 @@ mod tests {
             .evaluate(&module)
             .unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn a_sum_onto_its_own_variable_grows_it_in_place() {
+        let module = parse_program(
+            "s = \"a\"\ns = s + \"b\" + \"c\"\nt = \"x\" + s\nn = 1\nn = n + 2\ns = s\n",
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let mut interpreter = Interpreter::with_output(&mut out, Limits::DEFAULT);
+        let program = interpreter.define_module(&module);
+        let appends: Vec<bool> = program
+            .iter()
+            .map(|stmt| matches!(stmt.kind, code::StmtKind::Append { .. }))
+            .collect();
+        assert_eq!(appends, [false, true, false, false, true, false]);
+    }
+
+    #[test]
+    fn a_sum_onto_its_own_string_changes_only_that_variable() {
+        let source = "s = \"a\"\nt = s\ns = s + \"b\"\nxs = [s]\ns = s + s + \"!\"\n\
+                      fn grow(u: str) -> str:\n    for i in range(3):\n        u = u + str(i) + \"-\"\n    \
+                      ret u\nn = 1\nn = n + 2\nys = [1]\nys = ys + [2]\n\
+                      print(s, t, xs, grow(s), s, n, ys)\n";
+        assert_eq!(run(source).0, "abab! a ['ab'] abab!0-1-2- abab! 3 [3]\n");
     }
 
     #[test]

@@ -9265,8 +9265,8 @@ impl<'a> Lowerer<'a> {
             (Type::Str, Type::Float) => "stone.str_float",
             (Type::Str, Type::Bool) => "stone.str_bool",
             (Type::Str, _) => return self.display(arg, into, kind),
-            (Type::Int, Type::Str) => "stone.parse_int_result",
-            (Type::Float, Type::Str) => "stone.parse_float_result",
+            (Type::Int, Type::Str) => return self.parse_result(arg, into, "stone.parse_int"),
+            (Type::Float, Type::Str) => return self.parse_result(arg, into, "stone.parse_float"),
             (Type::Float, Type::Int) => {
                 let src = self.expr(arg)?;
                 let dst = self.dst(into);
@@ -9308,6 +9308,55 @@ impl<'a> Lowerer<'a> {
         self.release_temp(src);
         self.own(result, kind);
         Ok(result)
+    }
+
+    /// Lowers `int(s)` or `float(s)` of a string `arg` through `routine`, which gives the number
+    /// and 0, or a new message and 1: `ok` of the number or `err` of the message, made here so a
+    /// flat result needs no object.
+    fn parse_result(
+        &mut self,
+        arg: &Expr,
+        into: Option<VReg>,
+        routine: &'static str,
+    ) -> Result<Operand, String> {
+        let text = self.expr(arg)?;
+        let (value, failed) = (self.fresh(), self.fresh());
+        self.push(Inst::Call {
+            dsts: vec![value, failed],
+            callee: Callee::Runtime(routine),
+            args: vec![text],
+        });
+        self.release_temp(text);
+        let (ok, err) = (self.tag_of(RESULT, "ok")?, self.tag_of(RESULT, "err")?);
+        let (flat, dsts) = self.enum_dsts(into);
+        let (holds, fails, end) = (self.new_block(), self.new_block(), self.new_block());
+        self.terminate(Terminator::CmpBranch {
+            cond: Cond::Eq,
+            float: false,
+            lhs: Operand::Reg(failed),
+            rhs: Operand::Imm(0),
+            then: holds,
+            otherwise: fails,
+        });
+        self.start(holds);
+        self.branch_variant(&flat, &dsts, ok, vec![Operand::Reg(value)], &[None]);
+        self.jump(end);
+        self.start(fails);
+        let message = self.fresh();
+        self.push(Inst::Copy {
+            dst: message,
+            src: Operand::Reg(value),
+        });
+        self.branch_variant(
+            &flat,
+            &dsts,
+            err,
+            vec![Operand::Reg(message)],
+            &[Some(RcKind::Str)],
+        );
+        self.jump(end);
+        self.start(end);
+        Ok(self.enum_done(flat, dsts))
     }
 
     /// Lowers `int(x)` of a float `arg`: `ok` of the int toward zero, or `err` if it is nan or
@@ -10812,22 +10861,32 @@ impl<'a> Lowerer<'a> {
         values: &[Operand],
         kinds: &[Option<RcKind>],
     ) {
+        // the key's first slot, or for a new entry, which the routine adds, its complement
+        let string = Operand::Imm((*key_ty == Type::Str) as i64);
+        let slot = self.runtime_call("stone.map_slot", vec![map, key, string], None);
         let first = self.fresh();
-        self.map_find(map, key, key_ty, Some(first));
-        let (found, missing, store) = (self.new_block(), self.new_block(), self.new_block());
+        let (found, added, store) = (self.new_block(), self.new_block(), self.new_block());
         self.terminate(Terminator::CmpBranch {
             cond: Cond::Ge,
             float: false,
-            lhs: Operand::Reg(first),
+            lhs: slot,
             rhs: Operand::Imm(0),
             then: found,
-            otherwise: missing,
+            otherwise: added,
         });
-        self.start(missing);
-        let string = Operand::Imm((*key_ty == Type::Str) as i64);
-        self.runtime_call("stone.map_add", vec![map, key, string], Some(first));
+        self.start(added);
+        self.push(Inst::Binary {
+            op: BinOp::Xor,
+            dst: first,
+            lhs: slot,
+            rhs: Operand::Imm(-1),
+        });
         self.jump(store);
         self.start(found);
+        self.push(Inst::Copy {
+            dst: first,
+            src: slot,
+        });
         for (field, kind) in kinds.iter().enumerate().skip(1) {
             if let Some(kind) = *kind {
                 let index = self.slot(Operand::Reg(first), field);

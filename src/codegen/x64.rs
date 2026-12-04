@@ -116,7 +116,7 @@ impl AssemblyGenerator for X64Generator {
         self.emit_failures();
         self.emit_list_runtime()?;
         let formats_floats = self.ctx.prints_floats || self.ctx.uses(&["stone.str_float"]);
-        let parses_floats = self.ctx.uses(&["stone.parse_float_result"]);
+        let parses_floats = self.ctx.uses(&["stone.parse_float"]);
         let spec_floats = self
             .ctx
             .uses(&["stone.print_float_fixed", "stone.print_float_exp"]);
@@ -196,6 +196,9 @@ impl AssemblyGenerator for X64Generator {
     }
 
     fn emit(&mut self, code: &str) {
+        if reloads_what_was_stored(&self.output, code) {
+            return;
+        }
         self.output.push_str(code);
         self.output.push('\n');
     }
@@ -251,6 +254,28 @@ pub fn sse41(level: Level) -> bool {
 /// `shrx`, and rotate with `rorx`.
 ///
 /// For example, it is false for `v2` and true for `v3`.
+/// Returns whether `code` loads a register from a stack slot that the line just before it, the
+/// last of `output`, stored the same register to, so the load would change nothing. A spilled
+/// value is stored and then often read again at once, as in `j += 1` followed by `j < n`.
+///
+/// For example, after `mov QWORD PTR [rbp - 48], rax`, the line `mov rax, QWORD PTR [rbp - 48]`
+/// reloads what was stored, and `mov rcx, QWORD PTR [rbp - 48]` does not.
+fn reloads_what_was_stored(output: &str, code: &str) -> bool {
+    let Some(load) = code.strip_prefix("\tmov\t") else {
+        return false;
+    };
+    let Some((reg, slot)) = load.split_once(", QWORD PTR [rbp - ") else {
+        return false;
+    };
+    let Some(previous) = output
+        .strip_suffix('\n')
+        .and_then(|text| text.rsplit('\n').next())
+    else {
+        return false;
+    };
+    previous == format!("\tmov\tQWORD PTR [rbp - {slot}, {reg}")
+}
+
 pub fn bmi(level: Level) -> bool {
     level.major >= 3
 }
@@ -826,8 +851,8 @@ impl X64Generator {
             builtins::time_runtime(self, &time, (&negative, &too_large));
         }
         let parsing: Vec<&str> = [
-            "stone.parse_int_result",
-            "stone.parse_float_result",
+            "stone.parse_int",
+            "stone.parse_float",
             "stone.map_missing_str",
         ]
         .into_iter()
@@ -1140,6 +1165,32 @@ mod tests {
     }
 
     #[test]
+    fn a_value_stored_to_its_slot_is_not_loaded_again_at_once() {
+        let stored = "\tmov\tQWORD PTR [rbp - 48], rax\n";
+        assert!(reloads_what_was_stored(
+            stored,
+            "\tmov\trax, QWORD PTR [rbp - 48]"
+        ));
+        assert!(!reloads_what_was_stored(
+            stored,
+            "\tmov\trcx, QWORD PTR [rbp - 48]"
+        ));
+        assert!(!reloads_what_was_stored(
+            stored,
+            "\tmov\trax, QWORD PTR [rbp - 56]"
+        ));
+        let label = "\tmov\tQWORD PTR [rbp - 48], rax\n.Lblock_3:\n";
+        assert!(!reloads_what_was_stored(
+            label,
+            "\tmov\trax, QWORD PTR [rbp - 48]"
+        ));
+        assert!(!reloads_what_was_stored(
+            "",
+            "\tmov\trax, QWORD PTR [rbp - 48]"
+        ));
+    }
+
+    #[test]
     fn the_runtime_uses_the_bit_instructions_each_level_has() {
         // floats print through bignums, sorting radix-sorts, maps hash strings, and random
         // numbers rotate
@@ -1318,7 +1369,7 @@ mod tests {
         let assembly = assemble("x = float(\"1.5\")\n").unwrap();
         assert!(assembly.contains("stone.decimal_to_float:"));
         assert!(!assembly.contains("stone.format_float:"));
-        assert!(!assembly.contains("stone.parse_int_result:"));
+        assert!(!assembly.contains("stone.parse_int:"));
     }
 
     #[test]
@@ -1714,7 +1765,7 @@ mod tests {
             "stone.eof:",
             "stone.args:",
             "stone.argc",
-            "stone.parse_int_result:",
+            "stone.parse_int:",
             "stone.str_int:",
             "stone.str_split:",
             "stone.format_float:",
@@ -1735,7 +1786,7 @@ mod tests {
         assert!(arguments.contains("[rip + stone.argc], edi"), "{arguments}");
 
         let parsing = assemble("x = int(\"1\").unwrap()\n").unwrap();
-        assert!(parsing.contains("stone.parse_int_result:"), "{parsing}");
+        assert!(parsing.contains("stone.parse_int:"), "{parsing}");
         assert!(parsing.contains("stone.fail:"), "{parsing}");
 
         let converting = assemble("x = str(1.5)\n").unwrap();

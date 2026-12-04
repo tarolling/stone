@@ -51,3 +51,16 @@ for i in range(6000):
     if i % 6 == 0:
         print(x, y)
 print("round trip failures:", failures)
+
+// floats exact in few digits, which are written without finding the shortest digits, beside
+// their neighbors, which are not
+print(999999999999999.0, 1000000000000000.0, 9007199254740990.0, 2.0 ** 53, 2.0 ** 53 + 2.0)
+print(0.5, 0.25, 0.000125, -0.75, 999.75, 123.456, 3.0e-7, 0.0625 / 1024.0)
+print(4503599627370497.0, 4503599627370496.5, 0.1 + 0.7, 1.5e-5, 2.0 ** -21, 2.0 ** -22)
+print(12345678901234.5, 1234567890123.25, 123456789012.125, 0.000030517578125)
+fractions = 0
+for i in range(4000):
+    f = float(i) / 4.0 + float(i % 7) / 1024.0
+    if float(str(f)).unwrap() != f or float(str(-f)).unwrap() != -f:
+        fractions = fractions + 1
+print(fractions, str(float(1234) / 4.0), str(float(8000) / 1024.0))

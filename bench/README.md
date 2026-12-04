@@ -57,29 +57,30 @@ To add a benchmark, write `name.stn`, `name.c`, `name.rs`, and `name.py` (and `n
 
 ## Baseline
 
-Median of 9 runs on 2026-11-15, on an Intel Core i7-10750H under WSL2, pinned to one core with `taskset -c 2`, with gcc 13.3, rustc 1.99, and Python 3.12 from the distribution, and numpy 2.5.5 in a virtualenv for `vector`. Absolute times on a machine like this can differ by 2x between sessions, and by a fifth between runs of the suite, as CPU boost and background load change, so compare the ratio columns, which come from the same session, rather than times from different sessions. For a single change, time the old and new stone binaries against each other with `--stone`, as the History notes do.
+Median of 9 runs on 2026-12-03, on an Intel Core i7-10750H under WSL2, pinned to one core with `taskset -c 2`, with gcc 13.3, rustc 1.99, and Python 3.12 from the distribution; numpy was not installed for this run, so `vector` has no numpy column (on 2026-11-15, numpy 2.5.5 took about 4x as long as stone on it). Absolute times on a machine like this can differ by 2x between sessions, and by a fifth between runs of the suite, as CPU boost and background load change, so compare the ratio columns, which come from the same session, rather than times from different sessions. For a single change, time the old and new stone binaries against each other with `--stone`, as the History notes do.
 
-| program | C -O2 (ms) | C -O0 (ms) | stone (ms) | Python (ms) | numpy (ms) | Rust (ms) | Rust fast (ms) | stone / C -O2 | stone / Rust | stone / best Rust | Python / stone | numpy / stone | checks in loops |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| binary_trees | 100.4 | 147.5 | 118.4 | 913.7 | | 132.4 | 31.2 | 1.2x | 0.9x | 3.8x | 7.7x | | 3 |
-| collatz | 55.3 | 104.6 | 66.4 | 2178.0 | | 29.9 | | 1.2x | 2.2x | 2.2x | 32.8x | | 1 |
-| fib | 17.8 | 57.9 | 42.1 | 1120.2 | | 21.4 | | 2.4x | 2.0x | 2.0x | 26.6x | | 0 |
-| globals | 211.4 | 223.5 | 48.5 | 4290.0 | | 12.5 | | 0.2x | 3.9x | 3.9x | 88.4x | | 0 |
-| json_records | 649.8 | 686.7 | 645.5 | 1234.9 | | 426.4 | | 1.0x | 1.5x | 1.5x | 1.9x | | 130 |
-| lcg | 44.6 | 58.2 | 53.5 | 4420.5 | | 12.3 | | 1.2x | 4.4x | 4.4x | 82.7x | | 0 |
-| matmul | 15.7 | 63.3 | 33.8 | 1939.2 | | 33.5 | 19.1 | 2.2x | 1.0x | 1.8x | 57.3x | | 9 |
-| matmul_float | 24.7 | 67.8 | 37.1 | 1266.6 | | 32.2 | 24.9 | 1.5x | 1.2x | 1.5x | 34.1x | | 9 |
-| nbody | 58.6 | 265.6 | 81.6 | 4436.1 | | 37.2 | | 1.4x | 2.2x | 2.2x | 54.4x | | 4 |
-| options | 44.2 | 88.1 | 65.1 | 1794.6 | | 50.0 | | 1.5x | 1.3x | 1.3x | 27.6x | | 3 |
-| sieve | 92.3 | 115.3 | 97.6 | 905.6 | | 91.5 | | 1.1x | 1.1x | 1.1x | 9.3x | | 2 |
-| sort | 473.9 | 726.5 | 112.5 | 3920.0 | | 121.0 | | 0.2x | 0.9x | 0.9x | 34.9x | | 4 |
-| strings | 90.7 | 112.3 | 167.4 | 1192.4 | | 143.3 | 51.4 | 1.8x | 1.2x | 3.3x | 7.1x | | 6 |
-| trig | 148.0 | 206.7 | 129.4 | 891.5 | | 160.9 | | 0.9x | 0.8x | 0.8x | 6.9x | | 54 |
-| vector | 56.8 | 112.1 | 53.3 | 2584.1 | 212.9 | 50.7 | | 0.9x | 1.1x | 1.1x | 48.5x | 4.0x | 0 |
-| wordcount | 185.9 | 192.2 | 150.2 | 848.4 | | 153.9 | 144.6 | 0.8x | 1.0x | 1.0x | 5.6x | | 3 |
-| geometric mean | | | | | | | | 1.0x | 1.4x | 1.8x | 20.8x | 4.0x | |
+| program | C -O2 (ms) | C -O0 (ms) | stone (ms) | Python (ms) | Rust (ms) | Rust fast (ms) | stone / C -O2 | stone / Rust | stone / best Rust | Python / stone | checks in loops |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| binary_trees | 100.5 | 156.0 | 115.0 | 898.6 | 130.2 | 32.1 | 1.1x | 0.9x | 3.6x | 7.8x | 3 |
+| collatz | 56.8 | 108.6 | 68.8 | 2194.0 | 28.4 | | 1.2x | 2.4x | 2.4x | 31.9x | 1 |
+| fib | 18.2 | 57.8 | 42.7 | 1135.6 | 25.6 | | 2.3x | 1.7x | 1.7x | 26.6x | 0 |
+| globals | 219.8 | 225.6 | 48.7 | 4380.6 | 13.6 | | 0.2x | 3.6x | 3.6x | 89.9x | 0 |
+| json_records | 581.0 | 632.2 | 496.2 | 1231.1 | 381.3 | | 0.9x | 1.3x | 1.3x | 2.5x | 95 |
+| lcg | 44.1 | 61.9 | 53.1 | 4228.9 | 12.9 | | 1.2x | 4.1x | 4.1x | 79.6x | 0 |
+| matmul | 16.8 | 67.6 | 34.6 | 1993.2 | 32.7 | 18.6 | 2.1x | 1.1x | 1.9x | 57.6x | 9 |
+| matmul_float | 24.8 | 70.6 | 37.3 | 1285.7 | 32.2 | 27.1 | 1.5x | 1.2x | 1.4x | 34.4x | 9 |
+| nbody | 58.7 | 266.4 | 80.0 | 4430.2 | 38.2 | | 1.4x | 2.1x | 2.1x | 55.4x | 4 |
+| options | 44.2 | 87.4 | 70.8 | 1853.9 | 49.0 | | 1.6x | 1.4x | 1.4x | 26.2x | 3 |
+| parallel_collatz | 196.9 | 384.8 | 269.1 | 8187.3 | 107.1 | | 1.4x | 2.5x | 2.5x | 30.4x | 6 |
+| sieve | 96.4 | 116.8 | 83.2 | 847.8 | 80.4 | | 0.9x | 1.0x | 1.0x | 10.2x | 2 |
+| sort | 474.8 | 735.4 | 104.9 | 3827.6 | 118.0 | | 0.2x | 0.9x | 0.9x | 36.5x | 4 |
+| strings | 93.7 | 124.8 | 122.5 | 1139.9 | 148.4 | 56.6 | 1.3x | 0.8x | 2.2x | 9.3x | 5 |
+| trig | 150.9 | 207.9 | 131.6 | 898.4 | 142.9 | | 0.9x | 0.9x | 0.9x | 6.8x | 54 |
+| vector | 60.1 | 124.5 | 52.8 | 2518.7 | 48.6 | | 0.9x | 1.1x | 1.1x | 47.7x | 0 |
+| wordcount | 173.3 | 198.5 | 141.0 | 837.7 | 140.9 | 131.9 | 0.8x | 1.0x | 1.1x | 5.9x | 3 |
+| geometric mean | | | | | | | 1.0x | 1.4x | 1.7x | 22.1x | |
 
-Compiled stone is about as fast as `gcc -O2`, 1.4x slower than idiomatic Rust and 1.8x slower than the faster of the two Rust versions, and about 21x faster than CPython, as geometric means. It is faster than `gcc -O2` on `globals`, `sort`, `trig`, `wordcount`, and `vector`, as fast on `json_records`, faster than `gcc -O0` on every benchmark but `strings`, and about 4x faster than numpy on `vector`. The Python ratio is low on `json_records`, `wordcount`, `trig`, and `strings` because they spend their time in work CPython does in C: parsing and writing text, hashing in `dict`, the `math` module's functions, and splitting and joining strings.
+Compiled stone is about as fast as `gcc -O2`, 1.4x slower than idiomatic Rust and 1.7x slower than the faster of the two Rust versions, and about 22x faster than CPython, as geometric means. It is faster than `gcc -O2` on `globals`, `json_records`, `sort`, `sieve`, `trig`, and `wordcount`, as fast on `vector`, and faster than `gcc -O0` on every benchmark but `strings`. The Python ratio is low on `json_records`, `wordcount`, `trig`, and `strings` because they spend their time in work CPython does in C: parsing and writing text, hashing in `dict`, the `math` module's functions, and splitting and joining strings.
 
 The tuned Rust versions show what is left: `binary_trees` keeps its nodes in one arena of indexes that every tree reuses, where stone allocates and frees each node, `strings` formats numbers into one buffer and takes words as slices of it instead of allocating a string for each, and `matmul` reads one flat array per matrix. Idiomatic Rust is slower than stone on `binary_trees`, `sort`, and `trig`, and about as fast on `matmul` and `wordcount`, but several times faster on `globals`, `lcg`, and `collatz`, which no change here has looked into yet.
 
@@ -116,11 +117,13 @@ On 2026-10-27, for 0.3.6, timed against 0.3.5: `fib` took 60 ms rather than 100 
 
 On 2026-11-07, timed against the same compiler with every enum kept as an object, pinned to one core: keeping enums that do not hold themselves as their tag and values side by side made the new `options` benchmark 2.1x faster (0.24 s to 0.11 s), since `some(x)` no longer allocates and `step` returns its option in two registers. `binary_trees`, whose tree holds itself, compiles to the same code, and `wordcount`, `nbody`, `strings`, and `sort` differ at most in how `main` reads its arguments.
 
+On 2026-12-03, timed against the previous binary in the same session, pinned to one core (median of 9): `json_records` took 496 ms rather than 650 ms, 1.31x faster, and every other benchmark stayed within the session's noise, as the C columns moved as much. The changes, all of which `json.parse` and `json.write` exercise: a byte read whose index a loop's test keeps below the length is not checked, since the facts now know a string's or bytes' length survives every call (130 checks in loops became 95); a float exact in at most 15 digits, as each record's score is, is written without big-number arithmetic; `float(s)` makes its result without an object; each value a variable holds gets its own interval, and only a value needed after a call needs a register calls keep; and a new map key is found once. `wordcount` did not change, since nearly every store there is to a key it already holds, which `get` finds first. `stone run` grows a string in place for `s = s + t` now: 100,000 such appends took 0.02 s rather than 3.2 s.
+
 ## Where the time goes
 
 The generated assembly for each benchmark is left at `bench/target/programs/<name>-stone.s`, and `STONE_DEBUG=1` with a debug build prints each function's IR and register assignment. Values live in registers, and loop tests compare and jump directly, so the remaining gap to C comes mostly from:
 
-- **Only five registers survive calls on x86-64.** A value that lives across a call needs one of the callee-saved registers `rbx` and `r12` to `r15` (ten, `x19` to `x28`, on arm64), and the rest spill to the stack, the least-used first. `matmul`'s `multiply` keeps the matrices and inner counters in registers, but its outer loop counters live in memory, since `append` is inside that loop, and it counts as a call even though it stores without one when the list has room, and reading `a[i]` before the inner loop costs `b` its register. Each vreg also gets one location for its whole life, with no splitting around calls.
+- **Only five registers survive calls on x86-64.** A value that lives across a call needs one of the callee-saved registers `rbx` and `r12` to `r15` (ten, `x19` to `x28`, on arm64), and the rest spill to the stack, the least-used first. Only a value needed after a call counts as living across it, and each value a variable holds is placed on its own, so a variable reused after a call takes a register calls clobber where it is dead. `matmul`'s `multiply` keeps the matrices and inner counters in registers, but its outer loop counters live in memory, since `append` is inside that loop, and it counts as a call even though it stores without one when the list has room, and reading `a[i]` before the inner loop costs `b` its register. Each vreg also gets one location for its whole life, with no splitting around calls.
 - **Floats only stay in vector registers between calls.** A float lives in one of `xmm3` to `xmm15` (`d3` to `d7` and `d16` to `d31` on arm64) when it crosses no call, and does its arithmetic there, as gcc does. Every vector register is one calls may clobber, so a float that lives across a call, such as `matmul_float`'s running sum in a loop that also calls `append`, falls back to a general register and moves into `xmm0` for each operation.
 - **Calls do extra bookkeeping.** Every call compares `stone.call_depth` with 1,000 first, so recursion stays within the language's depth limit, and the function it calls increments the count and decrements it on return. A function whose first step tests its parameters and returns one of them, as `fib`'s base case does, returns before counting the call or setting up its frame, which leaves only the comparison for those calls; the rest of the bookkeeping is most of what separates `fib` from C. Small functions that call no others are inlined, which also keeps only the comparison: `collatz`'s `chain` and `nbody`'s `drift` are no longer calls.
 - **Division by a variable uses `idiv`.** A literal divisor that is a power of two compiles to shifts, and any other literal to a multiplication by its magic number, for `/` and `%` alike, with no zero or overflow check. So does a global that holds one literal for the whole program. A divisor held in any other variable still gets both checks and an `idiv`, while C has no checks at all, since dividing by zero is undefined behavior there.

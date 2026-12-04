@@ -636,8 +636,78 @@ pub fn float_runtime(r#gen: &mut dyn AssemblyGenerator) {
     r#gen.emit("\tstr\tw11, [x20]");
     r#gen.emit("\tb\t.Lformat_float_done");
 
-    // decoded as Rust's flt2dec::decode does: v = mant * 2^x19, with mant in x4 and plus in x5
+    // a normal float whose exact value is an integer below 2^53, or has at most 15 significant
+    // digits, is written as those digits: no other text that short reads back as the float,
+    // since every decimal of at most 15 digits is a float of its own, and below 2^53 the floats
+    // are at most 1 apart; v = m * 2^e with m odd, so v * 10^k is a whole number for k = -e
     r#gen.emit(".Lformat_float_nonzero:");
+    r#gen.emit("\tubfx\tx10, x9, #52, #11");
+    r#gen.emit("\tcbz\tx10, .Lformat_float_slow");
+    r#gen.emit("\tand\tx11, x9, #0xfffffffffffff");
+    r#gen.emit("\torr\tx11, x11, #0x10000000000000");
+    r#gen.emit("\trbit\tx12, x11");
+    r#gen.emit("\tclz\tx12, x12");
+    r#gen.emit("\tlsr\tx11, x11, x12");
+    r#gen.emit("\tadd\tx13, x10, x12");
+    r#gen.emit("\tsub\tx13, x13, #1075");
+    r#gen.emit("\ttbnz\tx13, #63, .Lformat_float_exact_fraction");
+    // a whole number m * 2^e below 2^53
+    r#gen.emit("\tclz\tx12, x11");
+    r#gen.emit("\tmov\tx14, #64");
+    r#gen.emit("\tsub\tx12, x14, x12");
+    r#gen.emit("\tadd\tx12, x12, x13");
+    r#gen.emit("\tcmp\tx12, #53");
+    r#gen.emit("\tb.hi\t.Lformat_float_slow");
+    r#gen.emit("\tlsl\tx11, x11, x13");
+    r#gen.emit("\tmov\tx13, #0");
+    r#gen.emit("\tb\t.Lformat_float_exact_digits");
+    // m / 2^k is m * 5^k / 10^k, where 5^k is 10^k / 2^k, for the powers of ten that fit
+    r#gen.emit(".Lformat_float_exact_fraction:");
+    r#gen.emit("\tneg\tx13, x13");
+    r#gen.emit("\tcmp\tx13, #19");
+    r#gen.emit("\tb.hi\t.Lformat_float_slow");
+    address(r#gen, "x14", ".Lstone_pow10");
+    r#gen.emit("\tldr\tx15, [x14, x13, lsl #3]");
+    r#gen.emit("\tlsr\tx15, x15, x13");
+    r#gen.emit("\tumulh\tx16, x11, x15");
+    r#gen.emit("\tcbnz\tx16, .Lformat_float_slow");
+    r#gen.emit("\tmul\tx11, x11, x15");
+    move_wide(r#gen, "x16", 1_000_000_000_000_000);
+    r#gen.emit("\tcmp\tx11, x16");
+    r#gen.emit("\tb.hs\t.Lformat_float_slow");
+    // v is x11 / 10^x13: x22 counts x11's digits, and the point goes x22 - x13 digits in
+    r#gen.emit(".Lformat_float_exact_digits:");
+    address(r#gen, "x14", ".Lstone_pow10");
+    r#gen.emit("\tmov\tx12, #1");
+    r#gen.emit(".Lformat_float_exact_count:");
+    r#gen.emit("\tldr\tx15, [x14, x12, lsl #3]");
+    r#gen.emit("\tcmp\tx11, x15");
+    r#gen.emit("\tb.lo\t.Lformat_float_exact_counted");
+    r#gen.emit("\tadd\tx12, x12, #1");
+    r#gen.emit("\tb\t.Lformat_float_exact_count");
+    r#gen.emit(".Lformat_float_exact_counted:");
+    r#gen.emit("\tmov\tx22, x12");
+    r#gen.emit("\tsub\tx21, x12, x13");
+    r#gen.emit("\tmov\tx16, #10");
+    r#gen.emit(".Lformat_float_exact_write:");
+    r#gen.emit("\tsub\tx12, x12, #1");
+    r#gen.emit("\tudiv\tx15, x11, x16");
+    r#gen.emit("\tmsub\tx14, x15, x16, x11");
+    r#gen.emit("\tadd\tw14, w14, #48"); // '0'
+    r#gen.emit("\tstrb\tw14, [x24, x12]");
+    r#gen.emit("\tmov\tx11, x15");
+    r#gen.emit("\tcbnz\tx12, .Lformat_float_exact_write");
+    // a whole number's trailing zeros are left to the layout, as the shortest digits leave them
+    r#gen.emit(".Lformat_float_exact_strip:");
+    r#gen.emit("\tsub\tx14, x22, #1");
+    r#gen.emit("\tldrb\tw15, [x24, x14]");
+    r#gen.emit("\tcmp\tw15, #48");
+    r#gen.emit("\tb.ne\t.Lformat_float_layout");
+    r#gen.emit("\tmov\tx22, x14");
+    r#gen.emit("\tb\t.Lformat_float_exact_strip");
+
+    // decoded as Rust's flt2dec::decode does: v = mant * 2^x19, with mant in x4 and plus in x5
+    r#gen.emit(".Lformat_float_slow:");
     r#gen.emit("\tubfx\tx10, x9, #52, #11");
     r#gen.emit("\tand\tx11, x9, #0xfffffffffffff");
     r#gen.emit("\tmov\tx5, #1");

@@ -47,6 +47,14 @@ pub(super) enum StmtKind {
         /// parameter.
         call: Option<OperatorCall>,
     },
+    /// `x = x + a + b ...` with the builtin `+`: a string `x` grows in place by each of
+    /// `pieces`, as `x += a` does, and any other value is `whole`, which the statement assigns.
+    Append {
+        var: Var,
+        span: Span,
+        pieces: Vec<Expr>,
+        whole: Expr,
+    },
     /// A `for` loop over `range`, whose bounds are evaluated once.
     ForRange {
         target: Unpack,
@@ -369,6 +377,36 @@ impl<'r, 'out> Resolver<'r, 'out> {
         body.iter().map(|stmt| self.stmt(stmt)).collect()
     }
 
+    /// Returns what `value` adds to `target`, if it is the name itself followed by the builtin
+    /// `+` of each: `[t, u]` for `s = s + t + u`, but nothing for `s = t + s` or for a `+` that
+    /// calls a struct's `add`.
+    fn appended(&self, target: &ast::Expr, value: &ast::Expr) -> Option<Vec<ast::Expr>> {
+        let ast::ExprKind::Name { id: name, .. } = &target.kind else {
+            return None;
+        };
+        let mut pieces = Vec::new();
+        let mut left = value;
+        while let ast::ExprKind::BinOp {
+            op: Operator::Add,
+            left: inner,
+            right,
+        } = &left.kind
+        {
+            if self.calls.methods.contains_key(&left.span) {
+                return None;
+            }
+            pieces.push((**right).clone());
+            left = inner;
+        }
+        match &left.kind {
+            ast::ExprKind::Name { id, .. } if id == name && !pieces.is_empty() => {
+                pieces.reverse();
+                Some(pieces)
+            }
+            _ => None,
+        }
+    }
+
     /// Returns whether `name` is a parameter or variable of the function being resolved.
     fn is_local(&self, name: &str) -> bool {
         self.layout.and_then(|layout| layout.slot(name)).is_some()
@@ -493,6 +531,20 @@ impl<'r, 'out> Resolver<'r, 'out> {
                 let top = self.top_call(value, last_uses, &[]);
                 self.expr_with(value, top.as_ref())
             })),
+            ast::StmtKind::Assign { targets, value }
+                if let [target] = &targets[..]
+                    && let Some(pieces) = self.appended(target, value) =>
+            {
+                StmtKind::Append {
+                    var: self.var(match &target.kind {
+                        ast::ExprKind::Name { id, .. } => id,
+                        _ => unreachable!("only a name is appended to"),
+                    }),
+                    span: target.span,
+                    pieces: self.exprs(&pieces),
+                    whole: self.expr(value),
+                }
+            }
             ast::StmtKind::Assign { targets, value } => {
                 // a target's indexes are read after the call
                 let top = match targets.iter().all(|target| {

@@ -327,11 +327,26 @@ fn interpret(checked: &Checked, map: &SourceMap, function: &str) -> Outcome {
 
 /// Runs the build for `stone test` at `executable` with `STONE_TEST` naming `function`, giving
 /// it no arguments and no input.
+///
+/// Another worker thread may fork to run its own test while this one still holds the new
+/// executable open for writing, and the child keeps that descriptor until it execs
+/// (rust-lang/rust#114554), so starting fails with `ETXTBSY` for a moment; this retries until
+/// that child has exec'd.
 fn run_built(executable: &Path, function: &str) -> Outcome {
-    let done = Command::new(executable)
-        .env(TEST_VARIABLE, function)
-        .stdin(Stdio::null())
-        .output();
+    let mut attempts = 0;
+    let done = loop {
+        let done = Command::new(executable)
+            .env(TEST_VARIABLE, function)
+            .stdin(Stdio::null())
+            .output();
+        match done {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 100 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            done => break done,
+        }
+    };
     let done = match done {
         Ok(done) => done,
         Err(e) => {

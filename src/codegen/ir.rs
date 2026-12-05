@@ -15,6 +15,7 @@
 //!   ret v1
 //! ```
 
+pub mod codec;
 pub mod inline;
 pub mod layout;
 pub mod liveness;

@@ -393,6 +393,17 @@ allocating values that never escape a statement from a region freed at once (`bi
 and choosing smaller layouts, such as bytes for a list that only holds 0 and 1, from what the
 facts show.
 
+Proving all this costs time at build time, which the programmer should pay once. Status: every
+function the optimizer finishes is kept in a cache in stone's home directory, keyed by its code
+as lowered (with spans written as indices, so moving code changes nothing) and by what each
+function it calls promises its callers, and any later build of any program takes it from there.
+Editing one function optimizes it again, plus its callers only if its promises changed, so a
+large file costs no more than a small one, and a program that uses `json` spends 5 ms
+optimizing where it spent about 400, building in about 70 ms. The front end still checks the whole program each time,
+which is fast for a program's own code but is most of a build that uses `gui`, and every build
+emits and assembles its runtime again, about 20 ms; caching a library's checked form and each
+function's machine code are next steps.
+
 ## Errors like Rust
 
 An error should say what went wrong, where, why, and how to fix it. The goal is diagnostics as

@@ -1053,17 +1053,27 @@ impl<'a> Lowerer<'a> {
             }
         }
         let scope = Some(function.clone());
-        for ((owner, name), ty) in context.variables {
-            if *owner != scope {
-                continue;
-            }
-            let ty = ty.substitute(&substitution);
-            if context.layouts.is_flat(&ty) {
-                for (i, leaf) in context.layouts.leaves(&ty).into_iter().enumerate() {
+        let mut own: Vec<(&String, Type)> = context
+            .variables
+            .iter()
+            .filter(|((owner, _), _)| *owner == scope)
+            .map(|((_, name), ty)| (name, ty.substitute(&substitution)))
+            .collect();
+        own.sort_by(|a, b| a.0.cmp(b.0));
+        for (name, ty) in &own {
+            lowerer
+                .instance_variables
+                .insert((*name).clone(), ty.clone());
+        }
+        // the generic body's leaves of a variable whose type holds a type parameter are not the
+        // copy's: in a Node[T] with T a tuple of two values, the second leaf is the tuple's
+        // second value, not the next field, so each variable's leaves come from its own type
+        for (name, ty) in &own {
+            if context.layouts.is_flat(ty) {
+                for (i, leaf) in context.layouts.leaves(ty).into_iter().enumerate() {
                     lowerer.instance_variables.insert(leaf_name(name, i), leaf);
                 }
             }
-            lowerer.instance_variables.insert(name.clone(), ty);
         }
         lowerer.substitution = substitution;
         lowerer

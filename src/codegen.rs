@@ -2,6 +2,7 @@
 
 pub mod arm64;
 pub mod asm;
+pub mod cache;
 pub mod context;
 pub mod device;
 pub mod elf;
@@ -337,12 +338,12 @@ pub fn executable_of(
     name: &str,
     subsystem: Subsystem,
 ) -> Result<Vec<u8>, String> {
-    let object = asm::assemble(assembly, target.arch)?;
-    match target.os {
+    let object = crate::timing::time("assemble", || asm::assemble(assembly, target.arch))?;
+    crate::timing::time("link executable", || match target.os {
         Os::Linux => elf::link(&object, target.arch),
         Os::MacOs => macho::link(&object, name),
         Os::Windows => pe::link(&object, subsystem),
-    }
+    })
 }
 
 /// Writes `assembly` to `output` with a `.s` extension, then assembles it with the built-in
@@ -447,6 +448,10 @@ pub trait AssemblyGenerator {
     /// Sets what optimizing does beyond optimizing, as [`ir::opt::Options`] describes, such as
     /// keeping each check a pass removed on a proof as a check that fails with `compiler bug`.
     fn set_optimizer(&mut self, options: ir::opt::Options);
+
+    /// Sets the optimizer's cache, from which the build takes every function an earlier build
+    /// optimized, and into which it puts every function it optimizes (see [`cache`]).
+    fn set_cache(&mut self, cache: cache::Cache);
 }
 
 /// Returns the magic multiplier and shift that divide by the constant `divisor` with a

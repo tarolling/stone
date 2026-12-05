@@ -2381,3 +2381,38 @@ fn top_level_code_that_calls_keeps_no_global_on_the_gpu() {
                   s = first()\n    xs = xs * 2.0\nprint(xs)\n";
     assert!(!dump_launching(source, true).contains("gpu_plan.begin"));
 }
+
+#[test]
+fn a_copy_counts_each_value_of_a_struct_whose_type_parameter_is_a_tuple_by_its_own_type() {
+    // the generic body sees two values in a Node[T], T and the option, and the copy for a tuple
+    // of an int and a string sees three, so the string's value must not take the option's kind
+    let source = "\
+struct Node[T]:
+    value: T
+    next: option[Node[T]]
+
+fn length[T](n: Node[T]) -> int:
+    match n.next:
+        case some(rest):
+            ret 1 + length(rest)
+        case none:
+            ret 1
+
+n = Node(value=(1, \"x\"), next=some(Node(value=(2, \"y\"), next=none)))
+print(length(n))
+";
+    let copy = |program: &Program| {
+        program
+            .functions
+            .iter()
+            .find(|f| f.name.as_deref() == Some("length..tuple2_int_str"))
+            .unwrap()
+            .to_string()
+    };
+    let first = copy(&lower_source(source));
+    // each lowering hashes the variables afresh, so a choice made by their order would differ
+    for _ in 0..16 {
+        assert_eq!(copy(&lower_source(source)), first);
+    }
+    assert!(first.contains("release_str"), "{first}");
+}

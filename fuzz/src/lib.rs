@@ -1136,10 +1136,15 @@ fn runner(exe: &Path, target: Target) -> Command {
     command
 }
 
+/// How many bytes the optimizer's cache that [`run_compiled`] builds through may hold.
+const CACHE_CAP: u64 = 16 << 20;
+
 /// Compiles `source` with `stone build`, runs the binary, and returns its stdout.
 ///
 /// Every check an optimizer pass removed on a proof is kept, failing with `compiler bug` if the
-/// proof was wrong (see `stone::codegen::ir::opt::Options::verify`).
+/// proof was wrong (see `stone::codegen::ir::opt::Options::verify`). The program is built twice
+/// through an optimizer cache of this process's, so the binary runs the functions the cache kept
+/// from the first build, and each is compared with the function optimized again.
 ///
 /// For example, `run_compiled("print(1)\n")` returns `Ok("1\n")`. A compile error, crash, hang,
 /// or string or list the program never freed is returned as `Err` with a description. Setting
@@ -1161,8 +1166,14 @@ pub fn run_compiled(source: &str) -> std::result::Result<String, String> {
         let target = target();
         // every check a pass removed on a proof still runs, so a wrong proof fails the program
         let options = stone::codegen::ir::opt::Options { verify: true };
-        stone::driver::compile_for_with(source, &exe, target, options)
-            .map_err(|e| format!("compile failed: {e}"))?;
+        // the first build fills a cache of this process's, and the second takes every function
+        // from it, optimizing each again to compare, and runs the code the cache gave
+        let cache_dir = dir.join(format!("{}-cache", std::process::id()));
+        for _ in 0..2 {
+            let cache = stone::codegen::cache::Cache::open(&cache_dir, CACHE_CAP, true);
+            stone::driver::compile_for_cached(source, &exe, target, options, Some(cache))
+                .map_err(|e| format!("compile failed: {e}"))?;
+        }
 
         // stdout goes to a file, so a chatty program cannot block on a full pipe
         let stdout = File::create(&stdout_path).map_err(|e| e.to_string())?;

@@ -2510,6 +2510,10 @@ fn file_errors_are_worded_the_same_in_both_backends() {
 #[path = "cli/unix.rs"]
 mod unix;
 
+/// Tests of the optimizer's cache.
+#[path = "cli/cache.rs"]
+mod cache;
+
 /// Tests of downloading packages from a fake GitHub, which need the `fetch` feature.
 #[cfg(feature = "fetch")]
 #[path = "cli/packages.rs"]

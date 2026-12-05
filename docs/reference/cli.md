@@ -83,7 +83,7 @@ stone run                                  # the project's main.stn
 stone run -- --verbose input.txt           # the same, with two arguments
 ```
 
-## `stone build [FILE...] [-o OUTPUT] [--target TARGET]... [--no-gpu] [--windows-gui] [--offline]`
+## `stone build [FILE...] [-o OUTPUT] [--target TARGET]... [--no-gpu] [--windows-gui] [--offline] [--no-cache]`
 
 Compiles each program (each file, each directory's `main.stn`, or with neither the program the
 current directory is in) to a native executable in its build directory (see
@@ -256,15 +256,51 @@ examples/
 
 stone marks each build directory it makes with a `.stone` file, which `stone clean` looks for.
 
-## `stone clean [PATH]`
+### Reusing optimized functions
+
+Most of a build's time goes to optimizing each function, so stone keeps every function it
+optimizes and takes it from there the next time any build needs it again. It looks a function up
+by its code as lowered, and by what the functions it calls promise their callers (such as
+returning a number never below zero), so:
+
+- Editing one function optimizes that function again, and the functions that call it only if
+  what it promises them changed. A file's other functions are reused, however large it is.
+- Moving code, such as adding lines above a function, optimizes nothing again, and runtime
+  errors still point at the code's new place.
+- The functions of the prelude and of modules such as `json` are shared by every program, so a
+  new program that uses `json` builds as fast as an old one.
+
+A function's code as lowered includes everything it depends on: the functions inlined into it,
+the constants it reads, and how the types it uses are laid out. So a change anywhere that changes
+how a function compiles is a change to that function, and the executable is always the one a
+build without the cache would write, byte for byte.
+
+The cache is a directory in stone's home directory, `cache/` (`STONE_CACHE_DIR` names another),
+shared by every build, including builds that run at once. Each build of stone keeps its own
+entries, so a new version never reads an old one's. Entries are small, about 650 bytes per
+function on average (all of stone's test programs, 2,500 functions, take 1.6 MB), and packed
+into a few files. Once the directory holds 64 MiB (`STONE_CACHE_SIZE`
+changes this, as in `STONE_CACHE_SIZE=16M`), builds delete the files written longest ago,
+starting with old versions of stone, while the entries builds still use move to new files.
+
+`--no-cache` optimizes every function again and keeps nothing, as does setting `STONE_CACHE=off`.
+With `STONE_CACHE_VERIFY` set, every function the cache gives is also optimized again and must
+match, else the build fails with `compiler bug`. `STONE_TIME=1` prints how long each phase of a
+build took, and how many functions came from the cache (`cache hits`) and how many were
+optimized (`cache misses`).
+
+## `stone clean [PATH] [--cache]`
 
 Removes the build directory of the program in `PATH`, which is an entry file or a directory
 and defaults to the program the current directory is in (or the current directory, in none). It only removes a `build` directory that `stone build`
-made; any other is an error and stays as it is.
+made; any other is an error and stays as it is. With `--cache`, it empties the cache of
+optimized functions every build shares instead (see
+[Reusing optimized functions](#reusing-optimized-functions)).
 
 ```sh
 stone clean examples/basics.stn   # removes examples/build
 stone clean                      # removes the current project's build
+stone clean --cache              # empties the cache in stone's home directory
 ```
 
 ## `stone check [--offline] [FILE] [--deny warnings]`

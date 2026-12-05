@@ -32,6 +32,14 @@ A pass that removes a check on a proof must leave an `Inst::Never` for it when
 `Options::verify` asks (`src/codegen/ir/opt.rs`), and `STONE_STATS=1 stone build` counts the
 checks that are left.
 
+A `build-cached` pass builds every program twice through the optimizer's cache, in a directory
+the pass shares, with `STONE_CACHE_VERIFY=1`: the second build must take every function from the
+cache, optimizes each again to compare it with what the cache kept, fails with `compiler bug` if
+they differ, and runs the code the cache gave. Since programs share the prelude's and libraries'
+functions, many come from other programs' builds. Every other pass sets `STONE_CACHE=off`, so it
+tests the optimizer itself and writes nothing to stone's home directory. The differential fuzzer
+builds each program twice through a cache the same way.
+
 `tests/assembler.rs` checks the built-in assembler and linker against GNU's. For every golden
 program and both processors, it assembles the backend's output with GNU as, links it with GNU
 ld at the addresses the built-in linker chose, and requires every section to hold the same

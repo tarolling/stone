@@ -12,6 +12,19 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
 
 ### Added
 
+- Builds reuse the functions earlier builds optimized. Optimizing is most of a build's time, so
+  stone keeps every function it optimizes in a cache in its home directory (`cache/`, or
+  `STONE_CACHE_DIR`), shared by every program and by builds that run at once, and takes it from
+  there whenever its code and what the functions it calls promise it are unchanged. Editing one
+  function optimizes only that function, plus its callers if what it promises them changed, and
+  moving code optimizes nothing again, so a program that uses `json` builds in about 70 ms
+  instead of half a second, even on its first build once another program has used `json`.
+  Executables are byte for byte what a build without
+  the cache writes. The cache stays under 64 MiB (`STONE_CACHE_SIZE`), deleting what no build
+  has used for longest. `stone build --no-cache` (or `STONE_CACHE=off`) optimizes everything
+  again, `stone clean --cache` empties the cache, `STONE_CACHE_VERIFY=1` checks each function it
+  gives against one optimized again, and `STONE_TIME=1` prints how long each phase of a build
+  took and how many functions came from the cache.
 - The `thread` module runs functions on other threads: `thread.spawn(|| total(xs))` starts a
   task and gives a `thread.task[int]` at once, `t.join()` waits for it and gives what it
   returned, and `thread.map(xs, f)` maps a list over every processor. Tasks share nothing either
@@ -42,6 +55,13 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
   after a call no longer takes one of the registers calls keep.
 - `stone run` grows a string in place for `s = s + t`, as it already did for `s += t`, so
   building a string that way takes time in proportion to its length.
+
+### Fixed
+
+- A compiled copy of a generic function whose type parameter is a tuple, such as
+  `length[T](n: Node[T])` called with a `Node[tuple[int, str]]`, could release a string as if
+  it were an enum value, depending on the order of a hash table, which made builds of the same
+  program differ and could corrupt memory once the string was freed.
 
 ## [0.4.8] - 2026-11-29
 

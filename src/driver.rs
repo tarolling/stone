@@ -99,10 +99,10 @@ pub fn load_with(
     sources: &dyn Sources,
     required: &[&str],
 ) -> (SourceMap, Result<Checked, Diagnostics>) {
-    check_linked(
-        project::link_with(entry, source, sources, required),
-        sources,
-    )
+    let linked = crate::timing::time("link", || {
+        project::link_with(entry, source, sources, required)
+    });
+    check_linked(linked, sources)
 }
 
 /// Checks a program that linking gave, as [`load`] does, writing its `stone.lock` through
@@ -127,8 +127,11 @@ pub fn check_linked(
     if has_errors(&diagnostics) {
         return (sources, Err(Diagnostics(diagnostics)));
     }
-    let mut analysis = TypeChecker::new().analyze(&module);
-    add_lints(&module, &mut analysis, &sources);
+    let mut analysis = crate::timing::time("check", || {
+        let mut analysis = TypeChecker::new().analyze(&module);
+        add_lints(&module, &mut analysis, &sources);
+        analysis
+    });
     let found = std::mem::take(&mut analysis.diagnostics);
     analysis.diagnostics = crate::lint::apply(found, &lints, &sources);
     if has_errors(&analysis.diagnostics) {
@@ -436,6 +439,22 @@ pub fn compile_for_with(
     target: Target,
     options: Options,
 ) -> Result<(), Box<dyn Error>> {
+    compile_for_cached(source, output, target, options, None)
+}
+
+/// Compiles source code as [`compile_for_with`] does, taking the functions an earlier build
+/// optimized from `cache` and keeping the ones it optimizes there.
+///
+/// For example, compiling a program twice with the same cache optimizes each function once,
+/// and with [`codegen::cache::Cache::verify`] set, the second build also optimizes each again
+/// to compare it with what the cache kept, failing with `compiler bug` if they differ.
+pub fn compile_for_cached(
+    source: &str,
+    output: &Path,
+    target: Target,
+    options: Options,
+    cache: Option<codegen::cache::Cache>,
+) -> Result<(), Box<dyn Error>> {
     let (sources, loaded) = load(Path::new(DEFAULT_ENTRY), source, &MapSources::default());
     let checked = loaded?;
     compile_with(
@@ -450,6 +469,7 @@ pub fn compile_for_with(
             quiet: false,
             tests: None,
             options,
+            cache,
         },
     )
 }
@@ -468,12 +488,18 @@ struct Build<'a> {
     /// The test functions of a build for `stone test`, or `None` for a program.
     tests: Option<Vec<String>>,
     options: Options,
+    /// The optimizer's cache, from which the build takes the functions an earlier build
+    /// optimized, or `None` to optimize every function.
+    cache: Option<codegen::cache::Cache>,
 }
 
 /// Compiles a checked module, such as one from [`load`], to a native executable for `target` at
 /// `output`, which on Windows is a program of `subsystem`, and writes the kernels of its
 /// arithmetic on lists for each of `gpu`'s devices beside it ([`ptx_path`]), which the program
 /// runs on a GPU when it can, baking in what the build measured of this machine's GPU.
+///
+/// Unless `cache` is false, the build takes every function an earlier build already optimized
+/// from the optimizer's cache ([`codegen::cache`]).
 ///
 /// For example, compiling for [`Target::ARM64_MACOS`] on an x86-64 Linux machine writes an arm64
 /// macOS executable, with no cross toolchain installed.
@@ -484,6 +510,7 @@ pub fn compile_module(
     target: Target,
     subsystem: Subsystem,
     gpu: &Gpu,
+    cache: bool,
 ) -> Result<(), Box<dyn Error>> {
     let build = Build {
         target,
@@ -493,6 +520,7 @@ pub fn compile_module(
         quiet: false,
         tests: None,
         options: Options::from_env(),
+        cache: cache.then(codegen::cache::Cache::from_env).flatten(),
     };
     compile_with(checked, sources, output, build)
 }
@@ -519,6 +547,7 @@ pub fn compile_tests(
         quiet: false,
         tests: Some(tests),
         options: Options::from_env(),
+        cache: codegen::cache::Cache::from_env(),
     };
     compile_with(checked, sources, output, build)
 }
@@ -539,6 +568,7 @@ fn compile_with(
         quiet,
         tests,
         options,
+        cache,
     } = build;
     let devices = &gpu.devices;
     let unsupported = unsupported(&checked.module, sources, target.os);
@@ -574,6 +604,9 @@ fn compile_with(
         generator.set_tests(tests);
     }
     generator.set_optimizer(options);
+    if let Some(cache) = cache {
+        generator.set_cache(cache);
+    }
     let mut assembly = generator.assemble(&checked.module)?;
     // a program with no arithmetic on lists has no kernels, and launches nothing
     if gpu_build && !generator.device_kernels().is_empty() {
@@ -864,6 +897,7 @@ fn build_and_run_probe(
         quiet: true,
         tests: None,
         options: Options::default(),
+        cache: None,
     };
     compile_with(checked, sources, &exe, build)
         .map_err(|error| format!("the program that measures the GPU does not build: {error}"))?;
@@ -1271,6 +1305,7 @@ u = net.connect_unix(\"/tmp/x\")
             Target::X64_WINDOWS,
             Subsystem::Console,
             &Gpu::default(),
+            false,
         );
         assert!(built.is_err());
         assert!(!output.exists());

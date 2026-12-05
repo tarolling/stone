@@ -24,6 +24,7 @@ pub mod project;
 pub mod span;
 pub mod stdlib;
 pub mod testing;
+pub mod timing;
 pub mod token;
 pub mod unused;
 

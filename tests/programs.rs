@@ -121,6 +121,12 @@ enum Backend {
     /// runtime state in a thread block at the bottom of a stack of its own, as one that starts
     /// tasks does.
     Threaded,
+    /// `stone build` for the host twice, with the optimizer's cache in a directory every program
+    /// of the pass shares and `STONE_CACHE_VERIFY` set, so the second build takes every function
+    /// from the cache, each also optimized again and compared with what the cache kept, and runs
+    /// the code the cache gave. The functions of the prelude and of libraries are shared between
+    /// programs, so many come from other programs' builds.
+    Cached,
 }
 
 /// A target level the golden programs are built for, and how its programs run.
@@ -163,6 +169,7 @@ impl Backend {
             Backend::GpuSimulate => "build-gpu-simulate",
             Backend::Verify => "build-verify",
             Backend::Threaded => "build-threaded",
+            Backend::Cached => "build-cached",
         }
     }
 }
@@ -429,7 +436,8 @@ fn execute(program: &Path, backend: Backend) -> Result<Outcome, String> {
         | Backend::GpuDevice
         | Backend::GpuSimulate
         | Backend::Verify
-        | Backend::Threaded => {
+        | Backend::Threaded
+        | Backend::Cached => {
             let suffix = match backend {
                 Backend::Windows(_) => ".exe",
                 Backend::Build
@@ -438,7 +446,8 @@ fn execute(program: &Path, backend: Backend) -> Result<Outcome, String> {
                 | Backend::GpuDevice
                 | Backend::GpuSimulate
                 | Backend::Verify
-                | Backend::Threaded => std::env::consts::EXE_SUFFIX,
+                | Backend::Threaded
+                | Backend::Cached => std::env::consts::EXE_SUFFIX,
                 _ => "",
             };
             let exe = Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -446,6 +455,8 @@ fn execute(program: &Path, backend: Backend) -> Result<Outcome, String> {
                 .join(format!("{}{suffix}", name_of(program)));
             let mut build = Command::new(stone);
             build.arg("build").arg(program).arg("-o").arg(&exe);
+            // every other pass optimizes each function itself, and leaves the home cache alone
+            build.env("STONE_CACHE", "off");
             // only the GPU passes carry GPU code, so a machine with a GPU builds what CI does
             if !matches!(
                 backend,
@@ -480,6 +491,21 @@ fn execute(program: &Path, backend: Backend) -> Result<Outcome, String> {
                 Backend::Threaded => {
                     build.env("STONE_FORCE_THREADED", "1");
                 }
+                Backend::Cached => {
+                    let cache = Path::new(env!("CARGO_TARGET_TMPDIR"))
+                        .join(backend.name())
+                        .join("cache");
+                    build
+                        .env("STONE_CACHE_DIR", cache)
+                        .env("STONE_CACHE_VERIFY", "1")
+                        .env_remove("STONE_CACHE");
+                    // the first build fills the cache with what the second takes
+                    let first = outcome_of(&mut build, &[])?;
+                    if let Some(stderr) = first.error {
+                        return Err(format!("the first build failed:\n{stderr}"));
+                    }
+                    build.env("STONE_TIME", "1");
+                }
                 Backend::Level(level) => {
                     let system = if cfg!(windows) { "windows" } else { "linux" };
                     build
@@ -491,6 +517,12 @@ fn execute(program: &Path, backend: Backend) -> Result<Outcome, String> {
             let build = outcome_of(&mut build, &[])?;
             if let Some(stderr) = build.error {
                 return Err(format!("build failed:\n{stderr}"));
+            }
+            if matches!(backend, Backend::Cached) && build.stderr.contains("cache misses") {
+                return Err(format!(
+                    "the second build optimized functions the first kept:\n{}",
+                    build.stderr
+                ));
             }
             let mut command = match backend {
                 Backend::Cross(arch) => {
@@ -683,6 +715,17 @@ fn verified_compiler_matches_expected() {
 #[test]
 fn threaded_compiler_matches_expected() {
     check_all(Backend::Threaded);
+}
+
+/// Builds every program twice through the optimizer's cache, verifying what it serves, and runs
+/// the code the second build took from it.
+#[test]
+fn cached_compiler_matches_expected() {
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(Backend::Cached.name())
+        .join("cache");
+    let _ = std::fs::remove_dir_all(&cache);
+    check_all(Backend::Cached);
 }
 
 #[test]

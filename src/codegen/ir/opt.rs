@@ -76,12 +76,17 @@ mod promote;
 mod ranges;
 mod rows;
 
+use super::codec::{self, Reader, Spans, Writer};
 use super::inline::{rename_inst, retarget};
 use super::{
     BinOp, Block, BlockId, Callee, Cond, Function, Inst, Operand, PROVEN_BY_CALLERS, Program,
     Rounding, Terminator, VReg, proven_label,
 };
-use std::collections::{HashMap, HashSet};
+use crate::codegen::cache::Cache;
+use crate::codegen::cache::segment::Key;
+use crate::codegen::sha256::sha256;
+use crate::span::Span;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 /// What [`optimize_with`] does beyond optimizing.
@@ -110,6 +115,27 @@ pub fn optimize(program: &mut Program) {
 
 /// Runs every optimization over each function of `program`, as `options` asks.
 pub fn optimize_with(program: &mut Program, options: Options) {
+    // without a cache nothing can differ from what it served
+    let _ = optimize_cached(program, options, None);
+}
+
+/// Runs every optimization over each function of `program`, as `options` asks, taking each
+/// function `cache` has already optimized from it and keeping each one it has not.
+///
+/// A function is kept under a key made from its encoding with spans as indices
+/// ([`codec::encode`]), the options, and, for each function it calls, that function's summary
+/// and preconditions, which are all a function's optimizing reads. So editing a function above
+/// another, or inside a callee without changing what the callee promises its callers, finds the
+/// other function in the cache. Spans in what the cache keeps are indices into the spans of the
+/// function it came from, which the function as lowered this time fills in.
+///
+/// Returns an error if `cache` asks to verify what it serves and optimizing a function again
+/// gives other code, which would be a bug in what the key leaves out.
+pub fn optimize_cached(
+    program: &mut Program,
+    options: Options,
+    mut cache: Option<&mut Cache>,
+) -> Result<(), String> {
     // what a call may prove instead of its callee, for each function that has a copy without
     // its checks
     let labels: HashSet<String> = program
@@ -139,30 +165,56 @@ pub fn optimize_with(program: &mut Program, options: Options) {
     let mut retargeted = HashSet::new();
     for index in callees_first(program) {
         let function = &mut program.functions[index];
-        optimize_function(function, options, &facts::Callees(Rc::clone(&summaries)));
-        let (proven, summary) = facts::contract(
-            function,
-            &facts::Callees(Rc::clone(&summaries)),
-            &preconditions,
-        );
-        for (b, i) in proven {
-            if let Inst::Call {
-                callee: Callee::User(label),
-                ..
-            } = &mut function.blocks[b].insts[i]
-            {
-                retargeted.insert(label.clone());
-                *label = proven_label(label);
+        // the key, and the spans of the function as lowered, which a kept one refers to
+        let lookup = cache.as_deref_mut().and_then(|cache| {
+            let mut spans = Spans::growing();
+            let input = codec::encode(function, &mut spans)?;
+            let key = cache_key(&input, function, options, &summaries, &preconditions);
+            let found = cache
+                .get(&key)
+                .and_then(|bytes| Some((decode_entry(&bytes, spans.spans())?, bytes)));
+            Some((key, spans.fixed(), found))
+        });
+        let verify = cache.as_deref().is_some_and(|cache| cache.verify);
+        if let Some((_, _, Some(((kept, outcome), _)))) = &lookup
+            && !verify
+        {
+            crate::timing::count("cache hits", 1);
+            *function = kept.clone();
+            retargeted.extend(outcome.retargeted.iter().cloned());
+            if let (Some(name), Some(summary)) = (&function.name, &outcome.summary) {
+                Rc::make_mut(&mut summaries).insert(name.clone(), summary.clone());
             }
+            continue;
         }
-        if let (Some(name), Some(summary)) = (&function.name, summary) {
-            Rc::make_mut(&mut summaries).insert(name.clone(), summary);
+        let outcome = optimize_one(function, options, &summaries, &preconditions);
+        retargeted.extend(outcome.retargeted.iter().cloned());
+        if let (Some(name), Some(summary)) = (&function.name, &outcome.summary) {
+            Rc::make_mut(&mut summaries).insert(name.clone(), summary.clone());
         }
-        if options.verify {
-            never_counted_from_end(function);
-            expand_never(function);
-        } else {
-            drop_never(function);
+        let (Some(cache), Some((key, mut spans, found))) = (cache.as_deref_mut(), lookup) else {
+            continue;
+        };
+        let Some(bytes) = encode_entry(function, &outcome, &mut spans) else {
+            crate::timing::count("cache uncacheable", 1);
+            continue;
+        };
+        match found {
+            Some((_, kept)) if kept != bytes => {
+                return Err(format!(
+                    "compiler bug: the optimizer's cache kept other code for {}",
+                    function.name.as_deref().unwrap_or("main")
+                ));
+            }
+            Some(((kept, _), _)) => {
+                // the program runs what the cache gave, so its decoding is tested too
+                *function = kept;
+                crate::timing::count("cache hits", 1);
+            }
+            None => {
+                crate::timing::count("cache misses", 1);
+                cache.put(key, bytes);
+            }
         }
     }
     remove_uncalled(program, &retargeted);
@@ -170,6 +222,167 @@ pub fn optimize_with(program: &mut Program, options: Options) {
     for function in &mut program.functions {
         super::webs::split(function);
     }
+    Ok(())
+}
+
+/// Optimizes `function`, the summaries of the functions it calls in `summaries`, returning what
+/// optimizing it gave besides the function itself: its summary and the functions some call of it
+/// was retargeted from.
+fn optimize_one(
+    function: &mut Function,
+    options: Options,
+    summaries: &Rc<facts::Summaries>,
+    preconditions: &facts::Preconditions,
+) -> Outcome {
+    optimize_function(function, options, &facts::Callees(Rc::clone(summaries)));
+    let (proven, summary) = crate::timing::time("facts", || {
+        facts::contract(
+            function,
+            &facts::Callees(Rc::clone(summaries)),
+            preconditions,
+        )
+    });
+    let mut retargeted = BTreeSet::new();
+    for (b, i) in proven {
+        if let Inst::Call {
+            callee: Callee::User(label),
+            ..
+        } = &mut function.blocks[b].insts[i]
+        {
+            retargeted.insert(label.clone());
+            *label = proven_label(label);
+        }
+    }
+    if options.verify {
+        never_counted_from_end(function);
+        expand_never(function);
+    } else {
+        drop_never(function);
+    }
+    Outcome {
+        summary: function.name.as_ref().and(summary),
+        retargeted,
+    }
+}
+
+/// What optimizing a function gave besides the function: its summary, if it has a name, and the
+/// functions some call of it was retargeted from, to their copies without checks.
+#[derive(Debug, Default)]
+struct Outcome {
+    summary: Option<facts::Summary>,
+    retargeted: BTreeSet<String>,
+}
+
+/// Returns the bytes the cache keeps for the optimized `function` and its `outcome`: the length
+/// of the function's encoding, the encoding, then the outcome's. Its spans are written as
+/// indices into `spans`, or it is `None` if `spans` lacks one of them.
+fn encode_entry(function: &Function, outcome: &Outcome, spans: &mut Spans) -> Option<Vec<u8>> {
+    let code = codec::encode(function, spans)?;
+    let mut none = Spans::growing();
+    let mut writer = Writer::new(&mut none);
+    match &outcome.summary {
+        Some(summary) => {
+            writer.unsigned(1);
+            summary.encode(&mut writer);
+        }
+        None => writer.unsigned(0),
+    }
+    writer.unsigned(outcome.retargeted.len() as u64);
+    for label in &outcome.retargeted {
+        writer.text(label);
+    }
+    let mut bytes = Vec::with_capacity(code.len() + 16);
+    codec::put_unsigned(&mut bytes, code.len() as u64);
+    bytes.extend(code);
+    bytes.extend(writer.finish());
+    Some(bytes)
+}
+
+/// Returns the function and outcome [`encode_entry`] wrote into `bytes`, its spans taken from
+/// `spans`, or `None` if they are damaged.
+fn decode_entry(bytes: &[u8], spans: &[Span]) -> Option<(Function, Outcome)> {
+    let (length, start) = codec::get_unsigned(bytes)?;
+    let end = start.checked_add(usize::try_from(length).ok()?)?;
+    let function = codec::decode(bytes.get(start..end)?, spans)?;
+    let mut reader = Reader::new(bytes.get(end..)?, &[])?;
+    let summary = match reader.unsigned()? {
+        0 => None,
+        1 => Some(facts::Summary::decode(&mut reader)?),
+        _ => return None,
+    };
+    let count = reader.unsigned()?;
+    let retargeted = (0..count)
+        .map(|_| reader.text().map(str::to_string))
+        .collect::<Option<BTreeSet<_>>>()?;
+    reader.done().then_some((
+        function,
+        Outcome {
+            summary,
+            retargeted,
+        },
+    ))
+}
+
+/// Returns the key the cache keeps `function` under once optimized: a hash of its encoding
+/// `code`, the options, and the summary and preconditions of each function it calls, which are
+/// everything optimizing it reads.
+fn cache_key(
+    code: &[u8],
+    function: &Function,
+    options: Options,
+    summaries: &facts::Summaries,
+    preconditions: &facts::Preconditions,
+) -> Key {
+    let called: BTreeSet<&str> = function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.insts)
+        .filter_map(|inst| match inst {
+            Inst::Call {
+                callee: Callee::User(label),
+                ..
+            } => Some(label.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut none = Spans::growing();
+    let mut writer = Writer::new(&mut none);
+    writer.unsigned(u64::from(options.verify));
+    writer.unsigned(called.len() as u64);
+    for label in called {
+        writer.text(label);
+        match summaries.get(label) {
+            Some(summary) => {
+                writer.unsigned(1);
+                summary.encode(&mut writer);
+            }
+            None => writer.unsigned(0),
+        }
+        match preconditions.get(label) {
+            Some((params, tests)) => {
+                writer.unsigned(1);
+                writer.unsigned(params.len() as u64);
+                for param in *params {
+                    writer.unsigned(u64::from(param.0));
+                }
+                writer.unsigned(tests.len() as u64);
+                for test in *tests {
+                    writer.precondition(test);
+                }
+            }
+            None => writer.unsigned(0),
+        }
+    }
+    let context = writer.finish();
+    let mut text = Vec::with_capacity(code.len() + context.len() + 16);
+    text.extend_from_slice(b"stone optimizer cache key\n");
+    codec::put_unsigned(&mut text, code.len() as u64);
+    text.extend_from_slice(code);
+    text.extend(context);
+    let hash = sha256(&text);
+    let mut key = [0; 16];
+    key.copy_from_slice(&hash[..16]);
+    key
 }
 
 /// Returns the positions of `program`'s functions in an order where each comes after the
@@ -299,7 +512,9 @@ fn optimize_function(function: &mut Function, options: Options, callees: &facts:
             | cfg::simplify_cfg(function)
         {}
         while rows::guard_rows(function) {}
-        if facts::remove_proven_checks(function, options, callees) {
+        if crate::timing::time("facts", || {
+            facts::remove_proven_checks(function, options, callees)
+        }) {
             while cfg::simplify_cfg(function) | dead::remove_dead(function) {}
         }
         while ranges::remove_range_checks(function, options) {}

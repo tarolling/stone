@@ -93,12 +93,20 @@ enum Command {
         /// Use only packages already downloaded.
         #[arg(long)]
         offline: bool,
+        /// Optimizes every function again, rather than taking the ones an earlier build
+        /// optimized from the cache in stone's home directory (as `STONE_CACHE=off` does).
+        #[arg(long)]
+        no_cache: bool,
     },
     /// Removes the build directory that `stone build` made.
     Clean {
         /// A program's entry file or directory, whose `build` directory to remove. Defaults to
         /// the current directory.
         path: Option<PathBuf>,
+        /// Empties the cache of optimized functions every build shares instead (in stone's
+        /// home directory, or `STONE_CACHE_DIR`).
+        #[arg(long, conflicts_with = "path")]
+        cache: bool,
     },
     /// Runs the test blocks (`test "description":`) of files, each test alone and without the
     /// file's top-level code.
@@ -209,6 +217,8 @@ enum ExecutionMode {
         /// Whether Windows executables start with no console.
         windows_gui: bool,
         offline: bool,
+        /// Whether to optimize every function again rather than use the optimizer's cache.
+        no_cache: bool,
     },
     Check {
         file: Option<String>,
@@ -236,7 +246,11 @@ enum ExecutionMode {
         locked: bool,
     },
     Tree(Option<PathBuf>),
-    Clean(Option<PathBuf>),
+    Clean {
+        path: Option<PathBuf>,
+        /// Whether to empty the optimizer's cache instead of a build directory.
+        cache: bool,
+    },
     Fmt {
         paths: Vec<PathBuf>,
         check: bool,
@@ -279,6 +293,7 @@ fn main() -> ExitCode {
             no_gpu,
             windows_gui,
             offline,
+            no_cache,
         }) => ExecutionMode::Build {
             files,
             output,
@@ -286,6 +301,7 @@ fn main() -> ExitCode {
             no_gpu,
             windows_gui,
             offline,
+            no_cache,
         },
         Some(Command::Check {
             file,
@@ -336,7 +352,7 @@ fn main() -> ExitCode {
         Some(Command::Remove { name }) => ExecutionMode::Remove(name),
         Some(Command::Fetch { path, locked }) => ExecutionMode::Fetch { path, locked },
         Some(Command::Tree { path }) => ExecutionMode::Tree(path),
-        Some(Command::Clean { path }) => ExecutionMode::Clean(path),
+        Some(Command::Clean { path, cache }) => ExecutionMode::Clean { path, cache },
         Some(Command::Fmt { paths, check }) => ExecutionMode::Fmt { paths, check },
         Some(Command::Update { check, version }) => ExecutionMode::Update {
             check,
@@ -360,6 +376,7 @@ fn main() -> ExitCode {
             no_gpu,
             windows_gui,
             offline,
+            no_cache,
         } => {
             let subsystem = match windows_gui {
                 true => Subsystem::Gui,
@@ -372,6 +389,7 @@ fn main() -> ExitCode {
                 no_gpu,
                 subsystem,
                 offline,
+                !no_cache,
             )
         }
         ExecutionMode::Add {
@@ -417,7 +435,7 @@ fn main() -> ExitCode {
             options,
             offline,
         } => test(&paths, &options, offline),
-        ExecutionMode::Clean(path) => clean(path.as_deref()),
+        ExecutionMode::Clean { path, cache } => clean(path.as_deref(), cache),
         ExecutionMode::Fmt { paths, check } => fmt(&paths, check),
         ExecutionMode::Run {
             file,
@@ -517,6 +535,7 @@ fn build(
     no_gpu: bool,
     subsystem: Subsystem,
     offline: bool,
+    cache: bool,
 ) -> ExitCode {
     let mut unique: Vec<Target> = Vec::new();
     for &target in targets {
@@ -593,7 +612,8 @@ fn build(
                     }
                 };
                 let gpu = gpu_of(target);
-                driver::compile_module(checked, sources, &path, target, subsystem, gpu)?;
+                driver::compile_module(checked, sources, &path, target, subsystem, gpu, cache)?;
+                stone::timing::print();
                 println!("Compiled {}", path.display());
             }
             Ok(())
@@ -726,7 +746,19 @@ fn test(paths: &[PathBuf], options: &testing::Options, offline: bool) -> ExitCod
 ///
 /// For example, `stone clean examples/basics.stn` and `stone clean examples` both remove
 /// `examples/build`.
-fn clean(path: Option<&Path>) -> ExitCode {
+fn clean(path: Option<&Path>, cache: bool) -> ExitCode {
+    if cache {
+        let Some(root) = stone::codegen::cache::root() else {
+            eprintln!("error: stone's home directory is unknown, so there is no cache to empty");
+            return ExitCode::FAILURE;
+        };
+        if let Err(e) = stone::codegen::cache::clean(&root) {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+        println!("Emptied {}", root.display());
+        return ExitCode::SUCCESS;
+    }
     let root = driver::program_dir().unwrap_or_default();
     let dir = match path {
         None => &root,

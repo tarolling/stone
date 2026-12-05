@@ -34,6 +34,7 @@ use super::{
     BinOp, Block, BlockId, Cond, Function, Inst, Operand, Options, Terminator, VReg, never_outside,
     predecessors,
 };
+use crate::codegen::ir::codec::{Reader, Writer};
 use crate::codegen::ir::inline::rename_inst;
 use crate::codegen::ir::{Callee, PROVEN_BY_CALLERS, Precondition};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -89,6 +90,65 @@ pub(super) struct Summary {
 }
 
 /// The summary of each function summed up so far, by label.
+impl Summary {
+    /// Writes this summary into an encoding, for the optimizer's cache.
+    pub(super) fn encode(&self, writer: &mut Writer) {
+        writer.unsigned(self.bounds.len() as u64);
+        for &(x, y, c) in &self.bounds {
+            encode_slot(writer, x);
+            encode_slot(writer, y);
+            writer.wide(c);
+        }
+        writer.unsigned(self.not_negative.len() as u64);
+        for &j in &self.not_negative {
+            writer.unsigned(j as u64);
+        }
+    }
+
+    /// Reads a summary [`Summary::encode`] wrote, or `None` if the bytes are damaged.
+    pub(super) fn decode(reader: &mut Reader) -> Option<Summary> {
+        let count = reader.unsigned()?;
+        let bounds = (0..count)
+            .map(|_| Some((decode_slot(reader)?, decode_slot(reader)?, reader.wide()?)))
+            .collect::<Option<Vec<_>>>()?;
+        let count = reader.unsigned()?;
+        let not_negative = (0..count)
+            .map(|_| usize::try_from(reader.unsigned()?).ok())
+            .collect::<Option<Vec<_>>>()?;
+        Some(Summary {
+            bounds,
+            not_negative,
+        })
+    }
+}
+
+fn encode_slot(writer: &mut Writer, slot: Slot) {
+    let (tag, a, b) = match slot {
+        Slot::Zero => (0, 0, 0),
+        Slot::Ret(j) => (1, j, 0),
+        Slot::Param(i) => (2, i, 0),
+        Slot::Len(i, w) => (3, i, w),
+        Slot::Size(i) => (4, i, 0),
+    };
+    writer.unsigned(tag);
+    writer.unsigned(a as u64);
+    writer.unsigned(b as u64);
+}
+
+fn decode_slot(reader: &mut Reader) -> Option<Slot> {
+    let tag = reader.unsigned()?;
+    let a = usize::try_from(reader.unsigned()?).ok()?;
+    let b = usize::try_from(reader.unsigned()?).ok()?;
+    Some(match tag {
+        0 => Slot::Zero,
+        1 => Slot::Ret(a),
+        2 => Slot::Param(a),
+        3 => Slot::Len(a, b),
+        4 => Slot::Size(a),
+        _ => return None,
+    })
+}
+
 pub(super) type Summaries = HashMap<String, Summary>;
 
 /// The summaries a [`State`] learns calls from, the same at every point of a function, so two

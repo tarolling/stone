@@ -72,11 +72,13 @@ impl AssemblyGenerator for Arm64Generator {
         self.ctx.check(module)?;
         // first pass lowers to IR, and the second allocates registers and emits
         self.scan(module)?;
-        self.generate(module)?;
-        if self.ctx.threaded {
-            return super::thread_block::rewrite(&self.output, Architecture::Arm64);
-        }
-        Ok(self.output.clone())
+        crate::timing::time("emit", || {
+            self.generate(module)?;
+            if self.ctx.threaded {
+                return super::thread_block::rewrite(&self.output, Architecture::Arm64);
+            }
+            Ok(self.output.clone())
+        })
     }
 
     fn scan(&mut self, module: &Mod) -> Result<(), String> {
@@ -237,6 +239,10 @@ impl AssemblyGenerator for Arm64Generator {
 
     fn set_optimizer(&mut self, options: crate::codegen::ir::opt::Options) {
         self.ctx.optimizer = options;
+    }
+
+    fn set_cache(&mut self, cache: crate::codegen::cache::Cache) {
+        self.ctx.cache = Some(cache);
     }
 }
 

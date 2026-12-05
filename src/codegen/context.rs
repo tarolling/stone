@@ -8,7 +8,7 @@ use crate::ast::{Expr, ExprKind, Mod, Stmt, StmtKind};
 use crate::checker::{Analysis, Structs, Type, TypeChecker, variants};
 use crate::codegen::ir::inline::inline;
 use crate::codegen::ir::lower::{TABLE_ENTRY, lower_with};
-use crate::codegen::ir::opt::{Options, optimize_with};
+use crate::codegen::ir::opt::{Options, optimize_cached};
 use crate::codegen::ir::stats;
 use crate::codegen::ir::trig;
 use crate::codegen::ir::{Callee, Inst, Program};
@@ -631,6 +631,9 @@ pub struct Context {
     pub tests: Option<Vec<String>>,
     /// What optimizing does beyond optimizing, such as keeping removed checks to verify them.
     pub optimizer: Options,
+    /// The optimizer's cache, from which a build takes the functions an earlier build already
+    /// optimized, written once optimizing is done.
+    pub cache: Option<crate::codegen::cache::Cache>,
     /// Whether the program may run on several threads, so each thread keeps its own runtime
     /// state in a block at the bottom of its stack ([`crate::codegen::thread_block`]).
     pub threaded: bool,
@@ -694,13 +697,23 @@ impl Context {
         // tests build every program as one that starts threads would be
         self.threaded |= std::env::var_os(FORCE_THREADED).is_some();
         let tests = self.tests.as_deref();
-        self.program = lower_with(module, &self.analysis, os, self.gpu_launch, tests)?;
-        for function in &mut self.program.functions {
-            trig::share(function);
-            trig::expand(function);
+        self.program = crate::timing::time("lower", || {
+            lower_with(module, &self.analysis, os, self.gpu_launch, tests)
+        })?;
+        crate::timing::time("inline", || {
+            for function in &mut self.program.functions {
+                trig::share(function);
+                trig::expand(function);
+            }
+            inline(&mut self.program);
+        });
+        let mut cache = self.cache.take();
+        crate::timing::time("optimize", || {
+            optimize_cached(&mut self.program, self.optimizer, cache.as_mut())
+        })?;
+        if let Some(cache) = cache {
+            crate::timing::time("cache write", || cache.finish());
         }
-        inline(&mut self.program);
-        optimize_with(&mut self.program, self.optimizer);
         if stats::enabled() {
             for line in stats::report(&self.program) {
                 eprintln!("{line}");

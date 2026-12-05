@@ -1,5 +1,8 @@
 use super::*;
-use lsp_types::{CompletionItemKind, DiagnosticSeverity, HoverContents, Range, SymbolKind};
+use lsp_types::{
+    CompletionItemKind, DiagnosticSeverity, Documentation, HoverContents, InlayHintLabel,
+    ParameterLabel, Range, SymbolKind,
+};
 use std::path::Path;
 use stone::project::MapSources;
 use stone::stdlib::INTERNAL_SOURCE_MODULES;
@@ -232,6 +235,155 @@ fn parameters_have_no_documentation() {
     assert_eq!(
         hover_text(&doc, at(2, 7)).unwrap(),
         "```stone\n(parameter) n: int\n```"
+    );
+}
+
+const DEFINITIONS: &str = "\
+// a place on the plane
+pub struct Point:
+    // how far across
+    x: float
+// what can be drawn
+enum Shape:
+    // a single point
+    Dot
+// a thing with a name
+pub trait Named:
+    fn name(self) -> str
+// the answer to everything
+const answer = 42
+// the answer, shared
+pub const shared = 7
+p = Point(x=1.0)
+s = Shape.Dot
+print(p.x, answer, shared, s)
+";
+
+#[test]
+fn every_kind_of_definition_shows_its_comment() {
+    let doc = doc(DEFINITIONS);
+    assert!(diagnostics(&doc).is_empty(), "{:?}", diagnostics(&doc));
+    let ends = |line: u32, col: u32, comment: &str| {
+        let text = hover_text(&doc, at(line, col)).unwrap();
+        assert!(text.ends_with(&format!("```\n{comment}")), "{text}");
+    };
+    ends(2, 12, "a place on the plane");
+    ends(4, 5, "how far across");
+    ends(6, 6, "what can be drawn");
+    ends(8, 5, "a single point");
+    ends(10, 11, "a thing with a name");
+    ends(13, 7, "the answer to everything");
+    ends(15, 11, "the answer, shared");
+    // and every use shows it too
+    ends(16, 5, "a place on the plane");
+    ends(18, 9, "how far across");
+}
+
+const PARAMETERS: &str = "\
+// how many times `n` halves
+// `n`: the number to halve,
+//     which must be positive
+// `base`: what it divides by
+//
+// counts whole steps only
+fn halvings(n: int, base: int) -> int:
+    ret n / base
+print(halvings(8, 2))
+";
+
+#[test]
+fn a_functions_comment_documents_its_parameters() {
+    let doc = doc(PARAMETERS);
+    assert_eq!(
+        hover_text(&doc, at(7, 5)).unwrap(),
+        "```stone\nfn halvings(n: int, base: int) -> int\n```\n\
+         how many times `n` halves\n\ncounts whole steps only\n\n\
+         **Parameters**\n\n\
+         - `n`: the number to halve, which must be positive\n\
+         - `base`: what it divides by"
+    );
+    assert_eq!(
+        hover_text(&doc, at(7, 14)).unwrap(),
+        "```stone\n(parameter) n: int\n```\nthe number to halve, which must be positive"
+    );
+    assert_eq!(
+        hover_text(&doc, at(8, 13)).unwrap(),
+        "```stone\n(parameter) base: int\n```\nwhat it divides by"
+    );
+}
+
+/// Returns the Markdown documentation of the completion item labeled `label`.
+fn completion_documentation(doc: &Document, pos: Position, label: &str) -> String {
+    let item = completion(doc, pos, &MapSources::default())
+        .into_iter()
+        .find(|item| item.label == label)
+        .unwrap_or_else(|| panic!("no completion '{label}'"));
+    match item.documentation {
+        Some(Documentation::MarkupContent(markup)) => markup.value,
+        other => panic!("'{label}' has documentation {other:?}"),
+    }
+}
+
+#[test]
+fn completions_carry_documentation() {
+    let doc = doc(PARAMETERS);
+    let text = completion_documentation(&doc, at(9, 1), "halvings");
+    assert!(text.starts_with("how many times `n` halves"), "{text}");
+    let text = completion_documentation(&doc, at(9, 1), "print");
+    assert!(!text.is_empty());
+    let doc = self::doc(
+        "// about points\nstruct P:\n    // across\n    x: int\np = P(x=1)\np.x\n\"s\".len()\n",
+    );
+    assert_eq!(completion_documentation(&doc, at(6, 3), "x"), "across");
+    let text = completion_documentation(&doc, at(7, 5), "len");
+    assert!(!text.is_empty());
+    assert_eq!(
+        completion_documentation(&doc, at(6, 1), "P"),
+        "about points"
+    );
+}
+
+const GENERIC_CALLS: &str = "\
+fn first[T](xs: list[T]) -> T:
+    ret xs[0]
+fn wrap[U](x: U) -> list[U]:
+    ret [first([x])]
+struct Box[T]:
+    item: T
+impl Box:
+    fn map[R](self, f: fn(T) -> R) -> Box[R]:
+        ret Box(item=f(self.item))
+print(first([1, 2]), wrap(\"a\"))
+b = Box(item=2).map(|n| n > 1)
+print(b)
+";
+
+#[test]
+fn hover_on_a_generic_call_shows_its_types() {
+    let doc = doc(GENERIC_CALLS);
+    assert_eq!(
+        hover_text(&doc, at(10, 7)).unwrap(),
+        "```stone\nfn first[T](xs: list[T]) -> T\n\n// T = int\nfn first(xs: list[int]) -> int\n```"
+    );
+    assert_eq!(
+        hover_text(&doc, at(10, 23)).unwrap(),
+        "```stone\nfn wrap[U](x: U) -> list[U]\n\n// U = str\nfn wrap(x: str) -> list[str]\n```"
+    );
+    let text = hover_text(&doc, at(11, 17)).unwrap();
+    assert!(
+        text.ends_with(
+            "// T = int, R = bool\nfn Box.map(self, f: fn(int) -> bool) -> Box[bool]\n```"
+        ),
+        "{text}"
+    );
+    // a call in generic code has no types to show, nor has the definition
+    assert_eq!(
+        hover_text(&doc, at(4, 11)).unwrap(),
+        "```stone\nfn first[T](xs: list[T]) -> T\n```"
+    );
+    assert_eq!(
+        hover_text(&doc, at(1, 4)).unwrap(),
+        "```stone\nfn first[T](xs: list[T]) -> T\n```"
     );
 }
 
@@ -1728,7 +1880,7 @@ fn hover_shows_a_generic_functions_type_parameters() {
     let doc = doc(GENERIC);
     assert_eq!(
         hover_text(&doc, at(3, 6)).unwrap(),
-        "```stone\nfn first[T](xs: list[T]) -> T\n```"
+        "```stone\nfn first[T](xs: list[T]) -> T\n\n// T = str\nfn first(xs: list[str]) -> str\n```"
     );
     assert_eq!(
         hover_text(&doc, at(1, 10)).unwrap(),
@@ -1751,7 +1903,8 @@ fn hover_shows_a_method_s_own_type_parameters() {
     );
     assert_eq!(
         hover_text(&doc, at(8, 14)).unwrap(),
-        "```stone\nfn Box.map[U](self, f: fn(T) -> U) -> Box[U]\n```"
+        "```stone\nfn Box.map[U](self, f: fn(T) -> U) -> Box[U]\n\n\
+         // T = int, U = bool\nfn Box.map(self, f: fn(int) -> bool) -> Box[bool]\n```"
     );
     assert_eq!(
         hover_text(&doc, at(4, 12)).unwrap(),
@@ -3000,4 +3153,236 @@ fn a_task_hovers_completes_and_leads_to_the_thread_module() {
         .collect();
     assert!(labels.contains(&"spawn".to_string()), "{labels:?}");
     assert!(labels.contains(&"map".to_string()), "{labels:?}");
+}
+
+const HINTED: &str = "\
+fn scale(factor: int, values: list[int]) -> list[int]:
+    out = []
+    for v in values:
+        out.append(v * factor)
+    ret out
+struct P:
+    x: int
+count = 3
+name = \"a\"
+p = P(x=1)
+doubled = scale(count, [1, 2])
+values = [1]
+again = scale(2, values)
+add = |a, b: int| a + b
+print(add(1, 2), name, p, doubled, again, int(\"4\").unwrap_or(0))
+";
+
+/// Returns every inlay hint of `doc` over `lines` (1-based, inclusive) as `line:col label`, with
+/// a 1-based position.
+fn hint_texts(doc: &Document, lines: (u32, u32), options: &HintOptions) -> Vec<String> {
+    let range = Range::new(at(lines.0, 1), at(lines.1 + 1, 1));
+    inlay_hints(doc, range, options)
+        .into_iter()
+        .map(|hint| {
+            let InlayHintLabel::String(label) = hint.label else {
+                panic!("expected a plain label");
+            };
+            format!(
+                "{}:{} {label}",
+                hint.position.line + 1,
+                hint.position.character + 1
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn inlay_hints_show_inferred_types_and_parameter_names() {
+    let doc = doc(HINTED);
+    assert!(diagnostics(&doc).is_empty(), "{:?}", diagnostics(&doc));
+    assert_eq!(
+        hint_texts(&doc, (1, 15), &HintOptions::default()),
+        [
+            "2:8 : list[int]",
+            "3:10 : int",
+            "11:8 : list[int]",
+            "11:17 factor:",
+            "11:24 values:",
+            "12:7 : list[int]",
+            "13:6 : list[int]",
+            "13:15 factor:",
+            "14:4 : fn(int, int) -> int",
+            "14:9 : int",
+            "14:18 -> int",
+        ]
+    );
+}
+
+#[test]
+fn inlay_hints_keep_to_their_range_and_kinds() {
+    let doc = doc(HINTED);
+    assert_eq!(
+        hint_texts(&doc, (11, 11), &HintOptions::default()),
+        ["11:8 : list[int]", "11:17 factor:", "11:24 values:"]
+    );
+    let only_names = HintOptions {
+        variable_types: false,
+        lambda_parameter_types: false,
+        lambda_return_types: false,
+        parameter_names: true,
+    };
+    assert_eq!(
+        hint_texts(&doc, (1, 15), &only_names),
+        ["11:17 factor:", "11:24 values:", "13:15 factor:"]
+    );
+    let only_lambdas = HintOptions {
+        variable_types: false,
+        lambda_parameter_types: true,
+        lambda_return_types: true,
+        parameter_names: false,
+    };
+    assert_eq!(
+        hint_texts(&doc, (1, 15), &only_lambdas),
+        ["14:9 : int", "14:18 -> int"]
+    );
+}
+
+#[test]
+fn inlay_hints_skip_what_is_already_clear() {
+    let doc = doc(
+        "enum Shape:\n    Dot\n    Ring(float)\nfn area(s: Shape) -> float:\n    ret 0.0\nfn twice(f: fn(int) -> int, x: int) -> int:\n    ret f(f(x))\nd = Shape.Dot\nr = Shape.Ring(2.0)\nk = -1\nf = 1.5\nb = true\nx = 2\nprint(area(d), area(r), twice(|n| n + k, x), f, b)\n",
+    );
+    let errors: Vec<_> = diagnostics(&doc)
+        .into_iter()
+        .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    // `d` and `r` are named by their variants, and `x` passes as `x`; a lambda alone in its
+    // place still shows its types
+    assert_eq!(
+        hint_texts(&doc, (1, 14), &HintOptions::default()),
+        [
+            "14:12 s:",
+            "14:21 s:",
+            "14:31 f:",
+            "14:33 : int",
+            "14:34 -> int",
+        ]
+    );
+}
+
+const CALLS: &str = "\
+use math
+// moves a point
+// `dx`: how far across
+struct Point:
+    x: float
+    y: float
+impl Point:
+    // moves it across
+    // `dx`: how far
+    fn shift(self, dx: float) -> Point:
+        ret Point(x=self.x + dx, y=self.y)
+// scales values
+// `factor`: what to multiply by
+// `values`: the values to scale
+fn scale(factor: int, values: list[int]) -> list[int]:
+    ret values * factor
+fn first[T](xs: list[T]) -> T:
+    ret xs[0]
+p = Point(x=1.0, y=2.0)
+xs = [1]
+";
+
+/// Returns the signature help at line `line` of `CALLS` followed by `typed`, at its end, as
+/// the active signature's label, the active parameter's label, and the active signature's
+/// documentation.
+fn help_at(typed: &str) -> Option<(String, String, Option<String>)> {
+    let text = format!("{CALLS}{typed}\n");
+    let doc = doc(&text);
+    let line = text.lines().count() as u32;
+    let col = typed.chars().count() as u32 + 1;
+    let help = signature_help(&doc, at(line, col), &MapSources::default())?;
+    let signature = &help.signatures[help.active_signature.unwrap_or(0) as usize];
+    let parameter = help.active_parameter.or(signature.active_parameter)?;
+    let label = match &signature.parameters.as_ref()?[parameter as usize].label {
+        ParameterLabel::Simple(label) => label.clone(),
+        ParameterLabel::LabelOffsets([a, b]) => {
+            signature.label[*a as usize..*b as usize].to_string()
+        }
+    };
+    let docs = match &signature.documentation {
+        Some(Documentation::MarkupContent(markup)) => Some(markup.value.clone()),
+        Some(Documentation::String(text)) => Some(text.clone()),
+        None => None,
+    };
+    Some((signature.label.clone(), label, docs))
+}
+
+#[test]
+fn signature_help_follows_the_arguments_typed() {
+    let (label, param, docs) = help_at("print(scale(2, ").unwrap();
+    assert_eq!(
+        label,
+        "fn scale(factor: int, values: list[int]) -> list[int]"
+    );
+    assert_eq!(param, "values: list[int]");
+    assert_eq!(docs.as_deref(), Some("scales values"));
+    let (_, param, _) = help_at("ys = scale(").unwrap();
+    assert_eq!(param, "factor: int");
+    // a nested call is the one the cursor is in, and a list's commas are its own
+    let (label, param, _) = help_at("ys = scale(2, first([[1, 2], ").unwrap();
+    assert_eq!(label, "fn first[T](xs: list[T]) -> T");
+    assert_eq!(param, "xs: list[T]");
+    // past the closing parenthesis there is no call
+    assert_eq!(help_at("ys = scale(2, xs) "), None);
+    // text inside a string is the string's, which is `print`'s argument
+    let (label, _, _) = help_at("print(\"scale(2, ").unwrap();
+    assert_eq!(label, "print(values...)");
+}
+
+#[test]
+fn signature_help_knows_methods_constructors_and_builtins() {
+    // a method called on a value has no `self` to fill
+    let (label, param, docs) = help_at("q = p.shift(").unwrap();
+    assert_eq!(label, "fn Point.shift(self, dx: float) -> Point");
+    assert_eq!(param, "dx: float");
+    assert_eq!(docs.as_deref(), Some("moves it across"));
+    // and inside another call, which the line must close to find the value's type
+    let (label, _, _) = help_at("print(p.shift(").unwrap();
+    assert_eq!(label, "fn Point.shift(self, dx: float) -> Point");
+    let (label, param, _) = help_at("q = Point(x=1.0, y=").unwrap();
+    assert_eq!(label, "Point(x: float, y: float)");
+    assert_eq!(param, "y: float");
+    let (label, param, _) = help_at("q = Point(y=2.0, x=").unwrap();
+    assert_eq!(
+        (label.as_str(), param.as_str()),
+        ("Point(x: float, y: float)", "x: float")
+    );
+    let (label, param, _) = help_at("r = math.sqrt(").unwrap();
+    assert!(label.starts_with("math.sqrt("), "{label}");
+    assert!(
+        param.starts_with("x: float") || param.contains("float"),
+        "{param}"
+    );
+    let (label, _, _) = help_at("xs.insert(0, ").unwrap();
+    assert!(label.contains(".insert("), "{label}");
+    let (label, param, docs) = help_at("print(").unwrap();
+    assert!(label.starts_with("print("), "{label}");
+    assert!(param.starts_with("values"), "{param}");
+    assert!(docs.is_some());
+}
+
+#[test]
+fn signature_help_documents_each_parameter() {
+    let text = format!("{CALLS}ys = scale(2, \n");
+    let doc = doc(&text);
+    let line = text.lines().count() as u32;
+    let help = signature_help(&doc, at(line, 15), &MapSources::default()).unwrap();
+    let params = help.signatures[0].parameters.as_ref().unwrap();
+    let docs: Vec<String> = params
+        .iter()
+        .map(|p| match &p.documentation {
+            Some(Documentation::MarkupContent(markup)) => markup.value.clone(),
+            Some(Documentation::String(text)) => text.clone(),
+            None => String::new(),
+        })
+        .collect();
+    assert_eq!(docs, ["what to multiply by", "the values to scale"]);
 }

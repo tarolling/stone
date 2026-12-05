@@ -10,6 +10,24 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions f
 
 ## [Unreleased]
 
+### Added
+
+- Hover shows the `//` comment above every kind of definition: structs, enums, traits, and
+  constants too, besides functions, methods, fields, variants, and variables.
+- A comment line such as ``// `n`: the number to halve`` documents a function's parameter: the
+  function's hover lists its parameters, and the parameter's hover shows its line.
+- Completion items show their documentation, for the program's own definitions and for builtins.
+- Hovering a call of a generic function or method shows the types it is called with, as
+  `// T = int` and `fn first(xs: list[int]) -> int` under `fn first[T](xs: list[T]) -> T`.
+- Inlay hints show the types stone infers: a variable's where it is first assigned (unless the
+  value shows it), a lambda's parameters' and what it returns, and the name of the parameter
+  each argument of a call goes to. The settings `stone.inlayHints.variableTypes`,
+  `lambdaParameterTypes`, `lambdaReturnTypes`, and `parameterNames` turn each kind off.
+- Signature help shows the signature of the function, method, struct, or builtin a call being
+  typed calls, with the parameter at the cursor and its documentation.
+- The MCP tool `stone_types` writes the types stone infers into a file's lines, as inlay hints
+  show them.
+
 ## [0.4.5] - 2026-11-13
 
 ### Added

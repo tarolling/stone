@@ -29,6 +29,12 @@ impl Session {
 
     /// Starts a server like [`Session::start`], for a client with these capabilities.
     fn start_with(capabilities: Value) -> (Session, Value) {
+        Session::start_with_options(capabilities, Value::Null)
+    }
+
+    /// Starts a server like [`Session::start_with`], passing `options` as the initialization
+    /// options, which carry the extension's settings.
+    fn start_with_options(capabilities: Value, options: Value) -> (Session, Value) {
         let (server, client) = Connection::memory();
         let handle = std::thread::spawn(move || stone_lsp::run(server).unwrap());
         let mut session = Session {
@@ -36,7 +42,10 @@ impl Session {
             server: Some(handle),
             next_id: 0,
         };
-        let result = session.request("initialize", json!({ "capabilities": capabilities }));
+        let result = session.request(
+            "initialize",
+            json!({ "capabilities": capabilities, "initializationOptions": options }),
+        );
         session.notify("initialized", json!({}));
         (session, result["capabilities"].clone())
     }
@@ -464,4 +473,61 @@ fn watches_manifests_and_publishes_their_errors() {
     assert_eq!(rest, expected);
     session.shut_down();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Returns the labels of the inlay hints of the whole open document.
+fn hint_labels(session: &mut Session) -> Vec<String> {
+    let range =
+        json!({ "start": { "line": 0, "character": 0 }, "end": { "line": 99, "character": 0 } });
+    let hints = session.request(
+        "textDocument/inlayHint",
+        json!({ "textDocument": { "uri": URI }, "range": range }),
+    );
+    hints
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hint| hint["label"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn shows_the_inlay_hints_its_settings_ask_for() {
+    let capabilities = json!({ "workspace": { "inlayHint": { "refreshSupport": true } } });
+    let options = json!({ "inlayHints": { "parameterNames": false } });
+    let (mut session, capabilities) = Session::start_with_options(capabilities, options);
+    assert_eq!(capabilities["inlayHintProvider"], json!(true));
+    session.open("fn f(n: int) -> int:\n    ret n\nxs = []\nxs.append(f(1))\n");
+    session.diagnostics();
+    assert_eq!(hint_labels(&mut session), [": list[int]"]);
+
+    // a change of settings asks the editor to ask for hints again
+    let settings = json!({ "settings": { "stone": { "inlayHints": {
+        "variableTypes": false, "parameterNames": true
+    } } } });
+    session.notify("workspace/didChangeConfiguration", settings);
+    match session.receive() {
+        Message::Request(request) => assert_eq!(request.method, "workspace/inlayHint/refresh"),
+        other => panic!("expected a refresh, got {other:?}"),
+    }
+    assert_eq!(hint_labels(&mut session), ["n:"]);
+    session.shut_down();
+}
+
+#[test]
+fn helps_with_the_call_being_typed() {
+    let (mut session, capabilities) = Session::start(None);
+    assert_eq!(
+        capabilities["signatureHelpProvider"]["triggerCharacters"],
+        json!(["(", ","])
+    );
+    session.open("fn add(a: int, b: int) -> int:\n    ret a + b\nx = add(1, \n");
+    session.diagnostics();
+    let help = session.request("textDocument/signatureHelp", position(2, 11));
+    assert_eq!(
+        help["signatures"][0]["label"],
+        "fn add(a: int, b: int) -> int"
+    );
+    assert_eq!(help["activeParameter"], 1);
+    session.shut_down();
 }

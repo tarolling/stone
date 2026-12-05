@@ -817,8 +817,9 @@ stone writes, holds each package's hash and belongs in version control.
 
 ## Style
 
-Indent with four spaces. Write comment lines directly above a function to document it (editors
-show them on hover). Name things in `snake_case` and types in `PascalCase`. Keep `use` lines at
+Indent with four spaces. Write comment lines directly above a function, type, or constant to
+document it (editors show them on hover and in completion), and document a parameter with a line
+such as ``// `n`: the number to halve``. Name things in `snake_case` and types in `PascalCase`. Keep `use` lines at
 the top of the file.
 
 ## Where to look next

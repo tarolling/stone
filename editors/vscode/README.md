@@ -4,14 +4,17 @@ Language support for stone `.stn` files, backed by the `stone-lsp` language serv
 
 - syntax highlighting, comment toggling, bracket matching, and indentation after a line ending in `:`
 - errors as you type, from the same checker `stone check` uses
-- hover to see signatures and inferred types, such as `fn add(a: int, b: int) -> int`
+- hover to see signatures, documentation, and inferred types, such as `fn add(a: int, b: int) -> int`
+- inlay hints of the types stone infers and the parameters arguments go to, each kind turned on
+  or off by a `stone.inlayHints` setting
+- signature help while typing a call
 - go to definition, find references, and rename. Going to the definition of a builtin like `print`
   opens a generated `builtins.stn` that documents the builtins
 - an outline of functions and variables, and completion of names, builtins, and keywords
 - formatting, with the same layout `stone fmt` writes
 - tools for coding agents: on VS Code 1.101 and later the extension offers `stone-lsp --mcp` as
   an MCP server, so Copilot's agent mode can check files, run snippets, look up builtins, hover,
-  find definitions and references, and rename
+  see inferred types, find definitions and references, and rename
 
 ## Install
 

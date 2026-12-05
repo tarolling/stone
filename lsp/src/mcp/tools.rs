@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use lsp_types::{DocumentSymbol, HoverContents, Location, Position, SymbolKind, Uri};
+use lsp_types::{
+    DocumentSymbol, HoverContents, InlayHintLabel, Location, Position, Range, SymbolKind, Uri,
+};
 use serde_json::{Value, json};
 use stone::diagnostic::{Diagnostic, Diagnostics, Severity, distance};
 use stone::interpreter::{Exit, Limits};
@@ -172,7 +174,7 @@ fn no_schema() -> Value {
     json!({ "type": "object", "properties": {} })
 }
 
-static TOOLS: [Tool; 10] = [
+static TOOLS: [Tool; 11] = [
     Tool {
         name: "stone_guide",
         title: "stone language guide",
@@ -253,6 +255,18 @@ static TOOLS: [Tool; 10] = [
         run: symbols,
     },
     Tool {
+        name: "stone_types",
+        title: "Show stone's inferred types",
+        description: "Writes the types stone infers into a .stn file's lines, as an editor's \
+                      inlay hints show them: each variable's type where it is first assigned, \
+                      the types of a lambda's parameters and what it returns, and the parameter \
+                      each argument of a call goes to. Lists only the lines with something to \
+                      show, as file:line: <line>.",
+        schema: types_schema,
+        read_only: true,
+        run: types,
+    },
+    Tool {
         name: "stone_rename",
         title: "Rename a stone symbol",
         description: "Renames the symbol at a position everywhere its program uses it, writing \
@@ -273,6 +287,28 @@ static TOOLS: [Tool; 10] = [
         run: docs,
     },
 ];
+
+fn types_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "description": "The .stn file, absolute or relative to the server's working \
+                                directory.",
+            },
+            "start_line": {
+                "type": "integer",
+                "description": "The first line to show, counted from 1 (the default).",
+            },
+            "end_line": {
+                "type": "integer",
+                "description": "The last line to show (the default is the file's last).",
+            },
+        },
+        "required": ["path"],
+    })
+}
 
 fn file_schema() -> Value {
     json!({
@@ -795,6 +831,58 @@ fn symbols(args: &Args, context: &Context) -> Result<String, String> {
     let mut text = String::new();
     write_outline(&mut text, &doc, &outline, 0);
     Ok(text.trim_end().to_string())
+}
+
+fn types(args: &Args, context: &Context) -> Result<String, String> {
+    let written = args.str("path")?;
+    let path = absolute(context, written)?;
+    let doc = Document::in_program(&path, &FsSources, Encoding::Utf8)
+        .ok_or_else(|| format!("cannot read '{written}'"))?;
+    let lines: Vec<&str> = doc.text.lines().collect();
+    let first = args.optional_count("start_line")?.unwrap_or(1).max(1);
+    let last = args.optional_count("end_line")?.unwrap_or(lines.len());
+    let range = Range::new(
+        Position::new(first as u32 - 1, 0),
+        Position::new(last as u32, 0),
+    );
+    let hints = features::inlay_hints(&doc, range, &features::HintOptions::default());
+    // each line's hints, from the last so earlier positions stay where they are
+    let mut shown: Vec<(usize, String)> = vec![];
+    for hint in hints.iter().rev() {
+        let line = hint.position.line as usize;
+        let Some(text) = lines.get(line) else {
+            continue;
+        };
+        if shown.last().is_none_or(|(l, _)| *l != line) {
+            shown.push((line, text.to_string()));
+        }
+        let InlayHintLabel::String(label) = &hint.label else {
+            continue;
+        };
+        let mut label = label.clone();
+        if hint.padding_left == Some(true) {
+            label.insert(0, ' ');
+        }
+        if hint.padding_right == Some(true) {
+            label.push(' ');
+        }
+        let text = &mut shown.last_mut().expect("pushed above").1;
+        // positions are in UTF-8 bytes, as the document was analyzed
+        let at = (hint.position.character as usize).min(text.len());
+        text.insert_str(at, &label);
+    }
+    if shown.is_empty() {
+        return Ok(format!(
+            "no inferred types or parameter names to show in lines {first} to {last}"
+        ));
+    }
+    let file = shown_path(context, &path);
+    let shown: Vec<String> = shown
+        .into_iter()
+        .rev()
+        .map(|(line, text)| format!("{file}:{}: {}", line + 1, text.trim()))
+        .collect();
+    Ok(shown.join("\n"))
 }
 
 /// Writes each symbol as its declaration and line, its members indented below it, leaving out a

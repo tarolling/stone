@@ -79,8 +79,11 @@ while true: break
 
 Indent with spaces or tabs, as long as each block is consistent. Comments start with `//` outside
 a string and run to the end of the line, and blank and comment-only lines may sit at any
-indentation. Comment lines directly above a function or variable definition document it, and
-editors show them when you hover over its name. Comment lines at the very top of a module's file,
+indentation. Comment lines directly above a definition (a function, method, struct, field, enum,
+variant, trait, constant, or variable) document it, and editors show them when you hover over its
+name or complete it. A comment line that starts with a parameter's name in backticks and a colon,
+as in ``// `n`: the number to halve``, documents that parameter, and indented lines after it go
+on with it. Comment lines at the very top of a module's file,
 followed by a blank line, document the module, and editors show them when you hover over the
 module's name in a `use` or before a `.`.
 

@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use lsp_types::{
     CodeAction, CodeActionKind, CodeActionOrCommand, CodeDescription, CompletionItem,
     CompletionItemKind, Diagnostic, DiagnosticRelatedInformation, DiagnosticSeverity,
-    DiagnosticTag, DocumentSymbol, Hover, HoverContents, Location, MarkupContent, MarkupKind,
-    NumberOrString, Position, PrepareRenameResponse, Range, SymbolKind, TextEdit, Uri,
+    DiagnosticTag, DocumentSymbol, Documentation, Hover, HoverContents, Location, MarkupContent,
+    MarkupKind, NumberOrString, Position, PrepareRenameResponse, Range, SymbolKind, TextEdit, Uri,
     WorkspaceEdit,
 };
 use stone::ast::{is_lambda, is_test};
@@ -36,6 +36,11 @@ use stone::token::{RESERVED_KEYWORDS, Token, TokenType};
 
 use crate::line_index::{Encoding, LineIndex};
 use crate::uri::file_uri;
+
+mod hints;
+mod signature;
+pub use hints::{HintOptions, inlay_hints};
+pub use signature::signature_help;
 
 #[cfg(test)]
 mod tests;
@@ -585,6 +590,21 @@ fn function_signature(
     params: &[Type],
     ret: &Type,
 ) -> String {
+    let file = analysis.functions.get(function).map(|extent| extent.file);
+    let type_params = type_params_of(analysis, function, file);
+    signature_text(analysis, function, shown, params, ret, &type_params)
+}
+
+/// Writes the signature of `function`, named `shown`, with the parameter types `params`, the
+/// return type `ret`, and `type_params` (such as `[T]`, or nothing) after its name.
+fn signature_text(
+    analysis: &Analysis,
+    function: &str,
+    shown: &str,
+    params: &[Type],
+    ret: &Type,
+    type_params: &str,
+) -> String {
     let names = analysis
         .symbols
         .iter()
@@ -601,8 +621,6 @@ fn function_signature(
         Type::Unit => String::new(),
         ret => format!(" -> {ret}"),
     };
-    let file = analysis.functions.get(function).map(|extent| extent.file);
-    let type_params = type_params_of(analysis, function, file);
     format!("fn {shown}{type_params}({}){returns}", params.join(", "))
 }
 
@@ -728,28 +746,121 @@ fn variant_signature(analysis: &Analysis, variant: &Symbol) -> String {
     }
 }
 
-/// Returns the `//` comment lines directly above a function's or variable's definition, without
-/// their `//` and the space after it, as Markdown for hover.
+/// The documentation a `//` comment directly above a definition gives: its text, and an entry for
+/// each parameter it documents with a line that starts with the parameter's name in backticks and
+/// a colon.
 ///
-/// For example, for `f` in `"// adds one\n// to n\nfn f(n):\n    ret n + 1\n"` this returns
+/// For example, `// halves n\n// `n`: the number to halve` documents a function with the summary
+/// `halves n` and the parameter `n` as `the number to halve`. A parameter's entry goes on through
+/// the indented lines after it.
+#[derive(Debug, Default, PartialEq)]
+struct Docs {
+    summary: String,
+    params: Vec<(String, String)>,
+}
+
+impl Docs {
+    /// Reads the comment lines `lines`, without their `//` and the space after it.
+    fn parse(lines: &[&str]) -> Self {
+        let mut summary: Vec<&str> = vec![];
+        let mut params: Vec<(String, String)> = vec![];
+        // whether the line before belongs to a parameter's entry, which an indented line continues
+        let mut in_param = false;
+        for line in lines {
+            if let Some((name, text)) = parameter_line(line) {
+                params.push((name.to_string(), text.trim().to_string()));
+                in_param = true;
+            } else if in_param && line.starts_with(char::is_whitespace) && !line.trim().is_empty() {
+                let entry = &mut params.last_mut().expect("an entry is open").1;
+                if !entry.is_empty() {
+                    entry.push(' ');
+                }
+                entry.push_str(line.trim());
+            } else {
+                in_param = false;
+                summary.push(line);
+            }
+        }
+        // blank lines around the summary, left where parameter lines were, mean nothing
+        while summary.first().is_some_and(|line| line.is_empty()) {
+            summary.remove(0);
+        }
+        while summary.last().is_some_and(|line| line.is_empty()) {
+            summary.pop();
+        }
+        summary.dedup_by(|a, b| a.is_empty() && b.is_empty());
+        Docs {
+            summary: summary.join("\n"),
+            params,
+        }
+    }
+
+    /// Writes the documentation as Markdown: the summary, then a list of the parameters.
+    ///
+    /// For example, `halves n` with `n` documented as `the number` writes
+    /// `"halves n\n\n**Parameters**\n\n- `n`: the number"`.
+    fn markdown(&self) -> String {
+        let mut text = self.summary.clone();
+        if !self.params.is_empty() {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str("**Parameters**\n");
+            for (name, entry) in &self.params {
+                text.push_str(&format!("\n- `{name}`: {entry}"));
+            }
+        }
+        text
+    }
+
+    /// Returns the entry of the parameter `name`, if the comment documents it.
+    fn param(&self, name: &str) -> Option<&str> {
+        let (_, entry) = self.params.iter().find(|(param, _)| param == name)?;
+        Some(entry)
+    }
+}
+
+/// Splits a comment line that documents a parameter, such as `` `n`: the number``, into the
+/// parameter's name and the rest of the line, or returns `None` for any other line.
+fn parameter_line(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix('`')?;
+    let (name, text) = rest.split_once("`:")?;
+    is_name(name).then_some((name, text))
+}
+
+/// Returns the documentation of a definition from the `//` comment lines directly above it.
+///
+/// For example, for `f` in `"// adds one\n// to n\nfn f(n):\n    ret n + 1\n"` the summary is
 /// `"adds one\nto n"`. A line that is only `//` becomes a paragraph break. A blank line between
-/// the comment and the definition detaches it, parameters are never documented, and neither is a
-/// definition that does not start its line, such as `i` in `for i in range(3):`.
-fn doc_comment(text: &str, symbol: &Symbol) -> Option<String> {
+/// the comment and the definition detaches it. A function, method, struct, enum, trait,
+/// constant, field, variant, or variable is documented, but neither a parameter, whose function's
+/// comment documents it (see [`parameter_docs`]), nor a definition that does not start its line,
+/// such as `i` in `for i in range(3):`.
+fn docs(text: &str, symbol: &Symbol) -> Option<Docs> {
     if symbol.kind == StoneSymbolKind::Parameter {
         return None;
     }
-    let lines: Vec<&str> = text.lines().collect();
     let line = symbol.span.start.line - 1;
-    let before: String = lines
-        .get(line)?
+    let before: String = text
+        .lines()
+        .nth(line)?
         .chars()
         .take(symbol.span.start.col - 1)
         .collect();
-    if !matches!(before.trim(), "" | "fn" | "pub fn") {
+    let keyword = before.trim();
+    let keyword = keyword.strip_prefix("pub ").unwrap_or(keyword).trim_start();
+    if !matches!(keyword, "" | "fn" | "struct" | "enum" | "trait" | "const") {
         return None;
     }
-    let comment: Vec<&str> = lines[..line]
+    comment_above(text, line)
+}
+
+/// Returns the documentation the `//` comment lines right above line `line` (counted from 0) of
+/// `text` give, or `None` if there are none.
+fn comment_above(text: &str, line: usize) -> Option<Docs> {
+    let lines: Vec<&str> = text.lines().collect();
+    let comment: Vec<&str> = lines
+        .get(..line)?
         .iter()
         .rev()
         .map_while(|line| line.trim_start().strip_prefix("//"))
@@ -759,7 +870,66 @@ fn doc_comment(text: &str, symbol: &Symbol) -> Option<String> {
         return None;
     }
     let lines: Vec<&str> = comment.into_iter().rev().collect();
-    Some(lines.join("\n"))
+    Some(Docs::parse(&lines))
+}
+
+/// Returns what the comment above a parameter's function says about it, from a line such as
+/// `` // `n`: the number to halve``.
+fn parameter_docs(doc: &Document, symbol: &Symbol) -> Option<String> {
+    let function = symbol.scope.as_deref()?;
+    if is_lambda(function) {
+        return None;
+    }
+    let span = doc.analysis.functions.get(function)?;
+    let text = &doc.sources.file(span.file).source;
+    let docs = comment_above(text, span.start.line - 1)?;
+    docs.param(&symbol.name).map(str::to_string)
+}
+
+/// Returns the documentation of `symbol` as Markdown, from the comment above its definition or,
+/// for a parameter, its function's.
+fn symbol_docs(doc: &Document, symbol: &Symbol) -> Option<String> {
+    if symbol.kind == StoneSymbolKind::Parameter {
+        return parameter_docs(doc, symbol);
+    }
+    let text = &doc.sources.file(symbol.span.file).source;
+    let docs = docs(text, symbol)?;
+    Some(docs.markdown()).filter(|text| !text.is_empty())
+}
+
+/// Returns the documentation of what a `use` binds: a module's comment at the top of its file, a
+/// builtin module's description, or the comment above a function, constant, or type.
+fn import_docs(doc: &Document, target: &Target) -> Option<String> {
+    let symbol = |name: &str, kinds: &[StoneSymbolKind]| {
+        let symbol = doc
+            .analysis
+            .symbols
+            .iter()
+            .find(|s| s.scope.is_none() && s.name == name && kinds.contains(&s.kind))?;
+        symbol_docs(doc, symbol)
+    };
+    match target {
+        Target::Module(file) => module_comment(&doc.sources.file(*file).source),
+        Target::BuiltinModule(module) => {
+            stone::stdlib::module(module).map(|module| module.doc.to_string())
+        }
+        Target::Function(name) => symbol(
+            name,
+            &[StoneSymbolKind::Function, StoneSymbolKind::Constant],
+        )
+        .or_else(|| builtin_doc(name).map(|doc| doc.description.to_string())),
+        Target::Struct(name) => symbol(name, &[StoneSymbolKind::Struct]),
+        Target::Enum(name) => symbol(name, &[StoneSymbolKind::Enum]),
+        Target::Trait(name) => symbol(name, &[StoneSymbolKind::Trait]),
+    }
+}
+
+/// Wraps Markdown as a completion item's documentation.
+fn documentation(text: impl Into<String>) -> Documentation {
+    Documentation::MarkupContent(MarkupContent {
+        kind: MarkupKind::Markdown,
+        value: text.into(),
+    })
 }
 
 /// Returns the `//` comment lines at the very top of a module's file, without their `//` and the
@@ -767,7 +937,7 @@ fn doc_comment(text: &str, symbol: &Symbol) -> Option<String> {
 ///
 /// For example, for `"// summary statistics\n\npub fn mean(xs):\n..."` this returns
 /// `"summary statistics"`. A comment directly above a definition documents that definition
-/// instead (see [`doc_comment`]), so only one followed by a blank line or the end of the file
+/// instead (see [`docs`]), so only one followed by a blank line or the end of the file
 /// counts.
 fn module_comment(text: &str) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
@@ -956,7 +1126,7 @@ fn markdown(code: &str, text: Option<&str>) -> HoverContents {
 }
 
 /// Describes what is at `position`: a symbol's declaration with the comment above its definition
-/// (see [`doc_comment`]), a builtin's documentation, or the type of the innermost expression there.
+/// (see [`docs`]), a builtin's documentation, or the type of the innermost expression there.
 pub fn hover(doc: &Document, position: Position) -> Option<Hover> {
     let mut hover = hover_at(doc, position)?;
     if let HoverContents::Markup(markup) = &mut hover.contents {
@@ -973,8 +1143,7 @@ fn hover_at(doc: &Document, position: Position) -> Option<Hover> {
     }
     if let Some((symbol, span)) = doc.symbol_at(position) {
         let symbol = &doc.analysis.symbols[symbol];
-        let text = &doc.sources.file(symbol.span.file).source;
-        let comment = doc_comment(text, symbol);
+        let comment = symbol_docs(doc, symbol);
         let mut code = signature(&doc.analysis, symbol);
         // a function shows the asserts it starts with, its preconditions, as written
         let function = match symbol.kind {
@@ -985,6 +1154,11 @@ fn hover_at(doc: &Document, position: Position) -> Option<Hover> {
             ),
             _ => None,
         };
+        // a call of a generic function shows the types it was called with
+        let concrete = function
+            .as_deref()
+            .filter(|_| span != symbol.span)
+            .and_then(|f| concrete_signature(doc, symbol, f, span));
         let tests = function
             .as_ref()
             .and_then(|f| doc.analysis.preconditions.get(f));
@@ -1007,6 +1181,9 @@ fn hover_at(doc: &Document, position: Position) -> Option<Hover> {
                     false => code.push_str(&format!("\n    assert {text}")),
                 }
             }
+        }
+        if let Some(concrete) = concrete {
+            code.push_str(&format!("\n\n{concrete}"));
         }
         return Some(Hover {
             contents: markdown(&code, comment.as_deref()),
@@ -1046,6 +1223,55 @@ fn hover_at(doc: &Document, position: Position) -> Option<Hover> {
         });
     }
     expression_hover(doc, pos)
+}
+
+/// Describes the call of the generic function `function`, whose symbol is `symbol`, named at
+/// `name`, with the types it was called with: a comment giving each type parameter's type, then
+/// the signature with them filled in, such as `// T = int` and `fn first(xs: list[int]) -> int`.
+/// Returns `None` if `function` is not generic, or the call is in generic code and still has
+/// type parameters.
+fn concrete_signature(
+    doc: &Document,
+    symbol: &Symbol,
+    function: &str,
+    name: Span,
+) -> Option<String> {
+    let names = doc.analysis.type_params.get(function)?;
+    let (_, instance) = doc
+        .analysis
+        .instances
+        .iter()
+        .filter(|(span, instance)| {
+            span.file == name.file && span.contains(name.start) && instance.function == function
+        })
+        .min_by_key(|(span, _)| (std::cmp::Reverse(span.start), span.end))?;
+    if instance.args.len() != names.len() || instance.args.iter().any(Type::has_params) {
+        return None;
+    }
+    let substitution: HashMap<String, Type> = names
+        .iter()
+        .cloned()
+        .zip(instance.args.iter().cloned())
+        .collect();
+    let Type::Function { params, ret } = &symbol.ty else {
+        return None;
+    };
+    let params: Vec<Type> = params.iter().map(|p| p.substitute(&substitution)).collect();
+    let ret = ret.substitute(&substitution);
+    let shown = match symbol.kind {
+        StoneSymbolKind::Method => {
+            let owner = symbol.scope.as_deref().unwrap_or_default();
+            format!("{}.{}", struct_display(owner), symbol.name)
+        }
+        _ => symbol.name.clone(),
+    };
+    let types: Vec<String> = names
+        .iter()
+        .zip(&instance.args)
+        .map(|(name, ty)| format!("{name} = {ty}"))
+        .collect();
+    let signature = signature_text(&doc.analysis, function, &shown, &params, &ret, "");
+    Some(format!("// {}\n{signature}", types.join(", ")))
 }
 
 /// Shows the type of the innermost expression at `pos`, if `pos` is on its text rather than the
@@ -1655,6 +1881,7 @@ fn completion_at(doc: &Document, position: Position, sources: &dyn Sources) -> V
                     label: method.name.clone(),
                     kind: Some(CompletionItemKind::FUNCTION),
                     detail: Some(signature(&doc.analysis, method)),
+                    documentation: symbol_docs(doc, method).map(documentation),
                     ..CompletionItem::default()
                 })
                 .collect();
@@ -1676,6 +1903,7 @@ fn completion_at(doc: &Document, position: Position, sources: &dyn Sources) -> V
                     label: variant.name.clone(),
                     kind: Some(CompletionItemKind::ENUM_MEMBER),
                     detail: Some(signature(&doc.analysis, variant)),
+                    documentation: symbol_docs(doc, variant).map(documentation),
                     ..CompletionItem::default()
                 })
                 .collect();
@@ -1720,6 +1948,7 @@ fn completion_at(doc: &Document, position: Position, sources: &dyn Sources) -> V
                 _ => CompletionItemKind::VARIABLE,
             }),
             detail: Some(signature(&doc.analysis, symbol)),
+            documentation: symbol_docs(doc, symbol).map(documentation),
             ..CompletionItem::default()
         });
     }
@@ -1746,6 +1975,7 @@ fn completion_at(doc: &Document, position: Position, sources: &dyn Sources) -> V
             label: import.name.clone(),
             kind: Some(kind),
             detail,
+            documentation: import_docs(doc, &import.target).map(documentation),
             ..CompletionItem::default()
         });
     }
@@ -1754,6 +1984,7 @@ fn completion_at(doc: &Document, position: Position, sources: &dyn Sources) -> V
             label: builtin.to_string(),
             kind: Some(CompletionItemKind::FUNCTION),
             detail: builtin_doc(builtin).map(|doc| doc.signature.to_string()),
+            documentation: builtin_doc(builtin).map(|doc| documentation(doc.description)),
             ..CompletionItem::default()
         });
     }
@@ -1792,6 +2023,7 @@ fn member_completion(doc: &Document, pos: Pos, held: Option<&Type>) -> Vec<Compl
         label: method.name.clone(),
         kind: Some(CompletionItemKind::METHOD),
         detail: Some(signature(&doc.analysis, method)),
+        documentation: symbol_docs(doc, method).map(documentation),
         ..CompletionItem::default()
     };
     let mut items: Vec<CompletionItem> = match held {
@@ -1811,6 +2043,7 @@ fn member_completion(doc: &Document, pos: Pos, held: Option<&Type>) -> Vec<Compl
                 label: field.name.clone(),
                 kind: Some(CompletionItemKind::FIELD),
                 detail: Some(signature(&doc.analysis, field)),
+                documentation: symbol_docs(doc, field).map(documentation),
                 ..CompletionItem::default()
             });
             let mut own: Vec<&Symbol> = struct_methods(&doc.analysis, name)
@@ -1856,6 +2089,7 @@ fn builtin_method(method: &str) -> CompletionItem {
         label: method.to_string(),
         kind: Some(CompletionItemKind::METHOD),
         detail: method_doc(method).map(|doc| doc.signature.to_string()),
+        documentation: method_doc(method).map(|doc| documentation(doc.description)),
         ..CompletionItem::default()
     }
 }
@@ -1867,8 +2101,20 @@ fn builtin_method(method: &str) -> CompletionItem {
 /// with the line as it would be without the `.` and the member, and also with a `}` in their
 /// place, which ends a string's value left open, as in `print("{xs[0].")`.
 fn receiver_type(doc: &Document, dot: Pos, end: Pos, sources: &dyn Sources) -> Option<Type> {
+    receiver_type_with(doc, dot, end, sources, &[String::new(), "}".to_string()])
+}
+
+/// Does the work of [`receiver_type`], trying each of `closings` in place of the `.` and the
+/// member, such as `)` to close a call the receiver is an argument of.
+fn receiver_type_with(
+    doc: &Document,
+    dot: Pos,
+    end: Pos,
+    sources: &dyn Sources,
+    closings: &[String],
+) -> Option<Type> {
     let path = doc.sources.file(doc.file).path.clone();
-    for closing in ["", "}"] {
+    for closing in closings {
         let mut text = String::new();
         for (i, line) in doc.text.split_inclusive('\n').enumerate() {
             if i + 1 != dot.line {
@@ -2072,23 +2318,26 @@ fn starts_with_keyword(line: &str, keyword: &str) -> bool {
 fn type_completion(doc: &Document, pos: Pos, slot: Slot) -> Vec<CompletionItem> {
     let analysis = &doc.analysis;
     let mut items: Vec<CompletionItem> = vec![];
-    let mut offer = |label: &str, kind: CompletionItemKind, detail: String| {
-        if !items.iter().any(|item| item.label == label) {
-            items.push(CompletionItem {
-                label: label.to_string(),
-                kind: Some(kind),
-                detail: Some(detail),
-                ..CompletionItem::default()
-            });
-        }
-    };
+    let mut offer =
+        |label: &str, kind: CompletionItemKind, detail: String, docs: Option<String>| {
+            if !items.iter().any(|item| item.label == label) {
+                items.push(CompletionItem {
+                    label: label.to_string(),
+                    kind: Some(kind),
+                    detail: Some(detail),
+                    documentation: docs.map(documentation),
+                    ..CompletionItem::default()
+                });
+            }
+        };
     if slot == Slot::Type {
         for ty in &TYPE_DOCS {
             let kind = match ty.name {
                 "fn" => CompletionItemKind::KEYWORD,
                 _ => CompletionItemKind::STRUCT,
             };
-            offer(ty.name, kind, ty.signature.to_string());
+            let docs = Some(ty.description.to_string());
+            offer(ty.name, kind, ty.signature.to_string(), docs);
         }
         // the function's own, and those of the struct or trait its block is for
         let function = analysis
@@ -2110,6 +2359,7 @@ fn type_completion(doc: &Document, pos: Pos, slot: Slot) -> Vec<CompletionItem> 
                 &param.name,
                 CompletionItemKind::TYPE_PARAMETER,
                 signature(analysis, param),
+                None,
             );
         }
         let blocks = headers(doc, pos.line);
@@ -2121,6 +2371,7 @@ fn type_completion(doc: &Document, pos: Pos, slot: Slot) -> Vec<CompletionItem> 
                 "Self",
                 CompletionItemKind::TYPE_PARAMETER,
                 "(type parameter) Self".to_string(),
+                None,
             );
         }
     }
@@ -2147,7 +2398,12 @@ fn type_completion(doc: &Document, pos: Pos, slot: Slot) -> Vec<CompletionItem> 
         // only the first line, without the fields, variants, or methods
         let shown = signature(analysis, symbol);
         let detail = shown.lines().next().unwrap_or_default().to_string();
-        offer(doc.local_name(symbol), kind, detail);
+        offer(
+            doc.local_name(symbol),
+            kind,
+            detail,
+            symbol_docs(doc, symbol),
+        );
     }
     for import in doc.imports.iter().filter(|i| i.span.file == doc.file) {
         let (kind, detail) = match (&import.target, slot) {
@@ -2158,7 +2414,7 @@ fn type_completion(doc: &Document, pos: Pos, slot: Slot) -> Vec<CompletionItem> 
             (Target::Trait(name), _) => (CompletionItemKind::INTERFACE, format!("trait {name}")),
             _ => continue,
         };
-        offer(&import.name, kind, detail);
+        offer(&import.name, kind, detail, import_docs(doc, &import.target));
     }
     items
 }
@@ -2178,6 +2434,7 @@ fn ord_methods(items: &[CompletionItem]) -> Vec<CompletionItem> {
             label: method.to_string(),
             kind: Some(CompletionItemKind::METHOD),
             detail: method_doc(method).map(|doc| doc.signature.to_string()),
+            documentation: method_doc(method).map(|doc| documentation(doc.description)),
             ..CompletionItem::default()
         })
         .collect()
@@ -2274,6 +2531,7 @@ fn module_functions(doc: &Document, file: FileId) -> Vec<CompletionItem> {
                 _ => CompletionItemKind::FUNCTION,
             }),
             detail: Some(signature(&doc.analysis, symbol)),
+            documentation: symbol_docs(doc, symbol).map(documentation),
             ..CompletionItem::default()
         })
         .collect()
@@ -2303,6 +2561,7 @@ fn builtin_module_functions(module: &str) -> Vec<CompletionItem> {
                 label: name.to_string(),
                 kind: Some(builtin_kind(doc.name)),
                 detail: Some(doc.signature.to_string()),
+                documentation: Some(documentation(doc.description)),
                 ..CompletionItem::default()
             })
         })

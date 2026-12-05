@@ -129,6 +129,7 @@ fn tools_list_names_every_tool_with_a_schema() {
             "stone_definition",
             "stone_references",
             "stone_symbols",
+            "stone_types",
             "stone_rename",
             "stone_docs",
         ]
@@ -445,4 +446,37 @@ fn guide_is_the_agent_guide() {
     let dir = project("guide", &[]);
     let text = ok(&dir, "stone_guide", json!({}));
     assert_eq!(text, include_str!("../../../docs/agents/stone.md"));
+}
+
+#[test]
+fn types_writes_what_is_inferred_into_the_lines() {
+    let dir = project(
+        "types",
+        &[(
+            "main.stn",
+            "fn scale(factor: int, n: int) -> int:\n    ret factor * n\nxs = []\nxs.append(scale(2, 3))\nys = xs.map(|x| x > 1)\nprint(ys)\n",
+        )],
+    );
+    let text = ok(&dir, "stone_types", json!({ "path": "main.stn" }));
+    assert_eq!(
+        text,
+        "main.stn:3: xs: list[int] = []\n\
+         main.stn:4: xs.append(scale(factor: 2, n: 3))\n\
+         main.stn:5: ys: list[bool] = xs.map(|x: int| -> bool x > 1)"
+    );
+    let text = ok(
+        &dir,
+        "stone_types",
+        json!({ "path": "main.stn", "start_line": 4, "end_line": 4 }),
+    );
+    assert_eq!(text, "main.stn:4: xs.append(scale(factor: 2, n: 3))");
+    let text = ok(
+        &dir,
+        "stone_types",
+        json!({ "path": "main.stn", "start_line": 1, "end_line": 2 }),
+    );
+    assert_eq!(
+        text,
+        "no inferred types or parameter names to show in lines 1 to 2"
+    );
 }

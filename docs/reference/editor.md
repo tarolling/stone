@@ -12,13 +12,29 @@ serves coding agents instead (see [Coding agents](#coding-agents-mcp)).
   Unused variables, parameters, functions, methods, types, and imports get a warning and are
   shown faded, as `stone check` reports them.
 - **Hover** shows a variable's or expression's inferred type, a function's signature such as
-  `fn add(a: int, b: int) -> int`, or a builtin's documentation. A function or variable also
-  shows the `//` comment lines directly above its definition.
+  `fn add(a: int, b: int) -> int`, or a builtin's documentation. Hovering a call of a generic
+  function also shows the types it is called with, as `// T = int` and
+  `fn first(xs: list[int]) -> int`. A definition also shows the
+  `//` comment lines directly above it, with the parameters its comment documents (lines such as
+  ``// `n`: the number to halve``) listed after it, and a parameter shows its own line.
 - **Go to definition**, **find references**, and **rename** for variables, parameters, and
   functions. Going to the definition of a builtin like `print` opens a generated `builtins.stn`
   that documents every builtin.
 - **Outline** of functions and variables, with each function's parameters and locals.
-- **Completion** of names visible at the cursor, builtins, and keywords.
+- **Completion** of names visible at the cursor, builtins, and keywords, each with its
+  documentation.
+- **Inlay hints** show what stone infers where nothing is written: a variable's type where it is
+  first assigned (unless the value shows it, as `count = 0` or `p = Point(x=1.0)` does), the
+  types of a lambda's parameters and what it returns, as `|x: int| -> bool x > 1`, and the
+  parameter each argument of a call goes to, unless the argument is a variable of that name.
+  The settings `stone.inlayHints.variableTypes`, `stone.inlayHints.lambdaParameterTypes`,
+  `stone.inlayHints.lambdaReturnTypes`, and `stone.inlayHints.parameterNames` turn each kind on
+  or off, and VS Code's `editor.inlayHints.enabled` turns them all off. Other editors pass the
+  same settings as `initializationOptions.inlayHints` and in `workspace/didChangeConfiguration`
+  under `stone.inlayHints`.
+- **Signature help** shows the signature of the function, method, struct, or builtin a call
+  being typed calls, with the parameter at the cursor highlighted and its documentation, after
+  `(` and `,`.
 - **Formatting**: Format Document (and format on save) rewrites the file as `stone fmt` does.
 - **Packages** (see {doc}`../guides/packages`) are read from the package store and from
   directories, as the compiler reads them, but never downloaded: a package that is not
@@ -62,6 +78,7 @@ read programs from disk and analyze each file as part of its program, as the edi
 | `stone_definition` | says where the symbol at a position is defined |
 | `stone_references` | lists every use of the symbol at a position |
 | `stone_symbols` | outlines a file |
+| `stone_types` | writes the types stone infers and the parameters arguments go to into a file's lines, as inlay hints show them |
 | `stone_rename` | renames the symbol at a position in every file of its program, writing the files |
 | `stone_docs` | looks up a builtin function, method, type, module, or module function |
 

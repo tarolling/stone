@@ -56,6 +56,26 @@
           "type": "string",
           "default": "",
           "description": "The stone-lsp executable to run, either a name on PATH or an absolute path, such as the target/debug/stone-lsp of a local build. When empty, the extension runs the server bundled with it, or stone-lsp on PATH if it has none."
+        },
+        "stone.inlayHints.variableTypes": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the type stone infers for a variable where it is first assigned, unless the value shows it, as a literal or a struct does."
+        },
+        "stone.inlayHints.lambdaParameterTypes": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the types of a lambda's parameters written without one, as `: int` after `x` in `|x| x * 2`."
+        },
+        "stone.inlayHints.lambdaReturnTypes": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the type a lambda returns after its parameters, as `-> int`."
+        },
+        "stone.inlayHints.parameterNames": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the name of the parameter each argument of a call goes to, unless the argument is a variable of that name."
         }
       }
     },

@@ -32,7 +32,14 @@ async function activate(context) {
     "stone",
     "stone",
     { command: command() },
-    { documentSelector: [{ language: "stone" }] },
+    {
+      documentSelector: [{ language: "stone" }],
+      // the server starts with the settings and hears of each change to them
+      initializationOptions: {
+        inlayHints: vscode.workspace.getConfiguration("stone").get("inlayHints", {}),
+      },
+      synchronize: { configurationSection: "stone" },
+    },
   );
   await client.start();
 }

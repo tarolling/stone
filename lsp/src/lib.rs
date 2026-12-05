@@ -12,25 +12,26 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use lsp_server::{Connection, ErrorCode, ExtractError, Message, Notification, Request, Response};
 use lsp_types::notification::{
-    DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument, DidOpenTextDocument,
-    Notification as LspNotification, PublishDiagnostics,
+    DidChangeConfiguration, DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument,
+    DidOpenTextDocument, Notification as LspNotification, PublishDiagnostics,
 };
 use lsp_types::request::{
     CodeActionRequest, Completion, DocumentSymbolRequest, Formatting, GotoDefinition, HoverRequest,
-    PrepareRenameRequest, References, RegisterCapability, Rename, Request as LspRequest,
+    InlayHintRefreshRequest, InlayHintRequest, PrepareRenameRequest, References,
+    RegisterCapability, Rename, Request as LspRequest, SignatureHelpRequest,
 };
 use lsp_types::{
     CodeActionProviderCapability, CompletionOptions, CompletionResponse, Diagnostic,
     DidChangeWatchedFilesRegistrationOptions, DocumentSymbolResponse, FileSystemWatcher,
     GlobPattern, GotoDefinitionResponse, HoverProviderCapability, InitializeParams,
     InitializeResult, OneOf, PositionEncodingKind, PublishDiagnosticsParams, Registration,
-    RegistrationParams, RenameOptions, ServerCapabilities, ServerInfo, TextDocumentSyncCapability,
-    TextDocumentSyncKind, Uri, WorkDoneProgressOptions,
+    RegistrationParams, RenameOptions, ServerCapabilities, ServerInfo, SignatureHelpOptions,
+    TextDocumentSyncCapability, TextDocumentSyncKind, Uri, WorkDoneProgressOptions,
 };
 
 use stone::project::{FsSources, Sources};
 
-use crate::features::{Builtins, Document};
+use crate::features::{Builtins, Document, HintOptions};
 use crate::line_index::Encoding;
 use crate::uri::{file_path, file_uri};
 
@@ -59,8 +60,22 @@ pub fn run(connection: Connection) -> Result<(), Box<dyn Error + Send + Sync>> {
         connection.sender.send(watch_packages()?.into())?;
     }
 
+    let refreshes_hints = params
+        .capabilities
+        .workspace
+        .as_ref()
+        .and_then(|workspace| workspace.inlay_hint.as_ref())
+        .and_then(|hints| hints.refresh_support)
+        == Some(true);
+    let settings = params.initialization_options.as_ref();
+    let hints = match settings.and_then(|options| options.get("inlayHints")) {
+        Some(hints) => HintOptions::default().updated(hints),
+        None => HintOptions::default(),
+    };
+    let mut refreshes = 0;
     let mut server = Server {
         encoding,
+        hints,
         texts: HashMap::new(),
         documents: HashMap::new(),
         published: HashSet::new(),
@@ -75,6 +90,20 @@ pub fn run(connection: Connection) -> Result<(), Box<dyn Error + Send + Sync>> {
                 connection
                     .sender
                     .send(server.handle_request(request).into())?;
+            }
+            Message::Notification(notification)
+                if notification.method == DidChangeConfiguration::METHOD =>
+            {
+                // the inlay hints the editor shows may change, so it is asked to ask again
+                if server.configure(notification) && refreshes_hints {
+                    refreshes += 1;
+                    let refresh = Request::new(
+                        format!("stone-hints-{refreshes}").into(),
+                        InlayHintRefreshRequest::METHOD.to_string(),
+                        (),
+                    );
+                    connection.sender.send(refresh.into())?;
+                }
             }
             Message::Notification(notification) => {
                 for reply in server.handle_notification(notification) {
@@ -182,6 +211,13 @@ fn capabilities(encoding: Encoding) -> ServerCapabilities {
         })),
         document_symbol_provider: Some(OneOf::Left(true)),
         document_formatting_provider: Some(OneOf::Left(true)),
+        inlay_hint_provider: Some(OneOf::Left(true)),
+        // a call's signature shows as its arguments are typed
+        signature_help_provider: Some(SignatureHelpOptions {
+            trigger_characters: Some(vec!["(".to_string(), ",".to_string()]),
+            retrigger_characters: Some(vec![")".to_string()]),
+            work_done_progress_options: WorkDoneProgressOptions::default(),
+        }),
         // the fixes errors suggest as code
         code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
         // a `.` asks for completion, so a value's fields and methods show as it is typed
@@ -196,6 +232,8 @@ fn capabilities(encoding: Encoding) -> ServerCapabilities {
 /// The server's state: the documents the client has open.
 struct Server {
     encoding: Encoding,
+    /// Which kinds of inlay hints the editor's settings ask for.
+    hints: HintOptions,
     /// The text of each open document, which wins over what is on disk.
     texts: HashMap<Uri, String>,
     /// The analysis of each open document.
@@ -258,6 +296,15 @@ impl Server {
                 .answer::<CodeActionRequest>(request, |doc, params| {
                     Ok(Some(features::code_actions(doc, params.range)))
                 }),
+            InlayHintRequest::METHOD => self.answer::<InlayHintRequest>(request, |doc, params| {
+                Ok(Some(features::inlay_hints(doc, params.range, &self.hints)))
+            }),
+            SignatureHelpRequest::METHOD => {
+                self.answer::<SignatureHelpRequest>(request, |doc, params| {
+                    let position = params.text_document_position_params.position;
+                    Ok(features::signature_help(doc, position, &self.workspace()))
+                })
+            }
             Completion::METHOD => self.answer::<Completion>(request, |doc, params| {
                 let position = params.text_document_position.position;
                 Ok(Some(CompletionResponse::Array(features::completion(
@@ -306,6 +353,24 @@ impl Server {
     }
 
     /// Updates the open documents, returning the diagnostics to publish for any that changed.
+    /// Takes the settings a `workspace/didChangeConfiguration` notification sends, under
+    /// `stone`, returning whether the inlay hints to show changed.
+    fn configure(&mut self, notification: Notification) -> bool {
+        let Ok(params) = notification
+            .extract::<<DidChangeConfiguration as LspNotification>::Params>(
+                DidChangeConfiguration::METHOD,
+            )
+        else {
+            return false;
+        };
+        let Some(hints) = params.settings.pointer("/stone/inlayHints") else {
+            return false;
+        };
+        let old = self.hints;
+        self.hints = old.updated(hints);
+        self.hints != old
+    }
+
     fn handle_notification(&mut self, notification: Notification) -> Vec<Notification> {
         let (uri, text) = match notification.method.as_str() {
             DidOpenTextDocument::METHOD => {
@@ -493,6 +558,18 @@ trait DocumentParams {
 }
 
 impl DocumentParams for lsp_types::CodeActionParams {
+    fn uri(&self) -> &Uri {
+        &self.text_document.uri
+    }
+}
+
+impl DocumentParams for lsp_types::SignatureHelpParams {
+    fn uri(&self) -> &Uri {
+        &self.text_document_position_params.text_document.uri
+    }
+}
+
+impl DocumentParams for lsp_types::InlayHintParams {
     fn uri(&self) -> &Uri {
         &self.text_document.uri
     }

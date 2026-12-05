@@ -22,14 +22,15 @@ These rules apply to code, comments, documentation, and commit messages.
 
 These apply to stone programs, such as the examples, tests, and benchmarks.
 
-- Document a function or variable with `//` comments on the lines directly above its definition,
+- Document a definition with `//` comments on the lines directly above its definition,
   with no blank line between. Editors show them when hovering over the name, under its
-  signature, as Markdown. Use a line holding only `//` to start a new paragraph:
+  signature, as Markdown. Use a line holding only `//` to start a new paragraph, and a line
+  starting with a parameter's name in backticks and a colon to document that parameter:
 
   ```stone
   // how many times `n` can be halved before it reaches 1
   //
-  // `n` must be positive.
+  // `n`: the number to halve, which must be positive
   fn halvings(n: int) -> int:
       count = 0
       while n > 1:

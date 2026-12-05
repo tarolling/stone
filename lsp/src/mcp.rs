@@ -34,7 +34,8 @@ const INSTRUCTIONS: &str = "\
 Tools for stone, a small Python-like language with Rust-like semantics (files end in .stn). \
 Before writing or changing stone code, call stone_guide once to learn the language. After every \
 edit, call stone_diagnostics on the file or directory. Use stone_hover, stone_definition, and \
-stone_references to understand code, stone_rename to rename a symbol across every file, \
+stone_references to understand code, stone_types to see the types stone infers in a file, \
+stone_rename to rename a symbol across every file, \
 stone_docs to look up a builtin, and stone_check_snippet or stone_run_snippet to try code that \
 is not in a file. Positions are a 1-based line plus either the symbol's text on that line or a \
 1-based column.";

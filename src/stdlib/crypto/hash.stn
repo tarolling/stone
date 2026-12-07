@@ -1,0 +1,53 @@
+// SHA-2 (FIPS 180-4) and HMAC (RFC 4231) vectors, printed as `src/stdlib/crypto/hash.out` holds
+// them.
+use crypto_hash
+use crypto_hash.algorithm
+
+fn hex(data: bytes) -> str:
+    digits = "0123456789abcdef"
+    out = ""
+    for b in data:
+        out += digits[b >> 4] + digits[b & 15]
+    ret out
+
+fn name(hash: algorithm) -> str:
+    match hash:
+        case algorithm.sha256:
+            ret "sha256"
+        case algorithm.sha384:
+            ret "sha384"
+        case algorithm.sha512:
+            ret "sha512"
+
+fn repeat(b: int, n: int) -> bytes:
+    xs = []
+    for _ in range(n):
+        xs.append(b)
+    ret bytes(xs).unwrap()
+
+hashes = [algorithm.sha256, algorithm.sha384, algorithm.sha512]
+messages = []
+messages.append(("empty", b""))
+messages.append(("abc", b"abc"))
+messages.append(("448", b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))
+messages.append(("896", b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"))
+for hash in hashes:
+    for label, message in messages:
+        print("{name(hash)} {label} {hex(crypto_hash.digest(hash, message))}")
+    for n in [55, 56, 63, 64, 65, 111, 112, 127, 128, 129, 1000]:
+        print("{name(hash)} a{n} {hex(crypto_hash.digest(hash, repeat(97, n)))}")
+
+key = b""
+for i in range(1, 26):
+    key += bytes([i]).unwrap()
+cases = []
+cases.append((repeat(0x0b, 20), b"Hi There"))
+cases.append((b"Jefe", b"what do ya want for nothing?"))
+cases.append((repeat(0xaa, 20), repeat(0xdd, 50)))
+cases.append((key, repeat(0xcd, 50)))
+cases.append((repeat(0xaa, 131), b"Test Using Larger Than Block-Size Key - Hash Key First"))
+cases.append((repeat(0xaa, 131), b"This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm."))
+for hash in hashes:
+    for i in range(cases.len()):
+        k, m = cases[i]
+        print("hmac {name(hash)} {i + 1} {hex(crypto_hash.hmac(hash, k, m))}")

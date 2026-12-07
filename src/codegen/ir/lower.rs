@@ -8110,6 +8110,19 @@ impl<'a> Lowerer<'a> {
                     }),
                 )
             }
+            "os.random_bytes" => {
+                let count = self.expr(&args[0])?;
+                self.fail_unless_with(
+                    Cond::Ge,
+                    count,
+                    Operand::Imm(0),
+                    crate::stdlib::os::RANDOM_COUNT,
+                    vec![count],
+                );
+                let result = self.runtime_call("stone.os_random_bytes", vec![count], into);
+                self.own(result, kind);
+                Ok(result)
+            }
             "gui_sys.on_windows" | "net_sys.on_windows" | "gpu_sys.on_windows" => {
                 let windows = self.context.os == Os::Windows;
                 Ok(self.finish(Operand::Imm(windows as i64), into))

@@ -1,0 +1,103 @@
+// ChaCha20 and Poly1305 (RFC 8439), AES (FIPS 197), and AES-GCM vectors, the rest made by
+// `cryptography` from patterned inputs, printed as `src/stdlib/crypto/aead.out` holds them.
+use crypto_aead
+use crypto_hash
+use crypto_aead.cipher
+
+fn hex(data: bytes) -> str:
+    digits = "0123456789abcdef"
+    out = ""
+    for b in data:
+        out += digits[b >> 4] + digits[b & 15]
+    ret out
+
+fn unhex(text: str) -> bytes:
+    digits = "0123456789abcdef"
+    xs = []
+    for i in range(text.len() / 2):
+        xs.append(digits.find(text[2 * i]).unwrap() * 16 + digits.find(text[2 * i + 1]).unwrap())
+    ret bytes(xs).unwrap()
+
+// `n` bytes counting up by 37 from `seed`, as the oracle makes them.
+fn pattern(seed: int, n: int) -> bytes:
+    xs = []
+    for i in range(n):
+        xs.append((seed + i * 37) % 256)
+    ret bytes(xs).unwrap()
+
+fn word(x: int) -> str:
+    text = ""
+    for shift in [28, 24, 20, 16, 12, 8, 4, 0]:
+        text += "0123456789abcdef"[x >> shift & 15]
+    ret text
+
+fn counting(n: int) -> bytes:
+    xs = []
+    for i in range(n):
+        xs.append(i)
+    ret bytes(xs).unwrap()
+
+a, b, c, d = crypto_aead.quarter(0x11111111, 0x01020304, 0x9b8d6f43, 0x01234567)
+print("quarter {word(a)} {word(b)} {word(c)} {word(d)}")
+key = counting(32)
+print("block {hex(crypto_aead.chacha20(key, 1, unhex("000000090000004a00000000"), crypto_hash.zeros(64)))}")
+sunscreen = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+print("sunscreen {hex(crypto_aead.chacha20(key, 1, unhex("000000000000004a00000000"), sunscreen))}")
+poly_key = unhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b")
+print("poly {hex(crypto_aead.poly1305(poly_key, b"Cryptographic Forum Research Group"))}")
+
+// keys and messages that carry through every limb, from RFC 8439's appendix A.3
+two = b"\x02" + crypto_hash.zeros(31)
+one = b"\x01" + crypto_hash.zeros(31)
+ff = unhex("ffffffffffffffffffffffffffffffff")
+edges = []
+edges.append((two, ff))
+edges.append((b"\x02" + crypto_hash.zeros(15) + ff, b"\x02" + crypto_hash.zeros(15)))
+edges.append((one, ff + b"\xf0" + unhex("ffffffffffffffffffffffffffffff") + b"\x11" + crypto_hash.zeros(15)))
+edges.append((one, ff + b"\xfb" + unhex("fefefefefefefefefefefefefefefe") + unhex("01010101010101010101010101010101")))
+edges.append((two, b"\xfd" + unhex("ffffffffffffffffffffffffffffff")))
+for i in range(edges.len()):
+    k, m = edges[i]
+    print("poly edge {i + 1} {hex(crypto_aead.poly1305(k, m))}")
+for n in [0, 1, 15, 16, 17, 31, 32, 33, 64, 100, 257]:
+    print("poly {n} {hex(crypto_aead.poly1305(pattern(n + 1, 32), pattern(n + 2, n)))}")
+
+block = unhex("00112233445566778899aabbccddeeff")
+print("aes128 {hex(crypto_aead.aes_encrypt(counting(16), block))}")
+print("aes256 {hex(crypto_aead.aes_encrypt(counting(32), block))}")
+
+aad = unhex("50515253c0c1c2c3c4c5c6c7")
+rfc_key = b""
+for i in range(0x80, 0xa0):
+    rfc_key += bytes([i]).unwrap()
+sealed = crypto_aead.seal(crypto_aead.new(cipher.chacha20_poly1305, rfc_key), unhex("070000004041424344454647"), aad, sunscreen)
+print("chacha aead {hex(sealed)}")
+
+ciphers = []
+ciphers.append(("chacha", cipher.chacha20_poly1305))
+ciphers.append(("aes128", cipher.aes_128_gcm))
+ciphers.append(("aes256", cipher.aes_256_gcm))
+for name, chosen in ciphers:
+    size = crypto_aead.key_size(chosen)
+    for a_len in [0, 13, 16, 20]:
+        for p_len in [0, 1, 15, 16, 17, 64, 100]:
+            sealer = crypto_aead.new(chosen, pattern(a_len + p_len + size, size))
+            out = crypto_aead.seal(sealer, pattern(p_len, 12), pattern(a_len + 5, a_len), pattern(p_len + 3, p_len))
+            print("{name} {a_len} {p_len} {hex(out)}")
+
+gcm = crypto_aead.new(cipher.aes_128_gcm, counting(16))
+nonce = pattern(9, 12)
+message = b"attack at dawn"
+sealed = crypto_aead.seal(gcm, nonce, b"header", message)
+print("opened {crypto_aead.open(gcm, nonce, b"header", sealed).unwrap() == message}")
+tampered = sealed[0:3] + bytes([sealed[3] ^ 1]).unwrap() + sealed[4:sealed.len()]
+match crypto_aead.open(gcm, nonce, b"header", tampered):
+    case ok(_):
+        print("tampered opened")
+    case err(e):
+        print("tampered {e}")
+match crypto_aead.open(gcm, nonce, b"header", b"short"):
+    case ok(_):
+        print("short opened")
+    case err(e):
+        print("short {e}")

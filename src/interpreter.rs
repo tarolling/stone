@@ -3473,6 +3473,9 @@ impl<'out> Interpreter<'out> {
             ("os.cpu_count", []) => return Ok(Value::Int(os::cpu_count())),
             ("os.pid", []) => return Ok(Value::Int(os::pid())),
             ("os.cwd", []) => return Ok(Value::Str(os::cwd()?.into())),
+            ("os.random_bytes", [Value::Int(n)]) => {
+                return Ok(Value::Bytes(os::random_bytes(*n)?.into()));
+            }
             ("fs.read", [Value::Str(path)]) => {
                 return Ok(result(fs::read(path).map(|text| Value::Str(text.into()))));
             }

@@ -1,5 +1,6 @@
 //! The builtin functions shared by the interpreter and the compiler, and the limits both enforce.
 
+pub mod crypto;
 pub mod fs;
 pub mod gpu;
 pub mod gui;
@@ -92,7 +93,7 @@ pub static SOURCE_MODULES: [(&str, &str); 4] = [
 
 /// The modules written in stone that only stone's own modules may use, as they may use
 /// [`INTERNAL_MODULES`], by name with their source.
-pub static INTERNAL_SOURCE_MODULES: [(&str, &str); 10] = [
+pub static INTERNAL_SOURCE_MODULES: [(&str, &str); 12] = [
     gui::INTERNAL_SOURCES[0],
     gui::INTERNAL_SOURCES[1],
     gui::INTERNAL_SOURCES[2],
@@ -103,6 +104,8 @@ pub static INTERNAL_SOURCE_MODULES: [(&str, &str); 10] = [
     (gpu::PLAN_MODULE, gpu::PLAN_SOURCE),
     (gpu::SIM_MODULE, gpu::SIM_SOURCE),
     (gpu::LOAD_MODULE, gpu::LOAD_SOURCE),
+    crypto::INTERNAL_SOURCES[0],
+    crypto::INTERNAL_SOURCES[1],
 ];
 
 /// Returns the builtin module named `name`, internal ones included.

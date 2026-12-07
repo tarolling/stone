@@ -10,6 +10,7 @@ use crate::codegen::x64::cpu::level_check;
 use crate::codegen::x64::sort::sort_runtime;
 use crate::codegen::x64::system::{Sys, system_call};
 use crate::codegen::{AssemblyGenerator, Os};
+use crate::stdlib::os::RANDOM_CHUNK;
 
 /// Emits `op reg, cl`, a shift of the 64-bit `reg` by the count in `rcx`, or from x86-64 `v3`
 /// BMI2's `shlx`, `shrx`, or `sarx`, which take the count from `rcx` as a whole register and set
@@ -3909,13 +3910,18 @@ fn str_join(r#gen: &mut dyn AssemblyGenerator) {
 ///   `sysconf(_SC_NPROCESSORS_ONLN)` does, at least 1
 /// - `stone.os_pid` returns the process id
 /// - `stone.os_cwd` returns a copy of the current directory, failing if there is none
+/// - `stone.os_random_bytes` returns new bytes of length `rdi`, which lowering checked is not
+///   negative, filled from `getrandom` (`BCryptGenRandom` on Windows) at most
+///   [`RANDOM_CHUNK`] bytes at a time, retrying a call a signal interrupted, and failing if the
+///   system gives none
 /// - `stone.os_exit` ends the program with the status in `rdi`, so it never returns
 ///
-/// The routines that return strings need the string runtime.
+/// The routines that return strings need the string runtime. `failures` are the labels
+/// `stone.os_cwd` and `stone.os_random_bytes` jump to, each needed only if it is used.
 pub fn os_runtime(
     r#gen: &mut dyn AssemblyGenerator,
     used: &[&str],
-    cwd_failure: &str,
+    failures: (&str, &str),
     tasks: bool,
 ) {
     let uses = |label: &str| used.contains(&label);
@@ -4032,7 +4038,7 @@ pub fn os_runtime(
             r#gen.emit("\ttest\trax, rax");
             r#gen.emit("\tcmovz\trax, rcx");
             r#gen.emit("\tret");
-            return os_runtime_rest(r#gen, used, cwd_failure, tasks);
+            return os_runtime_rest(r#gen, used, failures, tasks);
         }
         r#gen.emit("\tpush\trbp");
         r#gen.emit("\tmov\trbp, rsp");
@@ -4080,14 +4086,14 @@ pub fn os_runtime(
         r#gen.emit("\tleave");
         r#gen.emit("\tret");
     }
-    os_runtime_rest(r#gen, used, cwd_failure, tasks);
+    os_runtime_rest(r#gen, used, failures, tasks);
 }
 
 /// Emits the routines of [`os_runtime`] after `stone.os_cpu_count`.
 fn os_runtime_rest(
     r#gen: &mut dyn AssemblyGenerator,
     used: &[&str],
-    cwd_failure: &str,
+    (cwd_failure, random_failure): (&str, &str),
     tasks: bool,
 ) {
     let uses = |label: &str| used.contains(&label);
@@ -4116,6 +4122,42 @@ fn os_runtime_rest(
         r#gen.emit("\tmov\trax, rsp");
         r#gen.emit("\tcall\tstone.os_copy");
         r#gen.emit("\tleave");
+        r#gen.emit("\tret");
+    }
+    if uses("stone.os_random_bytes") {
+        // rbx holds the bytes, r12 how many are left, and r13 where they go
+        r#gen.emit("stone.os_random_bytes:");
+        r#gen.emit("\tpush\trbx");
+        r#gen.emit("\tpush\tr12");
+        r#gen.emit("\tpush\tr13");
+        r#gen.emit("\tmov\tr12, rdi");
+        r#gen.emit("\tcall\tstone.str_new");
+        r#gen.emit("\tmov\trbx, rax");
+        r#gen.emit("\tmov\tr13, rax");
+        r#gen.emit(".Los_random_fill:");
+        r#gen.emit("\ttest\tr12, r12");
+        r#gen.emit("\tjz\t.Los_random_done");
+        r#gen.emit("\tmov\trdi, r13");
+        r#gen.emit("\tmov\trsi, r12");
+        r#gen.emit(&format!("\tmov\teax, {RANDOM_CHUNK}"));
+        r#gen.emit("\tcmp\trsi, rax");
+        r#gen.emit("\tcmova\trsi, rax");
+        r#gen.emit("\txor\tedx, edx");
+        system_call(r#gen, Sys::Getrandom);
+        r#gen.emit("\ttest\trax, rax");
+        r#gen.emit("\tjg\t.Los_random_got");
+        r#gen.emit("\tcmp\trax, -4"); // EINTR
+        r#gen.emit("\tje\t.Los_random_fill");
+        r#gen.emit(&format!("\tjmp\t{random_failure}"));
+        r#gen.emit(".Los_random_got:");
+        r#gen.emit("\tadd\tr13, rax");
+        r#gen.emit("\tsub\tr12, rax");
+        r#gen.emit("\tjmp\t.Los_random_fill");
+        r#gen.emit(".Los_random_done:");
+        r#gen.emit("\tmov\trax, rbx");
+        r#gen.emit("\tpop\tr13");
+        r#gen.emit("\tpop\tr12");
+        r#gen.emit("\tpop\trbx");
         r#gen.emit("\tret");
     }
     if uses("stone.os_exit") {

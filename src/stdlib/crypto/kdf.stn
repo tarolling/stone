@@ -1,0 +1,71 @@
+// HKDF (RFC 5869) and TLS 1.3 key schedule (RFC 8448) vectors, hashing fed in pieces, and
+// comparing secrets, printed as `src/stdlib/crypto/kdf.out` holds them.
+use crypto_hash
+use crypto_hash.algorithm
+
+fn hex(data: bytes) -> str:
+    digits = "0123456789abcdef"
+    out = ""
+    for b in data:
+        out += digits[b >> 4] + digits[b & 15]
+    ret out
+
+// The bytes from `first` up to `last`.
+fn span(first: int, last: int) -> bytes:
+    xs = []
+    for b in range(first, last):
+        xs.append(b)
+    ret bytes(xs).unwrap()
+
+fn repeat(b: int, n: int) -> bytes:
+    xs = []
+    for _ in range(n):
+        xs.append(b)
+    ret bytes(xs).unwrap()
+
+cases = []
+cases.append((repeat(0x0b, 22), span(0, 13), span(0xf0, 0xfa), 42))
+cases.append((span(0, 0x50), span(0x60, 0xb0), span(0xb0, 0x100), 82))
+cases.append((repeat(0x0b, 22), b"", b"", 42))
+for i in range(cases.len()):
+    ikm, salt, info, length = cases[i]
+    prk = crypto_hash.extract(algorithm.sha256, salt, ikm)
+    print("hkdf {i + 1} prk {hex(prk)}")
+    print("hkdf {i + 1} okm {hex(crypto_hash.expand(algorithm.sha256, prk, info, length))}")
+
+empty256 = crypto_hash.digest(algorithm.sha256, b"")
+early = crypto_hash.extract(algorithm.sha256, b"", crypto_hash.zeros(32))
+print("tls early {hex(early)}")
+print("tls derived {hex(crypto_hash.expand_label(algorithm.sha256, early, "derived", empty256, 32))}")
+empty384 = crypto_hash.digest(algorithm.sha384, b"")
+early384 = crypto_hash.extract(algorithm.sha384, b"", crypto_hash.zeros(48))
+print("tls early384 {hex(early384)}")
+print("tls derived384 {hex(crypto_hash.expand_label(algorithm.sha384, early384, "derived", empty384, 48))}")
+print("tls key {hex(crypto_hash.expand_label(algorithm.sha256, early, "key", b"", 16))}")
+print("tls iv {hex(crypto_hash.expand_label(algorithm.sha256, early, "iv", b"", 12))}")
+
+// fed in pieces of every size, a hash is the hash of the whole, and finishing changes nothing
+message = span(0, 256) + span(0, 256) + span(0, 100)
+same = true
+for hash in [algorithm.sha256, algorithm.sha384, algorithm.sha512]:
+    whole = crypto_hash.digest(hash, message)
+    for piece in [1, 3, 63, 64, 65, 127, 128, 129, 300]:
+        h = crypto_hash.start(hash)
+        at = 0
+        while at < message.len():
+            end = at + piece
+            if end > message.len():
+                end = message.len()
+            h.update(message[at:end])
+            if h.finish() != crypto_hash.digest(hash, message[0:end]):
+                same = false
+            at = end
+        if h.finish() != whole:
+            same = false
+if same:
+    print("split ok")
+else:
+    print("split differs")
+
+a = b"same secret"
+print("equal {crypto_hash.equal(a, b"same secret")} {crypto_hash.equal(a, b"same secreT")} {crypto_hash.equal(a, b"same")}")

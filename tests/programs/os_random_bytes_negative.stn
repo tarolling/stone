@@ -1,0 +1,5 @@
+// a negative count stops os.random_bytes
+use os
+
+n = -1
+print(os.random_bytes(n).len())

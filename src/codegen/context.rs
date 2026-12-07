@@ -123,7 +123,7 @@ const STRING_ROUTINES: &[&str] = &[
 ///
 /// For example, `os.env("HOME")` lowers to a call of `stone.os_env`. The `math` module lowers
 /// to plain IR instead, so it has none.
-pub const MODULE_ROUTINES: [(&str, &str); 69] = [
+pub const MODULE_ROUTINES: [(&str, &str); 70] = [
     ("os.env", "stone.os_env"),
     ("os.has_env", "stone.os_has_env"),
     ("os.platform", "stone.os_platform"),
@@ -132,6 +132,7 @@ pub const MODULE_ROUTINES: [(&str, &str); 69] = [
     ("os.cpu_count", "stone.os_cpu_count"),
     ("os.pid", "stone.os_pid"),
     ("os.cwd", "stone.os_cwd"),
+    ("os.random_bytes", "stone.os_random_bytes"),
     ("os.exit", "stone.os_exit"),
     ("os.run", "stone.os_run"),
     ("random.seed", "stone.random_seed"),
@@ -279,6 +280,7 @@ pub const FALLIBLE_ROUTINES: &[&str] = &[
     "stone.str_at",
     "stone.str_slice_of",
     "stone.os_cwd",
+    "stone.os_random_bytes",
     "stone.time_sleep",
     "stone.map_missing_str",
 ];

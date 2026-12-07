@@ -22,7 +22,7 @@ pub const MODULE: &str = "os";
 pub const MODULE_DOC: &str = "The builtin module that tells a program about the machine and \
                               process it runs on.";
 
-pub static DOCS: [BuiltinDoc; 10] = [
+pub static DOCS: [BuiltinDoc; 11] = [
     BuiltinDoc {
         name: "os.env",
         signature: "os.env(name: str) -> option[str]",
@@ -68,6 +68,14 @@ pub static DOCS: [BuiltinDoc; 10] = [
         signature: "os.cwd() -> str",
         description: "Returns the absolute path of the current working directory. It stops the \
                       program if the directory cannot be read, such as after it was deleted.",
+    },
+    BuiltinDoc {
+        name: "os.random_bytes",
+        signature: "os.random_bytes(n: int) -> bytes",
+        description: "Returns `n` random bytes from the operating system, fit for keys and \
+                      other secrets, which `random.seed` never makes repeat. It stops the \
+                      program if `n` is negative, or in the rare case that the system cannot \
+                      give random bytes.",
     },
     BuiltinDoc {
         name: "os.exit",
@@ -203,6 +211,85 @@ pub fn cwd() -> Result<String, String> {
     std::env::current_dir()
         .map(|path| path.to_string_lossy().into_owned())
         .map_err(|_| CWD_FAILURE.to_string())
+}
+
+/// The runtime error of `os.random_bytes` of a negative count, with the count in its hole.
+pub const RANDOM_COUNT: &str = "negative byte count (count {})";
+
+/// The runtime error of `os.random_bytes` when the system gives no random bytes, which only a
+/// kernel older than `getrandom` does.
+pub const RANDOM_FAILED: &str = "could not read random bytes from the system";
+
+/// The most bytes compiled code asks the system for at once (on macOS 256, `getentropy`'s
+/// limit), under every system's own limit and `BCryptGenRandom`'s 32-bit length.
+pub const RANDOM_CHUNK: i64 = 1 << 20;
+
+/// Returns `n` random bytes from the system, failing with [`RANDOM_COUNT`] for a negative `n`
+/// and [`RANDOM_FAILED`] when the system gives none, as compiled code does.
+///
+/// For example, `random_bytes(4)` might return `Ok(vec![7, 201, 0, 66])`, and `random_bytes(-1)`
+/// returns `Err("negative byte count (count -1)")`.
+pub fn random_bytes(n: i64) -> Result<Vec<u8>, String> {
+    if n < 0 {
+        return Err(super::fill(RANDOM_COUNT, &[n]));
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(n as usize)
+        .map_err(|_| OUT_OF_MEMORY.to_string())?;
+    bytes.resize(n as usize, 0);
+    fill_random(&mut bytes).map_err(|_| RANDOM_FAILED.to_string())?;
+    Ok(bytes)
+}
+
+/// The runtime error of a request for more memory than the machine has, as compiled code words
+/// it.
+pub const OUT_OF_MEMORY: &str = "out of memory";
+
+/// Fills `bytes` from `/dev/urandom`, the same source as `getrandom`'s.
+#[cfg(unix)]
+fn fill_random(bytes: &mut [u8]) -> std::io::Result<()> {
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom")?.read_exact(bytes)
+}
+
+#[cfg(windows)]
+#[link(name = "bcrypt")]
+unsafe extern "system" {
+    fn BCryptGenRandom(
+        algorithm: *mut std::ffi::c_void,
+        buffer: *mut u8,
+        size: u32,
+        flags: u32,
+    ) -> i32;
+}
+
+/// Fills `bytes` from `BCryptGenRandom`, as compiled code does, at most [`RANDOM_CHUNK`] bytes
+/// at a time.
+#[cfg(windows)]
+fn fill_random(bytes: &mut [u8]) -> std::io::Result<()> {
+    for chunk in bytes.chunks_mut(RANDOM_CHUNK as usize) {
+        // SAFETY: the buffer is writable for its whole length; 2 is
+        // BCRYPT_USE_SYSTEM_PREFERRED_RNG, which takes no algorithm
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                chunk.as_mut_ptr(),
+                chunk.len() as u32,
+                2,
+            )
+        };
+        if status != 0 {
+            return Err(std::io::Error::other("BCryptGenRandom failed"));
+        }
+    }
+    Ok(())
+}
+
+/// Gives no random bytes on a system that is neither Unix nor Windows.
+#[cfg(not(any(unix, windows)))]
+fn fill_random(_bytes: &mut [u8]) -> std::io::Result<()> {
+    Err(std::io::Error::other("no random bytes"))
 }
 
 /// The reason `os.run` gives for a command or argument holding a null character, which no
@@ -496,6 +583,19 @@ fn finish(cmd: &str, child: Child) -> Result<(i64, String, String), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn random_bytes_come_from_the_system() {
+        assert_eq!(random_bytes(0), Ok(vec![]));
+        let (a, b) = (random_bytes(64).unwrap(), random_bytes(64).unwrap());
+        assert_eq!(a.len(), 64);
+        assert_ne!(a, b);
+        assert_eq!(
+            random_bytes(-3),
+            Err("negative byte count (count -3)".to_string())
+        );
+        assert_eq!(random_bytes(i64::MAX), Err(OUT_OF_MEMORY.to_string()));
+    }
 
     #[test]
     fn env_reads_the_environment() {

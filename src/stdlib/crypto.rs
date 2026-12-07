@@ -1,0 +1,155 @@
+//! The cryptography TLS needs, written in stone as internal modules that only stone's own
+//! modules may use, so both backends compute it alike on every target.
+//!
+//! `crypto_hash` holds SHA-256, SHA-384, SHA-512, HMAC, and HKDF, and `crypto_aead`
+//! ChaCha20-Poly1305 and AES-GCM. Each module's vectors are a
+//! program in `src/stdlib/crypto/` beside the output it must print, which the tests here run
+//! under the interpreter and compiled.
+
+/// The modules, by name with their source.
+pub const INTERNAL_SOURCES: [(&str, &str); 2] = [
+    ("crypto_hash", include_str!("crypto_hash.stn")),
+    ("crypto_aead", include_str!("crypto_aead.stn")),
+];
+
+#[cfg(test)]
+mod tests {
+    use crate::project::MapSources;
+    use std::path::{Path, PathBuf};
+
+    /// The directory holding the vector programs.
+    fn vectors() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/stdlib/crypto")
+    }
+
+    /// Runs `source`, which may use stone's internal modules, under the interpreter and compiled
+    /// for the host with the leak check on, and for the other processor under qemu when
+    /// [`crossed`] finds one, requiring all to print the same, and gives what they print.
+    fn run_both(name: &str, source: &str) -> String {
+        let linked = crate::project::link_internal(
+            Path::new("main.stn"),
+            source,
+            &MapSources::default(),
+            &[],
+        );
+        let (sources, checked) = crate::driver::check_linked(linked, &MapSources::default());
+        let checked = checked.unwrap_or_else(|error| {
+            let rendered: Vec<String> = error.0.iter().map(|d| sources.render(d)).collect();
+            panic!("{}", rendered.join(""))
+        });
+        let mut out = Vec::new();
+        crate::driver::run_module(
+            &checked.module,
+            &checked.calls,
+            &mut std::io::empty(),
+            &mut out,
+            &[],
+            crate::interpreter::Limits::DEFAULT,
+        )
+        .unwrap_or_else(|error| panic!("{name} failed under the interpreter: {error}"));
+        let interpreted = String::from_utf8(out).unwrap();
+
+        let host = crate::codegen::Target::host().unwrap();
+        let compiled = run_compiled(name, &checked, &sources, host, None);
+        assert_eq!(interpreted, compiled, "{name} prints differently compiled");
+        if let Some((target, qemu)) = crossed() {
+            let crossed = run_compiled(name, &checked, &sources, target, Some(qemu));
+            assert_eq!(
+                interpreted, crossed,
+                "{name} prints differently built for {target}"
+            );
+        }
+        interpreted
+    }
+
+    /// Builds `checked` for `target` and runs it with the leak check on, under `qemu` if given,
+    /// giving what it prints.
+    fn run_compiled(
+        name: &str,
+        checked: &crate::driver::Checked,
+        sources: &crate::project::SourceMap,
+        target: crate::codegen::Target,
+        qemu: Option<&str>,
+    ) -> String {
+        let dir = std::env::temp_dir().join(format!(
+            "stone-crypto-{}-{name}-{target}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join(match target.os {
+            crate::codegen::Os::Windows => "main.exe",
+            _ => "main",
+        });
+        crate::driver::compile_module(
+            checked,
+            sources,
+            &exe,
+            target,
+            crate::codegen::pe::Subsystem::Console,
+            &crate::driver::Gpu::default(),
+            false,
+        )
+        .unwrap();
+        let mut command = match qemu {
+            Some(qemu) => {
+                let mut command = std::process::Command::new(qemu);
+                command.arg(&exe);
+                command
+            }
+            None => std::process::Command::new(&exe),
+        };
+        let output = command.env("STONE_LEAK_CHECK", "1").output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            output.status.success(),
+            "{name} failed built for {target}: {output:?}"
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// The other processor's Linux target and the qemu that runs it, when this is Linux and
+    /// that qemu is on `PATH`, so the vectors run as arm64 code on an x86-64 machine too.
+    fn crossed() -> Option<(crate::codegen::Target, &'static str)> {
+        use crate::codegen::{Architecture, Target};
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        let (target, qemu) = match Target::host().ok()?.arch {
+            Architecture::X64 => (Target::ARM64_LINUX, "qemu-aarch64"),
+            Architecture::Arm64 => (Target::X64_LINUX, "qemu-x86_64"),
+        };
+        let runs = std::process::Command::new(qemu)
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success());
+        runs.then_some((target, qemu))
+    }
+
+    /// Runs the vector program `name` and compares what it prints with its `.out` file, line by
+    /// line, so a failure names the vector.
+    fn vectors_hold(name: &str) {
+        let dir = vectors();
+        let source = std::fs::read_to_string(dir.join(format!("{name}.stn"))).unwrap();
+        let expected = std::fs::read_to_string(dir.join(format!("{name}.out"))).unwrap();
+        let printed = run_both(name, &source);
+        for (got, want) in printed.lines().zip(expected.lines()) {
+            assert_eq!(got, want);
+        }
+        assert_eq!(printed.lines().count(), expected.lines().count());
+    }
+
+    #[test]
+    fn sha2_and_hmac_match_their_vectors() {
+        vectors_hold("hash");
+    }
+
+    #[test]
+    fn hkdf_and_the_tls_key_schedule_match_their_vectors() {
+        vectors_hold("kdf");
+    }
+
+    #[test]
+    fn chacha20_poly1305_and_aes_gcm_match_their_vectors() {
+        vectors_hold("aead");
+    }
+}

@@ -10,6 +10,12 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `os.random_bytes(n)` returns `n` random bytes from the operating system (`getrandom`,
+  `getentropy`, or `BCryptGenRandom`), fit for keys and tokens, which `random.seed` never makes
+  repeat.
+
 ### Changed
 
 - Programs with GPU code run on any machine with an NVIDIA GPU, whichever machine built them.

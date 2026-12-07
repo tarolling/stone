@@ -758,8 +758,11 @@ impl Arm64Generator {
             let cwd_failure = self
                 .ctx
                 .failure_of("stone.os_cwd", crate::stdlib::os::CWD_FAILURE);
+            let random_failure = self
+                .ctx
+                .failure_of("stone.os_random_bytes", crate::stdlib::os::RANDOM_FAILED);
             let tasks = self.ctx.uses(&["stone.task_spawn"]);
-            builtins::os_runtime(self, &os, &cwd_failure, tasks);
+            builtins::os_runtime(self, &os, (&cwd_failure, &random_failure), tasks);
         }
         let mut fs = self.ctx.module_routines("stone.fs_");
         fs.extend(run);

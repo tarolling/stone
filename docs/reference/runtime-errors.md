@@ -94,6 +94,8 @@ stack, allocating nothing.
 | `cannot choose from an empty list` | `random.choice()` of an empty list |
 | `clamp's lower bound is greater than its upper bound, or one of them is nan` | `x.clamp(lo, hi)` with `lo` greater than `hi`, as in `5.clamp(10, 0)`, or a bound that is nan |
 | `could not read the current directory` | `os.cwd()` when the working directory cannot be read, such as after it was deleted |
+| `negative byte count (count -1)` | `os.random_bytes(n)` with a negative `n` |
+| `could not read random bytes from the system` | `os.random_bytes(n)` on a system with no random bytes to give, such as a Linux kernel older than 3.17 |
 | `sleep length must be non-negative` | `time.sleep()` of a negative number or nan |
 | `sleep length is too large` | `time.sleep()` of 2^63 seconds or more |
 | `recursion is too deep (more than 1000 nested calls)` | more than 1,000 calls active at once |

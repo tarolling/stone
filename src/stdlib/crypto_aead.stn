@@ -1,0 +1,451 @@
+// The ciphers that protect TLS 1.3 records, which only stone's own modules may use:
+// ChaCha20-Poly1305 (RFC 8439) and AES-128-GCM and AES-256-GCM (FIPS 197, NIST SP 800-38D).
+//
+// ChaCha20, Poly1305, and GHASH never branch on or index by a secret. AES looks its S-box up by
+// secret bytes, so a program sharing the processor's caches may learn about its key.
+use crypto_hash
+
+// An authenticated cipher.
+pub enum cipher:
+    chacha20_poly1305
+    aes_128_gcm
+    aes_256_gcm
+
+// A key ready to seal and open records: ChaCha20's key, or AES's round keys and tables and
+// GHASH's key.
+pub struct aead:
+    cipher: cipher
+    key: bytes
+    rounds: list[int]
+    tables: list[int]
+    h_hi: int
+    h_lo: int
+
+// How many bytes of key `c` takes.
+pub fn key_size(c: cipher) -> int:
+    match c:
+        case cipher.aes_128_gcm:
+            ret 16
+        case _:
+            ret 32
+
+// The key `key` ready for `c`, which must be `key_size(c)` bytes.
+pub fn new(c: cipher, key: bytes) -> aead:
+    match c:
+        case cipher.chacha20_poly1305:
+            ret aead(cipher=c, key=key, rounds=[], tables=[], h_hi=0, h_lo=0)
+        case _:
+            tables = aes_tables()
+            rounds = expand_key(key, tables)
+            h = aes_block(rounds, tables, [0, 0, 0, 0])
+            ret aead(cipher=c, key=key, rounds=rounds, tables=tables, h_hi=h[0] * 0x100000000 | h[1], h_lo=h[2] * 0x100000000 | h[3])
+
+// `plaintext` encrypted under `k` with the 12-byte `nonce`, followed by the 16-byte tag that
+// authenticates it and `aad`.
+pub fn seal(k: aead, nonce: bytes, aad: bytes, plaintext: bytes) -> bytes:
+    match k.cipher:
+        case cipher.chacha20_poly1305:
+            ciphertext = chacha20(k.key, 1, nonce, plaintext)
+            ret ciphertext + chacha_tag(k.key, nonce, aad, ciphertext)
+        case _:
+            ciphertext = gctr(k, nonce, 2, plaintext)
+            ret ciphertext + gcm_tag(k, nonce, aad, ciphertext)
+
+// The plaintext of `sealed`, which `seal` made under `k` with `nonce` and `aad`, or an error if
+// anything was changed.
+pub fn open(k: aead, nonce: bytes, aad: bytes, sealed: bytes) -> result[bytes, str]:
+    if sealed.len() < 16:
+        ret err("authentication failed")
+    n = sealed.len() - 16
+    ciphertext = sealed[0:n]
+    tag = sealed[n:sealed.len()]
+    match k.cipher:
+        case cipher.chacha20_poly1305:
+            if not crypto_hash.equal(chacha_tag(k.key, nonce, aad, ciphertext), tag):
+                ret err("authentication failed")
+            ret ok(chacha20(k.key, 1, nonce, ciphertext))
+        case _:
+            if not crypto_hash.equal(gcm_tag(k, nonce, aad, ciphertext), tag):
+                ret err("authentication failed")
+            ret ok(gctr(k, nonce, 2, ciphertext))
+
+// ChaCha20
+
+// The four bytes at `at` of `data`, least significant first.
+fn le32(data: bytes, at: int) -> int:
+    ret data[at] | data[at + 1] * 0x100 | data[at + 2] * 0x10000 | data[at + 3] * 0x1000000
+
+// ChaCha20's quarter round of `a`, `b`, `c`, and `d`.
+pub fn quarter(a: int, b: int, c: int, d: int) -> tuple[int, int, int, int]:
+    // each rotation left is a multiplication or'ed with a shift right, masked to 32 bits
+    a = a + b & 0xFFFFFFFF
+    d = d ^ a
+    d = (d * 0x10000 | d >> 16) & 0xFFFFFFFF
+    c = c + d & 0xFFFFFFFF
+    b = b ^ c
+    b = (b * 0x1000 | b >> 20) & 0xFFFFFFFF
+    a = a + b & 0xFFFFFFFF
+    d = d ^ a
+    d = (d * 0x100 | d >> 24) & 0xFFFFFFFF
+    c = c + d & 0xFFFFFFFF
+    b = b ^ c
+    b = (b * 0x80 | b >> 25) & 0xFFFFFFFF
+    ret (a, b, c, d)
+
+// The eight words of a 32-byte key, or three of a 12-byte nonce, least significant byte first.
+fn le_words(data: bytes) -> list[int]:
+    ws = []
+    for i in range(data.len() / 4):
+        ws.append(le32(data, 4 * i))
+    ret ws
+
+// The 16 words of ChaCha20's block `counter` for the key's words `k` and the nonce's `n`.
+fn chacha_words(k: list[int], counter: int, n: list[int]) -> list[int]:
+    x0 = 0x61707865
+    x1 = 0x3320646e
+    x2 = 0x79622d32
+    x3 = 0x6b206574
+    x4 = k[0]
+    x5 = k[1]
+    x6 = k[2]
+    x7 = k[3]
+    x8 = k[4]
+    x9 = k[5]
+    x10 = k[6]
+    x11 = k[7]
+    x12 = counter & 0xFFFFFFFF
+    x13 = n[0]
+    x14 = n[1]
+    x15 = n[2]
+    for _ in range(10):
+        x0, x4, x8, x12 = quarter(x0, x4, x8, x12)
+        x1, x5, x9, x13 = quarter(x1, x5, x9, x13)
+        x2, x6, x10, x14 = quarter(x2, x6, x10, x14)
+        x3, x7, x11, x15 = quarter(x3, x7, x11, x15)
+        x0, x5, x10, x15 = quarter(x0, x5, x10, x15)
+        x1, x6, x11, x12 = quarter(x1, x6, x11, x12)
+        x2, x7, x8, x13 = quarter(x2, x7, x8, x13)
+        x3, x4, x9, x14 = quarter(x3, x4, x9, x14)
+    m = 0xFFFFFFFF
+    ret [x0 + 0x61707865 & m, x1 + 0x3320646e & m, x2 + 0x79622d32 & m, x3 + 0x6b206574 & m, x4 + k[0] & m, x5 + k[1] & m, x6 + k[2] & m, x7 + k[3] & m, x8 + k[4] & m, x9 + k[5] & m, x10 + k[6] & m, x11 + k[7] & m, x12 + counter & m, x13 + n[0] & m, x14 + n[1] & m, x15 + n[2] & m]
+
+// The 16 words of ChaCha20's block `counter` for `key` and the 12-byte `nonce`.
+pub fn chacha_block(key: bytes, counter: int, nonce: bytes) -> list[int]:
+    ret chacha_words(le_words(key), counter, le_words(nonce))
+
+// `data` encrypted, or decrypted, with ChaCha20 under `key` and the 12-byte `nonce`, from
+// block `counter` on.
+pub fn chacha20(key: bytes, counter: int, nonce: bytes, data: bytes) -> bytes:
+    k = le_words(key)
+    n = le_words(nonce)
+    out = []
+    at = 0
+    size = data.len()
+    while at + 64 <= size:
+        for word in chacha_words(k, counter, n):
+            out.append(data[at] ^ word & 255)
+            out.append(data[at + 1] ^ word >> 8 & 255)
+            out.append(data[at + 2] ^ word >> 16 & 255)
+            out.append(data[at + 3] ^ word >> 24)
+            at += 4
+        counter += 1
+    if at < size:
+        for word in chacha_words(k, counter, n):
+            for j in range(4):
+                if at < size:
+                    out.append(data[at] ^ word >> 8 * j & 255)
+                    at += 1
+    ret bytes(out).unwrap()
+
+// Poly1305
+
+// The Poly1305 tag of `message` under the one-time 32-byte `key`.
+pub fn poly1305(key: bytes, message: bytes) -> bytes:
+    m = 0x3ffffff
+    r0 = le32(key, 0) & 0x3ffffff
+    r1 = le32(key, 3) >> 2 & 0x3ffff03
+    r2 = le32(key, 6) >> 4 & 0x3ffc0ff
+    r3 = le32(key, 9) >> 6 & 0x3f03fff
+    r4 = le32(key, 12) >> 8 & 0x00fffff
+    s1 = r1 * 5
+    s2 = r2 * 5
+    s3 = r3 * 5
+    s4 = r4 * 5
+    h0 = 0
+    h1 = 0
+    h2 = 0
+    h3 = 0
+    h4 = 0
+    at = 0
+    n = message.len()
+    while at < n:
+        block = message
+        start = at
+        top = 1 << 24
+        if n - at < 16:
+            // the last piece, ended by a one and padded with zeros
+            block = message[at:n] + b"\x01" + crypto_hash.zeros(15 - (n - at))
+            start = 0
+            top = 0
+        h0 += le32(block, start) & m
+        h1 += le32(block, start + 3) >> 2 & m
+        h2 += le32(block, start + 6) >> 4 & m
+        h3 += le32(block, start + 9) >> 6 & m
+        h4 += le32(block, start + 12) >> 8 | top
+        d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1
+        d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2
+        d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3
+        d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4
+        d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0
+        d1 += d0 >> 26
+        h0 = d0 & m
+        d2 += d1 >> 26
+        h1 = d1 & m
+        d3 += d2 >> 26
+        h2 = d2 & m
+        d4 += d3 >> 26
+        h3 = d3 & m
+        h0 += (d4 >> 26) * 5
+        h4 = d4 & m
+        h1 += h0 >> 26
+        h0 = h0 & m
+        at += 16
+    // carry fully, then take h - p if that is not negative
+    h2 += h1 >> 26
+    h1 = h1 & m
+    h3 += h2 >> 26
+    h2 = h2 & m
+    h4 += h3 >> 26
+    h3 = h3 & m
+    h0 += (h4 >> 26) * 5
+    h4 = h4 & m
+    h1 += h0 >> 26
+    h0 = h0 & m
+    g0 = h0 + 5
+    g1 = h1 + (g0 >> 26)
+    g0 = g0 & m
+    g2 = h2 + (g1 >> 26)
+    g1 = g1 & m
+    g3 = h3 + (g2 >> 26)
+    g2 = g2 & m
+    g4 = h4 + (g3 >> 26) - (1 << 26)
+    g3 = g3 & m
+    keep = g4 >> 63
+    take = ~keep
+    h0 = h0 & keep | g0 & take
+    h1 = h1 & keep | g1 & take
+    h2 = h2 & keep | g2 & take
+    h3 = h3 & keep | g3 & take
+    h4 = h4 & keep | g4 & take
+    w0 = (h0 | h1 << 26) & 0xFFFFFFFF
+    w1 = (h1 >> 6 | h2 << 20) & 0xFFFFFFFF
+    w2 = (h2 >> 12 | h3 << 14) & 0xFFFFFFFF
+    w3 = (h3 >> 18 | h4 << 8) & 0xFFFFFFFF
+    f = w0 + le32(key, 16)
+    w0 = f & 0xFFFFFFFF
+    f = w1 + le32(key, 20) + (f >> 32)
+    w1 = f & 0xFFFFFFFF
+    f = w2 + le32(key, 24) + (f >> 32)
+    w2 = f & 0xFFFFFFFF
+    f = w3 + le32(key, 28) + (f >> 32)
+    w3 = f & 0xFFFFFFFF
+    out = []
+    for word in [w0, w1, w2, w3]:
+        for j in range(4):
+            out.append(word >> 8 * j & 255)
+    ret bytes(out).unwrap()
+
+// The zeros that pad `n` bytes to a multiple of 16.
+fn pad16(n: int) -> bytes:
+    ret crypto_hash.zeros((16 - n % 16) % 16)
+
+// `n` as eight bytes, least significant first.
+fn le64(n: int) -> bytes:
+    xs = []
+    for i in range(8):
+        xs.append(n >> 8 * i & 255)
+    ret bytes(xs).unwrap()
+
+// The tag of ChaCha20-Poly1305 for `aad` and `ciphertext`.
+fn chacha_tag(key: bytes, nonce: bytes, aad: bytes, ciphertext: bytes) -> bytes:
+    one_time = chacha20(key, 0, nonce, crypto_hash.zeros(32))
+    data = aad + pad16(aad.len()) + ciphertext + pad16(ciphertext.len()) + le64(aad.len()) + le64(ciphertext.len())
+    ret poly1305(one_time, data)
+
+// AES
+
+// `x` times two in AES's field.
+fn double(x: int) -> int:
+    ret (x << 1 ^ 0x1b * (x >> 7)) & 255
+
+// The S-box, then the four tables of the rounds, each word the S-box's byte times 2, 1, 1,
+// and 3 rotated right by 0, 8, 16, and 24 bits, 1280 words in all.
+fn aes_tables() -> list[int]:
+    // powers of 3 and their logarithms find each byte's inverse
+    power = []
+    log = []
+    for _ in range(256):
+        power.append(0)
+        log.append(0)
+    x = 1
+    for i in range(255):
+        power[i] = x
+        log[x] = i
+        x = x ^ double(x)
+    sbox = []
+    for b in range(256):
+        inverse = 0
+        if b != 0:
+            inverse = power[(255 - log[b]) % 255]
+        s = inverse
+        for shift in range(1, 5):
+            s = s ^ (inverse << shift | inverse >> 8 - shift) & 255
+        sbox.append(s ^ 0x63)
+    tables = sbox
+    for shift in [0, 8, 16, 24]:
+        for b in range(256):
+            s = sbox[b]
+            word = double(s) << 24 | s << 16 | s << 8 | (double(s) ^ s)
+            tables.append((word >> shift | word * (1 << 32 - shift)) & 0xFFFFFFFF)
+    ret tables
+
+// The S-box applied to each byte of the word `w`.
+fn sub_word(t: list[int], w: int) -> int:
+    ret t[w >> 24] << 24 | t[w >> 16 & 255] << 16 | t[w >> 8 & 255] << 8 | t[w & 255]
+
+// The round keys of the 16- or 32-byte `key`, as words.
+fn expand_key(key: bytes, t: list[int]) -> list[int]:
+    nk = key.len() / 4
+    total = 4 * (nk + 7)
+    w = []
+    for i in range(nk):
+        w.append(key[4 * i] << 24 | key[4 * i + 1] << 16 | key[4 * i + 2] << 8 | key[4 * i + 3])
+    rcon = 1
+    for i in range(nk, total):
+        temp = w[i - 1]
+        if i % nk == 0:
+            temp = sub_word(t, (temp << 8 | temp >> 24) & 0xFFFFFFFF) ^ rcon << 24
+            rcon = double(rcon)
+        elif nk > 6 and i % nk == 4:
+            temp = sub_word(t, temp)
+        w.append(w[i - nk] ^ temp)
+    ret w
+
+// The block of four words `input` encrypted with the round keys `w`.
+fn aes_block(w: list[int], t: list[int], input: list[int]) -> list[int]:
+    s0 = input[0] ^ w[0]
+    s1 = input[1] ^ w[1]
+    s2 = input[2] ^ w[2]
+    s3 = input[3] ^ w[3]
+    rounds = w.len() / 4 - 1
+    for r in range(1, rounds):
+        k = 4 * r
+        t0 = t[256 + (s0 >> 24)] ^ t[512 + (s1 >> 16 & 255)] ^ t[768 + (s2 >> 8 & 255)] ^ t[1024 + (s3 & 255)] ^ w[k]
+        t1 = t[256 + (s1 >> 24)] ^ t[512 + (s2 >> 16 & 255)] ^ t[768 + (s3 >> 8 & 255)] ^ t[1024 + (s0 & 255)] ^ w[k + 1]
+        t2 = t[256 + (s2 >> 24)] ^ t[512 + (s3 >> 16 & 255)] ^ t[768 + (s0 >> 8 & 255)] ^ t[1024 + (s1 & 255)] ^ w[k + 2]
+        t3 = t[256 + (s3 >> 24)] ^ t[512 + (s0 >> 16 & 255)] ^ t[768 + (s1 >> 8 & 255)] ^ t[1024 + (s2 & 255)] ^ w[k + 3]
+        s0 = t0
+        s1 = t1
+        s2 = t2
+        s3 = t3
+    k = 4 * rounds
+    o0 = t[s0 >> 24] * 0x1000000 | t[s1 >> 16 & 255] * 0x10000 | t[s2 >> 8 & 255] * 0x100 | t[s3 & 255]
+    o1 = t[s1 >> 24] * 0x1000000 | t[s2 >> 16 & 255] * 0x10000 | t[s3 >> 8 & 255] * 0x100 | t[s0 & 255]
+    o2 = t[s2 >> 24] * 0x1000000 | t[s3 >> 16 & 255] * 0x10000 | t[s0 >> 8 & 255] * 0x100 | t[s1 & 255]
+    o3 = t[s3 >> 24] * 0x1000000 | t[s0 >> 16 & 255] * 0x10000 | t[s1 >> 8 & 255] * 0x100 | t[s2 & 255]
+    ret [o0 ^ w[k], o1 ^ w[k + 1], o2 ^ w[k + 2], o3 ^ w[k + 3]]
+
+// The 16-byte `block` encrypted with AES under `key`, for tests.
+pub fn aes_encrypt(key: bytes, block: bytes) -> bytes:
+    t = aes_tables()
+    w = expand_key(key, t)
+    out = aes_block(w, t, [be32(block, 0), be32(block, 4), be32(block, 8), be32(block, 12)])
+    ret words(out)
+
+// GCM
+
+// The four bytes at `at` of `data`, most significant first.
+fn be32(data: bytes, at: int) -> int:
+    ret data[at] * 0x1000000 | data[at + 1] * 0x10000 | data[at + 2] * 0x100 | data[at + 3]
+
+// The bytes of `ws`, each word's most significant first.
+fn words(ws: list[int]) -> bytes:
+    out = []
+    for word in ws:
+        out.append(word >> 24 & 255)
+        out.append(word >> 16 & 255)
+        out.append(word >> 8 & 255)
+        out.append(word & 255)
+    ret bytes(out).unwrap()
+
+// `data` encrypted, or decrypted, in counter mode under `k` with the 12-byte `nonce`, from
+// counter `counter` on.
+fn gctr(k: aead, nonce: bytes, counter: int, data: bytes) -> bytes:
+    n0 = be32(nonce, 0)
+    n1 = be32(nonce, 4)
+    n2 = be32(nonce, 8)
+    out = []
+    at = 0
+    n = data.len()
+    while at + 16 <= n:
+        for word in aes_block(k.rounds, k.tables, [n0, n1, n2, counter & 0xFFFFFFFF]):
+            out.append(data[at] ^ word >> 24)
+            out.append(data[at + 1] ^ word >> 16 & 255)
+            out.append(data[at + 2] ^ word >> 8 & 255)
+            out.append(data[at + 3] ^ word & 255)
+            at += 4
+        counter += 1
+    if at < n:
+        for word in aes_block(k.rounds, k.tables, [n0, n1, n2, counter & 0xFFFFFFFF]):
+            for j in range(4):
+                if at < n:
+                    out.append(data[at] ^ word >> 24 - 8 * j & 255)
+                    at += 1
+    ret bytes(out).unwrap()
+
+// The 128-bit `x` times `h` in GHASH's field, each as a high and a low 64-bit half, without
+// branching on either.
+fn ghash_multiply(x_hi: int, x_lo: int, h_hi: int, h_lo: int) -> tuple[int, int]:
+    // the field's reduction, 0xe1 followed by 120 zero bits
+    r = -2233785415175766016
+    z_hi = 0
+    z_lo = 0
+    v_hi = h_hi
+    v_lo = h_lo
+    for bits in [x_hi, x_lo]:
+        half = bits
+        for _ in range(64):
+            // the top bit spread over the word, then the next bit moved up
+            take = half >> 63
+            half = half * 2
+            z_hi = z_hi ^ v_hi & take
+            z_lo = z_lo ^ v_lo & take
+            carry = -(v_lo & 1)
+            v_lo = v_lo >> 1 & 0x7FFFFFFFFFFFFFFF | v_hi * 0x4000000000000000 * 2
+            v_hi = v_hi >> 1 & 0x7FFFFFFFFFFFFFFF ^ r & carry
+    ret (z_hi, z_lo)
+
+// The eight bytes at `at` of `data`, most significant first.
+fn be64(data: bytes, at: int) -> int:
+    ret be32(data, at) * 0x100000000 | be32(data, at + 4)
+
+// GHASH of `data` padded with zeros to whole blocks, continuing from `x_hi` and `x_lo`.
+fn ghash(k: aead, x_hi: int, x_lo: int, data: bytes) -> tuple[int, int]:
+    padded = data + pad16(data.len())
+    at = 0
+    while at < padded.len():
+        x_hi, x_lo = ghash_multiply(x_hi ^ be64(padded, at), x_lo ^ be64(padded, at + 8), k.h_hi, k.h_lo)
+        at += 16
+    ret (x_hi, x_lo)
+
+// The tag of AES-GCM for `aad` and `ciphertext`.
+fn gcm_tag(k: aead, nonce: bytes, aad: bytes, ciphertext: bytes) -> bytes:
+    x_hi, x_lo = ghash(k, 0, 0, aad)
+    x_hi, x_lo = ghash(k, x_hi, x_lo, ciphertext)
+    x_hi, x_lo = ghash_multiply(x_hi ^ aad.len() * 8, x_lo ^ ciphertext.len() * 8, k.h_hi, k.h_lo)
+    mask = aes_block(k.rounds, k.tables, [be32(nonce, 0), be32(nonce, 4), be32(nonce, 8), 1])
+    hi = mask[0] * 0x100000000 | mask[1]
+    lo = mask[2] * 0x100000000 | mask[3]
+    hi = hi ^ x_hi
+    lo = lo ^ x_lo
+    ret words([hi >> 32 & 0xFFFFFFFF, hi & 0xFFFFFFFF, lo >> 32 & 0xFFFFFFFF, lo & 0xFFFFFFFF])

@@ -10171,8 +10171,11 @@ impl Inference {
                 );
                 Ty::List(Box::new(Ty::Int))
             }
-            "os.env" | "os.has_env" | "os.exit" => {
-                let param = if name == "os.exit" { Ty::Int } else { Ty::Str };
+            "os.env" | "os.has_env" | "os.exit" | "os.random_bytes" => {
+                let param = match name {
+                    "os.exit" | "os.random_bytes" => Ty::Int,
+                    _ => Ty::Str,
+                };
                 match args {
                     [arg] => self.expect(&param, &arg_types[0], arg.span),
                     _ => self.arity_error(call.span, name, "1", args.len()),
@@ -10180,6 +10183,7 @@ impl Inference {
                 match name {
                     "os.env" => Ty::Enum(OPTION.to_string(), vec![Ty::Str]),
                     "os.has_env" => Ty::Bool,
+                    "os.random_bytes" => Ty::Bytes,
                     _ => Ty::Unit,
                 }
             }

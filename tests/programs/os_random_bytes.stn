@@ -1,0 +1,19 @@
+// the bytes come from the system and differ every run, so only check their length and spread
+use os
+use random
+
+a = os.random_bytes(32)
+print(a.len())
+// a seed makes random's numbers repeat, but never the system's bytes
+random.seed(7)
+b = os.random_bytes(32)
+print(a != b)
+print(os.random_bytes(0) == b"")
+// more than one request to the system, which gives at most 256 bytes at once on macOS
+big = os.random_bytes(100000)
+print(big.len())
+seen = {}
+for value in big:
+    seen.add(value)
+// missing a value in 100000 bytes is less likely than 2^-500
+print(seen.len())

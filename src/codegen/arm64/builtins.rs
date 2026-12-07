@@ -17,7 +17,7 @@ use crate::codegen::context::{
 };
 use crate::codegen::thread_block::{BLOCK_SIZE, GUARD, STACK_SIZE};
 use crate::codegen::{AssemblyGenerator, Os};
-use crate::stdlib::os::HOSTNAME_BUFFER;
+use crate::stdlib::os::{HOSTNAME_BUFFER, RANDOM_CHUNK};
 
 /// A call into the operating system that the runtime makes.
 ///
@@ -4032,12 +4032,13 @@ fn sysctl(r#gen: &mut dyn AssemblyGenerator, top: i64, second: i64, size: usize)
 
 /// Emits the routines behind the `os` module that the program calls, each named in `used`, under
 /// the same labels and contracts as `x64::builtins::os_runtime`, with arguments in `x0` and
-/// results in `x0`. `cwd_failure` is the failure label for `stone.os_cwd`, needed only if it is
-/// used. The routines that return strings need the string runtime.
+/// results in `x0`. `cwd_failure` and `random_failure` are the failure labels for `stone.os_cwd`
+/// and `stone.os_random_bytes`, each needed only if it is used. The routines that return strings
+/// need the string runtime.
 pub fn os_runtime(
     r#gen: &mut dyn AssemblyGenerator,
     used: &[&str],
-    cwd_failure: &str,
+    (cwd_failure, random_failure): (&str, &str),
     tasks: bool,
 ) {
     let uses = |label: &str| used.contains(&label);
@@ -4232,6 +4233,45 @@ pub fn os_runtime(
         r#gen.emit("\tmov\tx0, sp");
         r#gen.emit("\tbl\tstone.os_copy");
         pop_frame(r#gen, &[]);
+    }
+    if uses("stone.os_random_bytes") {
+        // x19 holds the bytes, x20 how many are left, and x21 where they go; getentropy fills
+        // at most 256 bytes and returns 0, and the call leaves the length in x1 alone
+        let chunk = if macos { 256 } else { RANDOM_CHUNK };
+        r#gen.emit("stone.os_random_bytes:");
+        push_frame(r#gen, &["x19", "x20", "x21"]);
+        r#gen.emit("\tmov\tx20, x0");
+        r#gen.emit("\tbl\tstone.str_new");
+        r#gen.emit("\tmov\tx19, x0");
+        r#gen.emit("\tmov\tx21, x0");
+        r#gen.emit(".Los_random_fill:");
+        r#gen.emit("\tcbz\tx20, .Los_random_done");
+        r#gen.emit("\tmov\tx0, x21");
+        r#gen.emit(&format!("\tmov\tx9, #{chunk}"));
+        r#gen.emit("\tcmp\tx20, x9");
+        r#gen.emit("\tcsel\tx1, x20, x9, lo");
+        r#gen.emit("\tmov\tx2, #0");
+        system_call(r#gen, Sys::Getrandom);
+        if macos {
+            r#gen.emit("\tcbz\tx0, .Los_random_whole");
+        } else {
+            r#gen.emit("\tcmp\tx0, #0");
+            r#gen.emit("\tb.gt\t.Los_random_got");
+        }
+        r#gen.emit("\tcmn\tx0, #4"); // EINTR
+        r#gen.emit("\tb.eq\t.Los_random_fill");
+        r#gen.emit(&format!("\tb\t{random_failure}"));
+        if macos {
+            r#gen.emit(".Los_random_whole:");
+            r#gen.emit("\tmov\tx0, x1");
+        }
+        r#gen.emit(".Los_random_got:");
+        r#gen.emit("\tadd\tx21, x21, x0");
+        r#gen.emit("\tsub\tx20, x20, x0");
+        r#gen.emit("\tb\t.Los_random_fill");
+        r#gen.emit(".Los_random_done:");
+        r#gen.emit("\tmov\tx0, x19");
+        pop_frame(r#gen, &["x19", "x20", "x21"]);
     }
     if uses("stone.os_exit") {
         r#gen.emit("stone.os_exit:");

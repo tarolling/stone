@@ -1,0 +1,314 @@
+// Hashes for TLS, which only stone's own modules may use: SHA-256, SHA-384, and SHA-512 (FIPS
+// 180-4), HMAC (RFC 2104), and HKDF (RFC 5869) with TLS 1.3's HKDF-Expand-Label (RFC 8446).
+//
+// A word is an int: SHA-256's holds 32 bits, masked after each sum, and SHA-512's all 64, since
+// `+` and `*` wrap. A rotation is a shift right or'ed with a multiplication by a power of two,
+// which wraps where `<<` would fail and needs no check, and a shift right of a 64-bit word masks
+// away the sign `>>` copies. Bits above SHA-256's 32 change no bit below them under `+`, `^`,
+// `|`, or `&`, so only a word that is shifted right again is masked.
+
+// A hash function.
+pub enum algorithm:
+    sha256
+    sha384
+    sha512
+
+// A hash being computed: `update` feeds it, and `finish` reads it, leaving it as it was, so TLS
+// can hash its transcript at every step.
+pub struct hasher:
+    hash: algorithm
+    state: list[int]
+    pending: bytes
+    length: int
+
+impl hasher:
+    // Hashes `data` after what came before.
+    fn update(self, data: bytes):
+        block = block_size(self.hash)
+        k = constants(self.hash)
+        i = 0
+        n = data.len()
+        if self.pending.len() > 0:
+            take = block - self.pending.len()
+            if take > n:
+                take = n
+            self.pending += data[0:take]
+            i = take
+            if self.pending.len() == block:
+                self.state = compress(self.hash, self.state, k, self.pending, 0)
+                self.pending = b""
+        while i + block <= n:
+            self.state = compress(self.hash, self.state, k, data, i)
+            i += block
+        if i < n:
+            self.pending += data[i:n]
+        self.length += n
+
+    // The hash of everything fed so far.
+    fn finish(self) -> bytes:
+        block = block_size(self.hash)
+        width = 16
+        if block == 64:
+            width = 8
+        tail = []
+        for b in self.pending:
+            tail.append(b)
+        tail.append(128)
+        while (tail.len() + width) % block != 0:
+            tail.append(0)
+        bits = self.length * 8
+        for i in range(width):
+            shift = 8 * (width - 1 - i)
+            if shift < 64:
+                tail.append(bits >> shift & 255)
+            else:
+                tail.append(0)
+        data = bytes(tail).unwrap()
+        k = constants(self.hash)
+        state = self.state
+        at = 0
+        while at < data.len():
+            state = compress(self.hash, state, k, data, at)
+            at += block
+        out = []
+        word_bytes = block / 16
+        for word in state:
+            for i in range(word_bytes):
+                out.append(word >> 8 * (word_bytes - 1 - i) & 255)
+        ret bytes(out[0:size(self.hash)]).unwrap()
+
+// A hash of nothing yet.
+pub fn start(hash: algorithm) -> hasher:
+    ret hasher(hash=hash, state=initial(hash), pending=b"", length=0)
+
+// The hash of `data`.
+pub fn digest(hash: algorithm, data: bytes) -> bytes:
+    h = start(hash)
+    h.update(data)
+    ret h.finish()
+
+// How many bytes `hash` writes.
+pub fn size(hash: algorithm) -> int:
+    match hash:
+        case algorithm.sha256:
+            ret 32
+        case algorithm.sha384:
+            ret 48
+        case algorithm.sha512:
+            ret 64
+
+// How many bytes `hash` takes at a time.
+pub fn block_size(hash: algorithm) -> int:
+    match hash:
+        case algorithm.sha256:
+            ret 64
+        case _:
+            ret 128
+
+// The HMAC of `data` under `key`.
+pub fn hmac(hash: algorithm, key: bytes, data: bytes) -> bytes:
+    block = block_size(hash)
+    if key.len() > block:
+        key = digest(hash, key)
+    inner = []
+    outer = []
+    for b in key:
+        inner.append(b ^ 0x36)
+        outer.append(b ^ 0x5c)
+    for _ in range(block - key.len()):
+        inner.append(0x36)
+        outer.append(0x5c)
+    h = start(hash)
+    h.update(bytes(inner).unwrap())
+    h.update(data)
+    o = start(hash)
+    o.update(bytes(outer).unwrap())
+    o.update(h.finish())
+    ret o.finish()
+
+// HKDF-Extract: a pseudorandom key from the input keying material `ikm` and `salt`, which is
+// `size(hash)` zeros when empty.
+pub fn extract(hash: algorithm, salt: bytes, ikm: bytes) -> bytes:
+    if salt.len() == 0:
+        salt = zeros(size(hash))
+    ret hmac(hash, salt, ikm)
+
+// HKDF-Expand: `length` bytes of keying material from the pseudorandom key `prk` and `info`, at
+// most 255 times `size(hash)`.
+pub fn expand(hash: algorithm, prk: bytes, info: bytes, length: int) -> bytes:
+    out = b""
+    t = b""
+    i = 1
+    while out.len() < length:
+        t = hmac(hash, prk, t + info + bytes([i]).unwrap())
+        out += t
+        i += 1
+    ret out[0:length]
+
+// TLS 1.3's HKDF-Expand-Label: `length` bytes from `secret` for `label`, which gets the prefix
+// `tls13 `, and `context`.
+pub fn expand_label(hash: algorithm, secret: bytes, label: str, context: bytes, length: int) -> bytes:
+    name = "tls13 ".bytes() + label.bytes()
+    head = bytes([length >> 8 & 255, length & 255, name.len()]).unwrap()
+    info = head + name + bytes([context.len()]).unwrap() + context
+    ret expand(hash, secret, info, length)
+
+// Whether `a` and `b` hold the same bytes, taking as long whichever byte differs, for comparing
+// a secret such as a tag.
+pub fn equal(a: bytes, b: bytes) -> bool:
+    if a.len() != b.len():
+        ret false
+    differ = 0
+    for i in range(a.len()):
+        differ = differ | a[i] ^ b[i]
+    ret differ == 0
+
+// `n` zero bytes.
+pub fn zeros(n: int) -> bytes:
+    xs = []
+    for _ in range(n):
+        xs.append(0)
+    ret bytes(xs).unwrap()
+
+// The state `hash` starts from.
+fn initial(hash: algorithm) -> list[int]:
+    match hash:
+        case algorithm.sha256:
+            k = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a]
+            k.extend([0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19])
+            ret k
+        case algorithm.sha384:
+            k = [-3766243637369397544, 7105036623409894663, -7973340178411365097, 1526699215303891257]
+            k.extend([7436329637833083697, -8163818279084223215, -2662702644619276377, 5167115440072839076])
+            ret k
+        case algorithm.sha512:
+            k = [7640891576956012808, -4942790177534073029, 4354685564936845355, -6534734903238641935]
+            k.extend([5840696475078001361, -7276294671716946913, 2270897969802886507, 6620516959819538809])
+            ret k
+
+// The round constants of `hash`, SHA-512's written as signed 64-bit ints.
+fn constants(hash: algorithm) -> list[int]:
+    match hash:
+        case algorithm.sha256:
+            k = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5]
+            k.extend([0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174])
+            k.extend([0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da])
+            k.extend([0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967])
+            k.extend([0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85])
+            k.extend([0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070])
+            k.extend([0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3])
+            k.extend([0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2])
+            ret k
+        case _:
+            k = [4794697086780616226, 8158064640168781261, -5349999486874862801, -1606136188198331460]
+            k.extend([4131703408338449720, 6480981068601479193, -7908458776815382629, -6116909921290321640])
+            k.extend([-2880145864133508542, 1334009975649890238, 2608012711638119052, 6128411473006802146])
+            k.extend([8268148722764581231, -9160688886553864527, -7215885187991268811, -4495734319001033068])
+            k.extend([-1973867731355612462, -1171420211273849373, 1135362057144423861, 2597628984639134821])
+            k.extend([3308224258029322869, 5365058923640841347, 6679025012923562964, 8573033837759648693])
+            k.extend([-7476448914759557205, -6327057829258317296, -5763719355590565569, -4658551843659510044])
+            k.extend([-4116276920077217854, -3051310485924567259, 489312712824947311, 1452737877330783856])
+            k.extend([2861767655752347644, 3322285676063803686, 5560940570517711597, 5996557281743188959])
+            k.extend([7280758554555802590, 8532644243296465576, -9096487096722542874, -7894198246740708037])
+            k.extend([-6719396339535248540, -6333637450476146687, -4446306890439682159, -4076793802049405392])
+            k.extend([-3345356375505022440, -2983346525034927856, -860691631967231958, 1182934255886127544])
+            k.extend([1847814050463011016, 2177327727835720531, 2830643537854262169, 3796741975233480872])
+            k.extend([4115178125766777443, 5681478168544905931, 6601373596472566643, 7507060721942968483])
+            k.extend([8399075790359081724, 8693463985226723168, -8878714635349349518, -8302665154208450068])
+            k.extend([-8016688836872298968, -6606660893046293015, -4685533653050689259, -4147400797238176981])
+            k.extend([-3880063495543823972, -3348786107499101689, -1523767162380948706, -757361751448694408])
+            k.extend([500013540394364858, 748580250866718886, 1242879168328830382, 1977374033974150939])
+            k.extend([2944078676154940804, 3659926193048069267, 4368137639120453308, 4836135668995329356])
+            k.extend([5532061633213252278, 6448918945643986474, 6902733635092675308, 7801388544844847127])
+            ret k
+
+// `state` after the block of `data` at `at`.
+fn compress(hash: algorithm, state: list[int], k: list[int], data: bytes, at: int) -> list[int]:
+    match hash:
+        case algorithm.sha256:
+            ret compress256(state, k, data, at)
+        case _:
+            ret compress512(state, k, data, at)
+
+// The four bytes at `at` of `data`, most significant first.
+fn get32(data: bytes, at: int) -> int:
+    ret data[at] * 0x1000000 | data[at + 1] * 0x10000 | data[at + 2] * 0x100 | data[at + 3]
+
+fn compress256(state: list[int], k: list[int], data: bytes, at: int) -> list[int]:
+    w = []
+    for i in range(16):
+        w.append(get32(data, at + 4 * i))
+    for i in range(16, 64):
+        x = w[i - 15]
+        y = w[i - 2]
+        s0 = (x >> 7 | x * 0x2000000) ^ (x >> 18 | x * 0x4000) ^ x >> 3
+        s1 = (y >> 17 | y * 0x8000) ^ (y >> 19 | y * 0x2000) ^ y >> 10
+        w.append(w[i - 16] + s0 + w[i - 7] + s1 & 0xFFFFFFFF)
+    a = state[0]
+    b = state[1]
+    c = state[2]
+    d = state[3]
+    e = state[4]
+    f = state[5]
+    g = state[6]
+    h = state[7]
+    for i in range(64):
+        t1 = h + ((e >> 6 | e * 0x4000000) ^ (e >> 11 | e * 0x200000) ^ (e >> 25 | e * 0x80)) + (e & f ^ ~e & g) + k[i] + w[i]
+        t2 = ((a >> 2 | a * 0x40000000) ^ (a >> 13 | a * 0x80000) ^ (a >> 22 | a * 0x400)) + (a & b ^ a & c ^ b & c)
+        h = g
+        g = f
+        f = e
+        e = d + t1 & 0xFFFFFFFF
+        d = c
+        c = b
+        b = a
+        a = t1 + t2 & 0xFFFFFFFF
+    state[0] = state[0] + a & 0xFFFFFFFF
+    state[1] = state[1] + b & 0xFFFFFFFF
+    state[2] = state[2] + c & 0xFFFFFFFF
+    state[3] = state[3] + d & 0xFFFFFFFF
+    state[4] = state[4] + e & 0xFFFFFFFF
+    state[5] = state[5] + f & 0xFFFFFFFF
+    state[6] = state[6] + g & 0xFFFFFFFF
+    state[7] = state[7] + h & 0xFFFFFFFF
+    ret state
+
+fn compress512(state: list[int], k: list[int], data: bytes, at: int) -> list[int]:
+    w = []
+    for i in range(16):
+        j = at + 8 * i
+        w.append(get32(data, j) * 0x100000000 | get32(data, j + 4))
+    for i in range(16, 80):
+        x = w[i - 15]
+        y = w[i - 2]
+        s0 = (x >> 1 & 0x7fffffffffffffff | x * 0x4000000000000000 * 2) ^ (x >> 8 & 0xffffffffffffff | x * 0x100000000000000) ^ (x >> 7 & 0x1ffffffffffffff)
+        s1 = (y >> 19 & 0x1fffffffffff | y * 0x200000000000) ^ (y >> 61 & 0x7 | y * 0x8) ^ (y >> 6 & 0x3ffffffffffffff)
+        w.append(w[i - 16] + s0 + w[i - 7] + s1)
+    a = state[0]
+    b = state[1]
+    c = state[2]
+    d = state[3]
+    e = state[4]
+    f = state[5]
+    g = state[6]
+    h = state[7]
+    for i in range(80):
+        t1 = h + ((e >> 14 & 0x3ffffffffffff | e * 0x4000000000000) ^ (e >> 18 & 0x3fffffffffff | e * 0x400000000000) ^ (e >> 41 & 0x7fffff | e * 0x800000)) + (e & f ^ ~e & g) + k[i] + w[i]
+        t2 = ((a >> 28 & 0xfffffffff | a * 0x1000000000) ^ (a >> 34 & 0x3fffffff | a * 0x40000000) ^ (a >> 39 & 0x1ffffff | a * 0x2000000)) + (a & b ^ a & c ^ b & c)
+        h = g
+        g = f
+        f = e
+        e = d + t1
+        d = c
+        c = b
+        b = a
+        a = t1 + t2
+    state[0] += a
+    state[1] += b
+    state[2] += c
+    state[3] += d
+    state[4] += e
+    state[5] += f
+    state[6] += g
+    state[7] += h
+    ret state

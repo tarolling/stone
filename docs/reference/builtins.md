@@ -1308,6 +1308,26 @@ from unless something changed it. It stops the program with
 `could not read the current directory` if the directory cannot be read, such as after it was
 deleted.
 
+### `os.random_bytes`
+
+```text
+os.random_bytes(n: int) -> bytes
+```
+
+Returns `n` random bytes from the operating system (`getrandom` on Linux, `getentropy` on macOS,
+`BCryptGenRandom` on Windows), fit for keys, tokens, and other secrets. Unlike the `random`
+module's numbers, they never repeat between runs, and `random.seed` does not change them.
+It stops the program with `negative byte count (count -1)` for `n` of `-1`, and with
+`could not read random bytes from the system` in the rare case that the system has none to
+give.
+
+```stone
+use os
+
+token = os.random_bytes(16)
+print(token.len())
+```
+
 ### `os.exit`
 
 ```text

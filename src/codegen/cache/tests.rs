@@ -23,6 +23,17 @@ fn age_segments(dir: &Path, age: Duration) {
     }
 }
 
+/// Moves the segment files of `dir` back by `by` from when each was last written, so segments
+/// aged in turn keep the order they were written in.
+///
+/// For example, pushing back a segment written a minute ago by a minute makes it two minutes old.
+fn push_back(dir: &Path, by: Duration) {
+    for (path, _, modified) in segment_files(dir) {
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(modified - by).unwrap();
+    }
+}
+
 fn identity_dir(root: &Path, identity: &str) -> PathBuf {
     root.join(LAYOUT).join(identity)
 }
@@ -115,7 +126,7 @@ fn a_store_over_its_cap_deletes_the_oldest_segments_of_any_build() {
         store.finish().unwrap();
         // each written a minute apart, the oldest first
         for dir in [identity_dir(&root, "old"), identity_dir(&root, "a")] {
-            age_segments(&dir, Duration::from_secs(60));
+            push_back(&dir, Duration::from_secs(60));
         }
     }
     let size = segment_files(&identity_dir(&root, "a"))[0].1;

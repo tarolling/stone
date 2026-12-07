@@ -1,15 +1,20 @@
 //! The cryptography TLS needs, written in stone as internal modules that only stone's own
 //! modules may use, so both backends compute it alike on every target.
 //!
-//! `crypto_hash` holds SHA-256, SHA-384, SHA-512, HMAC, and HKDF, and `crypto_aead`
-//! ChaCha20-Poly1305 and AES-GCM. Each module's vectors are a
+//! `crypto_hash` holds SHA-256, SHA-384, SHA-512, HMAC, and HKDF, `crypto_aead`
+//! ChaCha20-Poly1305 and AES-GCM, `crypto_bignum` Montgomery arithmetic modulo an odd number,
+//! `crypto_ec` X25519 and P-256 and P-384 ECDH and ECDSA verification, and `crypto_rsa` RSA
+//! PKCS #1 v1.5 and PSS verification. Each module's vectors are a
 //! program in `src/stdlib/crypto/` beside the output it must print, which the tests here run
 //! under the interpreter and compiled.
 
 /// The modules, by name with their source.
-pub const INTERNAL_SOURCES: [(&str, &str); 2] = [
+pub const INTERNAL_SOURCES: [(&str, &str); 5] = [
     ("crypto_hash", include_str!("crypto_hash.stn")),
     ("crypto_aead", include_str!("crypto_aead.stn")),
+    ("crypto_bignum", include_str!("crypto_bignum.stn")),
+    ("crypto_ec", include_str!("crypto_ec.stn")),
+    ("crypto_rsa", include_str!("crypto_rsa.stn")),
 ];
 
 #[cfg(test)]
@@ -151,5 +156,15 @@ mod tests {
     #[test]
     fn chacha20_poly1305_and_aes_gcm_match_their_vectors() {
         vectors_hold("aead");
+    }
+
+    #[test]
+    fn x25519_and_the_nist_curves_match_their_vectors() {
+        vectors_hold("ec");
+    }
+
+    #[test]
+    fn rsa_signatures_match_their_vectors() {
+        vectors_hold("rsa");
     }
 }

@@ -1,0 +1,36 @@
+rsa 2048 pkcs1 sha256 true
+rsa 2048 pss sha256 true
+rsa 2048 pkcs1 sha384 true
+rsa 2048 pss sha384 true
+rsa 2048 pkcs1 sha512 true
+rsa 2048 pss sha512 true
+rsa pkcs1 good true
+rsa pkcs1 other message false
+rsa pkcs1 flipped false
+rsa pkcs1 other hash false
+rsa pkcs1 short false
+rsa pkcs1 modulus false
+rsa pkcs1 as pss false
+rsa pss good true
+rsa pss other message false
+rsa pss flipped false
+rsa pss other hash false
+rsa pss short salt false
+rsa 2049 pkcs1 sha256 true
+rsa 2049 pss sha256 true
+rsa 2049 pkcs1 sha384 true
+rsa 2049 pss sha384 true
+rsa 2049 pkcs1 sha512 true
+rsa 2049 pss sha512 true
+rsa 3072 pkcs1 sha256 true
+rsa 3072 pss sha256 true
+rsa 3072 pkcs1 sha384 true
+rsa 3072 pss sha384 true
+rsa 3072 pkcs1 sha512 true
+rsa 3072 pss sha512 true
+rsa 4096 pkcs1 sha256 true
+rsa 4096 pss sha256 true
+rsa 4096 pkcs1 sha384 true
+rsa 4096 pss sha384 true
+rsa 4096 pkcs1 sha512 true
+rsa 4096 pss sha512 true

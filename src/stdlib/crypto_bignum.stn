@@ -1,0 +1,241 @@
+// Arithmetic modulo an odd number, for P-256, P-384, and RSA, which only stone's own modules may
+// use.
+//
+// A number is a list of 30-bit limbs, least significant first, as many as its modulus has, so
+// two limbs' products plus two more limbs fit in an int. Products are Montgomery's: `mul(a, b,
+// m)` is a times b divided by R, where R is 2 to the power of 30 times the modulus's limbs, so a number
+// in Montgomery form, x times R, stays in it. `add`, `sub`, and `mul` never branch on or index
+// by their numbers, so a secret's time does not show; the rest work on public numbers.
+
+// The bits in a limb.
+const limb_bits = 30
+
+// A limb's bits all set.
+const limb_mask = 0x3FFFFFFF
+
+// An odd modulus greater than 1, with what Montgomery's products need.
+pub struct modulus:
+    n: list[int]
+    size: int
+    // minus the inverse of n modulo 2 to the 30th
+    n0: int
+    // R and R squared modulo n, the Montgomery forms of 1 and of R
+    one: list[int]
+    r2: list[int]
+
+// The modulus `n`, an odd number written most significant byte first.
+pub fn new(n: bytes) -> modulus:
+    length = bit_length(n)
+    size = length / limb_bits + 1
+    limbs = from_bytes(n, size)
+    // Newton's iteration doubles the bits of the inverse each time
+    inverse = 1
+    for _ in range(5):
+        inverse = inverse * (2 - limbs[0] * inverse) & limb_mask
+    n0 = -inverse & limb_mask
+    // R modulo n: the largest power of 2 below n, doubled up to R
+    one = zero(size)
+    top = length - 1
+    one[top / limb_bits] = 1 << top % limb_bits
+    for _ in range(limb_bits * size - top):
+        one = add_limbs(one, one, limbs)
+    two = add_limbs(one, one, limbs)
+    m = modulus(n=limbs, size=size, n0=n0, one=one, r2=[])
+    // two is the Montgomery form of 2, and 2 to the power of limb_bits times the limbs is R
+    m.r2 = power_int(two, limb_bits * size, m)
+    ret m
+
+// How many bits `data` has, written most significant byte first, without leading zeros.
+pub fn bit_length(data: bytes) -> int:
+    for i in range(data.len()):
+        if data[i] != 0:
+            bits = 8
+            while data[i] >> bits - 1 == 0:
+                bits -= 1
+            ret 8 * (data.len() - i - 1) + bits
+    ret 0
+
+// `data`, written most significant byte first, as `size` limbs, which must hold it.
+pub fn from_bytes(data: bytes, size: int) -> list[int]:
+    limbs = []
+    value = 0
+    bits = 0
+    i = data.len() - 1
+    while i >= 0:
+        value = value | data[i] << bits
+        bits += 8
+        if bits >= limb_bits:
+            limbs.append(value & limb_mask)
+            value = value >> limb_bits
+            bits -= limb_bits
+        i -= 1
+    limbs.append(value)
+    while limbs.len() < size:
+        limbs.append(0)
+    ret limbs[0:size]
+
+// The number `x` as `length` bytes, most significant first, which must hold it.
+pub fn to_bytes(x: list[int], length: int) -> bytes:
+    out = []
+    value = 0
+    bits = 0
+    for limb in x:
+        value = value | limb << bits
+        bits += limb_bits
+        while bits >= 8:
+            out.append(value & 255)
+            value = value >> 8
+            bits -= 8
+    out.append(value & 255)
+    while out.len() < length:
+        out.append(0)
+    big = []
+    for i in range(length):
+        big.append(out[length - 1 - i])
+    ret bytes(big).unwrap()
+
+// `size` zero limbs.
+pub fn zero(size: int) -> list[int]:
+    xs = []
+    for _ in range(size):
+        xs.append(0)
+    ret xs
+
+// Whether `x` is zero.
+pub fn is_zero(x: list[int]) -> bool:
+    for limb in x:
+        if limb != 0:
+            ret false
+    ret true
+
+// Whether `a` is less than `b`, both of as many limbs.
+pub fn less(a: list[int], b: list[int]) -> bool:
+    i = a.len() - 1
+    while i >= 0:
+        if a[i] != b[i]:
+            ret a[i] < b[i]
+        i -= 1
+    ret false
+
+// Bit `i` of `x`, 0 or 1.
+pub fn bit(x: list[int], i: int) -> int:
+    ret x[i / limb_bits] >> i % limb_bits & 1
+
+// `a` if `bit` is 1, else `b`, taking as long either way.
+pub fn select(bit: int, a: list[int], b: list[int]) -> list[int]:
+    take = -bit
+    ret a & take | b & ~take
+
+// `a` plus `b` modulo `m`, both less than it.
+pub fn add(a: list[int], b: list[int], m: modulus) -> list[int]:
+    ret add_limbs(a, b, m.n)
+
+// `a` minus `b` modulo `m`, both less than it.
+pub fn sub(a: list[int], b: list[int], m: modulus) -> list[int]:
+    out = []
+    borrow = 0
+    for i in range(m.size):
+        x = a[i] - b[i] + borrow
+        out.append(x & limb_mask)
+        borrow = x >> limb_bits
+    // add the modulus back if that went below zero
+    carry = 0
+    for i in range(m.size):
+        x = out[i] + (m.n[i] & borrow) + carry
+        out[i] = x & limb_mask
+        carry = x >> limb_bits
+    ret out
+
+// `a` plus `b` modulo `n`, as limbs.
+fn add_limbs(a: list[int], b: list[int], n: list[int]) -> list[int]:
+    out = []
+    carry = 0
+    for i in range(n.len()):
+        x = a[i] + b[i] + carry
+        out.append(x & limb_mask)
+        carry = x >> limb_bits
+    ret minus_if_above(out, carry, n)
+
+// `x`, plus `top` times R, less `n` if that is not below `n`, for an `x` less than twice `n`.
+fn minus_if_above(x: list[int], top: int, n: list[int]) -> list[int]:
+    less_n = []
+    borrow = 0
+    for i in range(n.len()):
+        d = x[i] - n[i] + borrow
+        less_n.append(d & limb_mask)
+        borrow = d >> limb_bits
+    // all ones when the difference is negative, so x stays
+    keep = top + borrow >> 63
+    ret x & keep | less_n & ~keep
+
+// The Montgomery product of `a` and `b` modulo `m`, a times b divided by R, multiplying and
+// reducing in one pass over the limbs.
+pub fn mul(a: list[int], b: list[int], m: modulus) -> list[int]:
+    s = m.size
+    n = m.n
+    t = zero(s + 1)
+    for i in range(s):
+        ai = a[i]
+        // add the multiple of n that clears the lowest limb, then drop it
+        x = t[0] + ai * b[0]
+        q = x * m.n0 & limb_mask
+        c = x + q * n[0] >> limb_bits
+        for j in range(1, s):
+            x = t[j] + ai * b[j] + q * n[j] + c
+            t[j - 1] = x & limb_mask
+            c = x >> limb_bits
+        x = t[s] + c
+        t[s - 1] = x & limb_mask
+        t[s] = x >> limb_bits
+    ret minus_if_above(t[0:s], t[s], n)
+
+// `x` in Montgomery form.
+pub fn to_mont(x: list[int], m: modulus) -> list[int]:
+    ret mul(x, m.r2, m)
+
+// `x`, in Montgomery form, back out of it.
+pub fn from_mont(x: list[int], m: modulus) -> list[int]:
+    unit = zero(m.size)
+    unit[0] = 1
+    ret mul(x, unit, m)
+
+// `x`, in Montgomery form, to the power `exponent`, written most significant byte first, which
+// is public, in Montgomery form.
+pub fn power(x: list[int], exponent: bytes, m: modulus) -> list[int]:
+    result = m.one
+    for octet in exponent:
+        for i in range(8):
+            result = mul(result, result, m)
+            if octet >> 7 - i & 1 == 1:
+                result = mul(result, x, m)
+    ret result
+
+// `x`, in Montgomery form, to the power `exponent`, in Montgomery form.
+fn power_int(x: list[int], exponent: int, m: modulus) -> list[int]:
+    result = m.one
+    bit = 1
+    while bit * 2 <= exponent:
+        bit = bit * 2
+    while bit > 0:
+        result = mul(result, result, m)
+        if exponent & bit != 0:
+            result = mul(result, x, m)
+        bit = bit / 2
+    ret result
+
+// `data`, a number written most significant byte first, less two.
+pub fn less_two(data: bytes) -> bytes:
+    out = []
+    for b in data:
+        out.append(b)
+    i = out.len() - 1
+    borrow = 2
+    while borrow > 0 and i >= 0:
+        x = out[i] - borrow
+        borrow = 0
+        if x < 0:
+            x += 256
+            borrow = 1
+        out[i] = x
+        i -= 1
+    ret bytes(out).unwrap()

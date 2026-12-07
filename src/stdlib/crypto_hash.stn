@@ -163,6 +163,37 @@ pub fn equal(a: bytes, b: bytes) -> bool:
         differ = differ | a[i] ^ b[i]
     ret differ == 0
 
+// `data` written in lowercase hex.
+pub fn hex(data: bytes) -> str:
+    digits = "0123456789abcdef"
+    out = ""
+    for b in data:
+        out += digits[b >> 4] + digits[b & 15]
+    ret out
+
+// The bytes that the hex digits `text` write, two a byte, upper or lower case, ignoring what
+// comes after the last pair or after a character that is no digit.
+pub fn unhex(text: str) -> bytes:
+    out = []
+    data = text.bytes()
+    for i in range(data.len() / 2):
+        high = digit(data[2 * i])
+        low = digit(data[2 * i + 1])
+        if high < 0 or low < 0:
+            ret bytes(out).unwrap()
+        out.append(high * 16 + low)
+    ret bytes(out).unwrap()
+
+// The value of the hex digit `c`, or -1.
+fn digit(c: int) -> int:
+    if c >= 48 and c <= 57:
+        ret c - 48
+    if c >= 97 and c <= 102:
+        ret c - 87
+    if c >= 65 and c <= 70:
+        ret c - 55
+    ret -1
+
 // `n` zero bytes.
 pub fn zeros(n: int) -> bytes:
     xs = []

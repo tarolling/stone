@@ -1,0 +1,106 @@
+// RSA signature verification for TLS, which only stone's own modules may use: PKCS #1 v1.5 and
+// PSS (RFC 8017), with SHA-256, SHA-384, or SHA-512.
+//
+// Every number here is public, so nothing needs to take the same time for every input.
+use crypto_bignum
+use crypto_hash
+use crypto_hash.algorithm
+
+// A public key: its modulus and exponent, each written most significant byte first.
+pub struct public_key:
+    n: bytes
+    e: bytes
+
+// The encoded message inside `signature`, as many bytes as the modulus, if it is a number below
+// the modulus.
+fn recover(key: public_key, signature: bytes) -> option[bytes]:
+    n = strip(key.n)
+    if signature.len() != n.len() or n.len() == 0 or n[n.len() - 1] & 1 == 0:
+        ret none
+    m = crypto_bignum.new(n)
+    s = crypto_bignum.from_bytes(signature, m.size)
+    if not crypto_bignum.less(s, m.n):
+        ret none
+    x = crypto_bignum.power(crypto_bignum.to_mont(s, m), key.e, m)
+    ret some(crypto_bignum.to_bytes(crypto_bignum.from_mont(x, m), n.len()))
+
+// `data` without its leading zero bytes.
+fn strip(data: bytes) -> bytes:
+    i = 0
+    while i < data.len() and data[i] == 0:
+        i += 1
+    ret data[i:data.len()]
+
+// The DER encoding of the `DigestInfo` that comes before a hash of `hash`.
+fn digest_info(hash: algorithm) -> bytes:
+    match hash:
+        case algorithm.sha256:
+            ret crypto_hash.unhex("3031300d060960864801650304020105000420")
+        case algorithm.sha384:
+            ret crypto_hash.unhex("3041300d060960864801650304020205000430")
+        case algorithm.sha512:
+            ret crypto_hash.unhex("3051300d060960864801650304020305000440")
+
+// Whether `signature` is a PKCS #1 v1.5 signature of `message` hashed with `hash` by `key`.
+pub fn verify_pkcs1(key: public_key, hash: algorithm, message: bytes, signature: bytes) -> bool:
+    match recover(key, signature):
+        case none:
+            ret false
+        case some(encoded):
+            t = digest_info(hash) + crypto_hash.digest(hash, message)
+            if encoded.len() < t.len() + 11:
+                ret false
+            padding = []
+            for _ in range(encoded.len() - t.len() - 3):
+                padding.append(0xff)
+            ret encoded == b"\x00\x01" + bytes(padding).unwrap() + b"\x00" + t
+
+// MGF1 with `hash`: `length` bytes from `seed`.
+fn mgf1(hash: algorithm, seed: bytes, length: int) -> bytes:
+    out = b""
+    counter = 0
+    while out.len() < length:
+        c = bytes([counter >> 24 & 255, counter >> 16 & 255, counter >> 8 & 255, counter & 255]).unwrap()
+        out += crypto_hash.digest(hash, seed + c)
+        counter += 1
+    ret out[0:length]
+
+// Whether `signature` is a PSS signature of `message` hashed with `hash` by `key`, with MGF1 of
+// the same hash and a salt as long as the hash, as TLS 1.3 requires.
+pub fn verify_pss(key: public_key, hash: algorithm, message: bytes, signature: bytes) -> bool:
+    match recover(key, signature):
+        case none:
+            ret false
+        case some(recovered):
+            h_len = crypto_hash.size(hash)
+            salt_len = h_len
+            em_bits = crypto_bignum.bit_length(strip(key.n)) - 1
+            em_len = (em_bits + 7) / 8
+            // the encoded message is the last em_len bytes, and any before it are zero
+            for i in range(recovered.len() - em_len):
+                if recovered[i] != 0:
+                    ret false
+            em = recovered[recovered.len() - em_len:recovered.len()]
+            if em_len < h_len + salt_len + 2 or em[em_len - 1] != 0xbc:
+                ret false
+            masked = em[0:em_len - h_len - 1]
+            h = em[em_len - h_len - 1:em_len - 1]
+            // the bits above em_bits must be zero
+            unused = 8 * em_len - em_bits
+            top_mask = 255 >> unused
+            if masked[0] & ~top_mask & 255 != 0:
+                ret false
+            mask = mgf1(hash, h, masked.len())
+            db = []
+            for i in range(masked.len()):
+                db.append(masked[i] ^ mask[i])
+            db[0] = db[0] & top_mask
+            ones_at = em_len - h_len - salt_len - 2
+            for i in range(ones_at):
+                if db[i] != 0:
+                    ret false
+            if db[ones_at] != 1:
+                ret false
+            salt = bytes(db[db.len() - salt_len:db.len()]).unwrap()
+            expected = crypto_hash.digest(hash, crypto_hash.zeros(8) + crypto_hash.digest(hash, message) + salt)
+            ret expected == h

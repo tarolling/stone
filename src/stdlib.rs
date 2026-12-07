@@ -93,7 +93,7 @@ pub static SOURCE_MODULES: [(&str, &str); 4] = [
 
 /// The modules written in stone that only stone's own modules may use, as they may use
 /// [`INTERNAL_MODULES`], by name with their source.
-pub static INTERNAL_SOURCE_MODULES: [(&str, &str); 12] = [
+pub static INTERNAL_SOURCE_MODULES: [(&str, &str); 15] = [
     gui::INTERNAL_SOURCES[0],
     gui::INTERNAL_SOURCES[1],
     gui::INTERNAL_SOURCES[2],
@@ -106,6 +106,9 @@ pub static INTERNAL_SOURCE_MODULES: [(&str, &str); 12] = [
     (gpu::LOAD_MODULE, gpu::LOAD_SOURCE),
     crypto::INTERNAL_SOURCES[0],
     crypto::INTERNAL_SOURCES[1],
+    crypto::INTERNAL_SOURCES[2],
+    crypto::INTERNAL_SOURCES[3],
+    crypto::INTERNAL_SOURCES[4],
 ];
 
 /// Returns the builtin module named `name`, internal ones included.

@@ -1,0 +1,399 @@
+// Elliptic curves for TLS, which only stone's own modules may use: X25519 (RFC 7748), and P-256
+// and P-384 (FIPS 186-5, SEC 1) with ECDSA verification and ECDH.
+//
+// X25519 keeps a number modulo 2 to the 255th minus 19 as 16 signed limbs of 16 bits, as
+// TweetNaCl does, carrying only after products. P-256 and P-384 points are projective, in
+// `crypto_bignum`'s Montgomery form, and added by Renes, Costello, and Batina's complete formula
+// for a = -3, which also doubles and handles the point at infinity, so a secret scalar is
+// multiplied without branching on it.
+use crypto_bignum
+use crypto_bignum.modulus
+use crypto_hash
+use crypto_hash.algorithm
+use os
+
+// X25519
+
+// A number modulo 2 to the 255th minus 19 from its 32 bytes, least significant first, without
+// the top bit.
+fn fe_unpack(data: bytes) -> list[int]:
+    o = []
+    for i in range(16):
+        o.append(data[2 * i] + data[2 * i + 1] * 256)
+    o[15] = o[15] & 0x7fff
+    ret o
+
+// `o` with every limb's carry moved up, the top one's coming around as 38 times it.
+fn fe_carry(o: list[int]) -> list[int]:
+    for i in range(15):
+        c = o[i] >> 16
+        o[i] = o[i] & 0xffff
+        o[i + 1] += c
+    c = o[15] >> 16
+    o[15] = o[15] & 0xffff
+    o[0] += 38 * c
+    ret o
+
+// `a` times `b`.
+fn fe_mul(a: list[int], b: list[int]) -> list[int]:
+    t = crypto_bignum.zero(31)
+    for i in range(16):
+        ai = a[i]
+        for j in range(16):
+            t[i + j] += ai * b[j]
+    o = []
+    for i in range(15):
+        o.append(t[i] + 38 * t[i + 16])
+    o.append(t[15])
+    ret fe_carry(fe_carry(o))
+
+// `a` and `b` swapped if `bit` is 1, taking as long either way.
+fn fe_swap(a: list[int], b: list[int], bit: int) -> tuple[list[int], list[int]]:
+    t = (a ^ b) & -bit
+    ret (a ^ t, b ^ t)
+
+// The inverse of `x`, as `x` to the power 2 to the 255th minus 21.
+fn fe_invert(x: list[int]) -> list[int]:
+    c = x
+    i = 253
+    while i >= 0:
+        c = fe_mul(c, c)
+        if i != 2 and i != 4:
+            c = fe_mul(c, x)
+        i -= 1
+    ret c
+
+// The 32 bytes of `n` fully reduced, least significant first.
+fn fe_pack(n: list[int]) -> bytes:
+    t = fe_carry(fe_carry(fe_carry(n)))
+    for _ in range(2):
+        // t minus the modulus, kept when that is not negative
+        m = []
+        m.append(t[0] - 0xffed)
+        for i in range(1, 15):
+            m.append(t[i] - 0xffff - (m[i - 1] >> 16 & 1))
+            m[i - 1] = m[i - 1] & 0xffff
+        m.append(t[15] - 0x7fff - (m[14] >> 16 & 1))
+        negative = m[15] >> 16 & 1
+        m[14] = m[14] & 0xffff
+        t, m = fe_swap(t, m, 1 - negative)
+    out = []
+    for limb in t:
+        out.append(limb & 255)
+        out.append(limb >> 8 & 255)
+    ret bytes(out).unwrap()
+
+// The X25519 function: the 32-byte scalar `scalar` times the point with 32-byte u-coordinate
+// `u`, as RFC 7748 defines it.
+pub fn x25519(scalar: bytes, u: bytes) -> bytes:
+    z = []
+    for octet in scalar:
+        z.append(octet)
+    z[31] = z[31] & 127 | 64
+    z[0] = z[0] & 248
+    x = fe_unpack(u)
+    one = crypto_bignum.zero(16)
+    one[0] = 1
+    a = one
+    b = x
+    c = crypto_bignum.zero(16)
+    d = one
+    constant = crypto_bignum.zero(16)
+    constant[0] = 0xdb41
+    constant[1] = 1
+    i = 254
+    while i >= 0:
+        bit = z[i >> 3] >> (i & 7) & 1
+        a, b = fe_swap(a, b, bit)
+        c, d = fe_swap(c, d, bit)
+        e = a + c
+        a = a - c
+        c = b + d
+        b = b - d
+        d = fe_mul(e, e)
+        f = fe_mul(a, a)
+        a = fe_mul(c, a)
+        c = fe_mul(b, e)
+        e = a + c
+        a = a - c
+        b = fe_mul(a, a)
+        c = d - f
+        a = fe_mul(c, constant)
+        a = a + d
+        c = fe_mul(c, a)
+        a = fe_mul(d, f)
+        d = fe_mul(b, x)
+        b = fe_mul(e, e)
+        a, b = fe_swap(a, b, bit)
+        c, d = fe_swap(c, d, bit)
+        i -= 1
+    ret fe_pack(fe_mul(a, fe_invert(c)))
+
+// The X25519 public key of the 32-byte secret `scalar`.
+pub fn x25519_base(scalar: bytes) -> bytes:
+    ret x25519(scalar, b"\x09" + crypto_hash.zeros(31))
+
+// P-256 and P-384
+
+// A short Weierstrass curve with a = -3: its field, its order, and, in Montgomery form, its b
+// and its generator.
+pub struct curve:
+    p: modulus
+    n: modulus
+    b: list[int]
+    gx: list[int]
+    gy: list[int]
+    // bytes in a field element or a scalar
+    size: int
+    // p - 2 and n - 2, the exponents that invert
+    p_less_two: bytes
+    n_less_two: bytes
+
+// A point in projective coordinates, each in Montgomery form; z is zero at infinity.
+pub struct point:
+    x: list[int]
+    y: list[int]
+    z: list[int]
+
+// The curve P-256, also called secp256r1.
+pub fn p256() -> curve:
+    ret make_curve("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff", "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551", "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b", "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296", "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
+
+// The curve P-384, also called secp384r1.
+pub fn p384() -> curve:
+    ret make_curve("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff", "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973", "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef", "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7", "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f")
+
+// The curve with field `p`, order `n`, b `b`, and generator `gx`, `gy`, each in hex.
+fn make_curve(p: str, n: str, b: str, gx: str, gy: str) -> curve:
+    field = crypto_bignum.new(crypto_hash.unhex(p))
+    order = crypto_bignum.new(crypto_hash.unhex(n))
+    size = p.len() / 2
+    ret curve(p=field, n=order, b=element(field, b), gx=element(field, gx), gy=element(field, gy), size=size, p_less_two=crypto_bignum.less_two(crypto_hash.unhex(p)), n_less_two=crypto_bignum.less_two(crypto_hash.unhex(n)))
+
+// The field element written in hex as `text`, in Montgomery form.
+fn element(field: modulus, text: str) -> list[int]:
+    ret crypto_bignum.to_mont(crypto_bignum.from_bytes(crypto_hash.unhex(text), field.size), field)
+
+// The point at infinity.
+fn infinity(c: curve) -> point:
+    ret point(x=crypto_bignum.zero(c.p.size), y=c.p.one, z=crypto_bignum.zero(c.p.size))
+
+// The generator.
+fn generator(c: curve) -> point:
+    ret point(x=c.gx, y=c.gy, z=c.p.one)
+
+// `p` plus `q`, by the complete formula, so either may be infinity or both the same.
+fn add(c: curve, p: point, q: point) -> point:
+    f = c.p
+    t0 = crypto_bignum.mul(p.x, q.x, f)
+    t1 = crypto_bignum.mul(p.y, q.y, f)
+    t2 = crypto_bignum.mul(p.z, q.z, f)
+    t3 = crypto_bignum.add(p.x, p.y, f)
+    t4 = crypto_bignum.add(q.x, q.y, f)
+    t3 = crypto_bignum.mul(t3, t4, f)
+    t4 = crypto_bignum.add(t0, t1, f)
+    t3 = crypto_bignum.sub(t3, t4, f)
+    t4 = crypto_bignum.add(p.y, p.z, f)
+    x3 = crypto_bignum.add(q.y, q.z, f)
+    t4 = crypto_bignum.mul(t4, x3, f)
+    x3 = crypto_bignum.add(t1, t2, f)
+    t4 = crypto_bignum.sub(t4, x3, f)
+    x3 = crypto_bignum.add(p.x, p.z, f)
+    y3 = crypto_bignum.add(q.x, q.z, f)
+    x3 = crypto_bignum.mul(x3, y3, f)
+    y3 = crypto_bignum.add(t0, t2, f)
+    y3 = crypto_bignum.sub(x3, y3, f)
+    z3 = crypto_bignum.mul(c.b, t2, f)
+    x3 = crypto_bignum.sub(y3, z3, f)
+    z3 = crypto_bignum.add(x3, x3, f)
+    x3 = crypto_bignum.add(x3, z3, f)
+    z3 = crypto_bignum.sub(t1, x3, f)
+    x3 = crypto_bignum.add(t1, x3, f)
+    y3 = crypto_bignum.mul(c.b, y3, f)
+    t1 = crypto_bignum.add(t2, t2, f)
+    t2 = crypto_bignum.add(t1, t2, f)
+    y3 = crypto_bignum.sub(y3, t2, f)
+    y3 = crypto_bignum.sub(y3, t0, f)
+    t1 = crypto_bignum.add(y3, y3, f)
+    y3 = crypto_bignum.add(t1, y3, f)
+    t1 = crypto_bignum.add(t0, t0, f)
+    t0 = crypto_bignum.add(t1, t0, f)
+    t0 = crypto_bignum.sub(t0, t2, f)
+    t1 = crypto_bignum.mul(t4, y3, f)
+    t2 = crypto_bignum.mul(t0, y3, f)
+    y3 = crypto_bignum.mul(x3, z3, f)
+    y3 = crypto_bignum.add(y3, t2, f)
+    x3 = crypto_bignum.mul(t3, x3, f)
+    x3 = crypto_bignum.sub(x3, t1, f)
+    z3 = crypto_bignum.mul(t4, z3, f)
+    t1 = crypto_bignum.mul(t3, t0, f)
+    z3 = crypto_bignum.add(z3, t1, f)
+    ret point(x=x3, y=y3, z=z3)
+
+// `p` if `bit` is 1, else `q`, taking as long either way.
+fn select(bit: int, p: point, q: point) -> point:
+    ret point(x=crypto_bignum.select(bit, p.x, q.x), y=crypto_bignum.select(bit, p.y, q.y), z=crypto_bignum.select(bit, p.z, q.z))
+
+// The scalar `k`, `c.size` bytes, times `p`, adding at every bit so the time does not depend on
+// `k`.
+fn multiply(c: curve, k: bytes, p: point) -> point:
+    r = infinity(c)
+    for octet in k:
+        for i in range(8):
+            r = add(c, r, r)
+            r = select(octet >> 7 - i & 1, add(c, r, p), r)
+    ret r
+
+// The affine coordinates of `p`, which is not infinity, out of Montgomery form.
+fn affine(c: curve, p: point) -> tuple[list[int], list[int]]:
+    inverse = crypto_bignum.power(p.z, c.p_less_two, c.p)
+    x = crypto_bignum.from_mont(crypto_bignum.mul(p.x, inverse, c.p), c.p)
+    y = crypto_bignum.from_mont(crypto_bignum.mul(p.y, inverse, c.p), c.p)
+    ret (x, y)
+
+// The point that `data` encodes uncompressed, a 4 then x and y, if it is one on the curve.
+pub fn decode(c: curve, data: bytes) -> option[point]:
+    if data.len() != 1 + 2 * c.size or data[0] != 4:
+        ret none
+    f = c.p
+    x = crypto_bignum.from_bytes(data[1:1 + c.size], f.size)
+    y = crypto_bignum.from_bytes(data[1 + c.size:data.len()], f.size)
+    if not crypto_bignum.less(x, f.n) or not crypto_bignum.less(y, f.n):
+        ret none
+    x = crypto_bignum.to_mont(x, f)
+    y = crypto_bignum.to_mont(y, f)
+    // y squared must be x cubed minus 3x plus b
+    left = crypto_bignum.mul(y, y, f)
+    right = crypto_bignum.mul(crypto_bignum.mul(x, x, f), x, f)
+    three_x = crypto_bignum.add(crypto_bignum.add(x, x, f), x, f)
+    right = crypto_bignum.add(crypto_bignum.sub(right, three_x, f), c.b, f)
+    if left != right:
+        ret none
+    ret some(point(x=x, y=y, z=f.one))
+
+// `p`, which is not infinity, encoded uncompressed.
+pub fn encode(c: curve, p: point) -> bytes:
+    x, y = affine(c, p)
+    ret b"\x04" + crypto_bignum.to_bytes(x, c.size) + crypto_bignum.to_bytes(y, c.size)
+
+// A random secret scalar from 1 to n - 1, `c.size` bytes.
+pub fn new_secret(c: curve) -> bytes:
+    while true:
+        k = os.random_bytes(c.size)
+        limbs = crypto_bignum.from_bytes(k, c.n.size)
+        if not crypto_bignum.is_zero(limbs) and crypto_bignum.less(limbs, c.n.n):
+            ret k
+
+// The public key of the secret scalar `secret`, encoded uncompressed.
+pub fn public_key(c: curve, secret: bytes) -> bytes:
+    ret encode(c, multiply(c, secret, generator(c)))
+
+// The x-coordinate that the secret scalar `secret` and the peer's public key `peer` share, or an
+// error if `peer` is no point on the curve.
+pub fn shared_secret(c: curve, secret: bytes, peer: bytes) -> result[bytes, str]:
+    match decode(c, peer):
+        case none:
+            ret err("the peer's key is not a point on the curve")
+        case some(q):
+            r = multiply(c, secret, q)
+            if crypto_bignum.is_zero(r.z):
+                ret err("the shared point is at infinity")
+            x, _ = affine(c, r)
+            ret ok(crypto_bignum.to_bytes(x, c.size))
+
+// Whether `signature`, an ECDSA signature encoded in DER, is one of `message` hashed with
+// `hash`, by the uncompressed public key `key`.
+pub fn verify(c: curve, key: bytes, hash: algorithm, message: bytes, signature: bytes) -> bool:
+    match signature_values(signature):
+        case none:
+            ret false
+        case some(values):
+            r, s = values
+            ret verify_rs(c, key, hash, message, r, s)
+
+// The integers r and s of the DER `SEQUENCE` of two `INTEGER`s in `data`, without leading
+// zeros, if it holds exactly that.
+fn signature_values(data: bytes) -> option[tuple[bytes, bytes]]:
+    if data.len() < 8 or data[0] != 0x30:
+        ret none
+    at = 2
+    length = data[1]
+    if length == 0x81:
+        length = data[2]
+        at = 3
+    elif length > 0x80:
+        ret none
+    if at + length != data.len():
+        ret none
+    r = b""
+    s = b""
+    for k in range(2):
+        if at + 2 > data.len() or data[at] != 2:
+            ret none
+        n = data[at + 1]
+        at += 2
+        if n == 0 or n > 0x7f or at + n > data.len() or data[at] >= 0x80:
+            ret none
+        value = data[at:at + n]
+        while value.len() > 1 and value[0] == 0:
+            value = value[1:value.len()]
+        if k == 0:
+            r = value
+        else:
+            s = value
+        at += n
+    if at != data.len():
+        ret none
+    ret some((r, s))
+
+// Whether the integers `r` and `s`, written most significant byte first, are an ECDSA signature
+// of `message` hashed with `hash`, by the uncompressed public key `key`.
+pub fn verify_rs(c: curve, key: bytes, hash: algorithm, message: bytes, r: bytes, s: bytes) -> bool:
+    if r.len() > c.size or s.len() > c.size:
+        ret false
+    order = c.n
+    rl = crypto_bignum.from_bytes(r, order.size)
+    sl = crypto_bignum.from_bytes(s, order.size)
+    if crypto_bignum.is_zero(rl) or crypto_bignum.is_zero(sl):
+        ret false
+    if not crypto_bignum.less(rl, order.n) or not crypto_bignum.less(sl, order.n):
+        ret false
+    q = point(x=[], y=[], z=[])
+    match decode(c, key):
+        case none:
+            ret false
+        case some(found):
+            q = found
+    // the hash's leftmost bits, as many as the order has
+    digest = crypto_hash.digest(hash, message)
+    if digest.len() > c.size:
+        digest = digest[0:c.size]
+    e = crypto_bignum.from_bytes(digest, order.size)
+    w = crypto_bignum.power(crypto_bignum.to_mont(sl, order), c.n_less_two, order)
+    u1 = crypto_bignum.mul(e, w, order)
+    u2 = crypto_bignum.mul(rl, w, order)
+    point_sum = twice_multiply(c, u1, generator(c), u2, q)
+    if crypto_bignum.is_zero(point_sum.z):
+        ret false
+    x, _ = affine(c, point_sum)
+    // x is less than p, which is less than twice n
+    x = crypto_bignum.add(x, crypto_bignum.zero(order.size), order)
+    ret x == rl
+
+// `u1` times `p` plus `u2` times `q`, doubling once for both, on public numbers.
+fn twice_multiply(c: curve, u1: list[int], p: point, u2: list[int], q: point) -> point:
+    both = add(c, p, q)
+    r = infinity(c)
+    i = 8 * c.size - 1
+    while i >= 0:
+        r = add(c, r, r)
+        a = crypto_bignum.bit(u1, i)
+        b = crypto_bignum.bit(u2, i)
+        if a == 1 and b == 1:
+            r = add(c, r, both)
+        elif a == 1:
+            r = add(c, r, p)
+        elif b == 1:
+            r = add(c, r, q)
+        i -= 1
+    ret r

@@ -1,8 +1,8 @@
 //! The x86-64 Windows routines behind the internal `gpu_sys` module's reach into NVIDIA's CUDA
 //! driver interface, which the display driver installs as `nvcuda.dll`.
 //!
-//! The driver itself is written in stone, in `gpu_cuda.stn`, as Linux's is in `gpu_nv.stn`; it
-//! needs only three routines from here:
+//! The driver itself is written in stone, in `gpu_cuda.stn`, which Linux shares through
+//! `libcuda.so.1`; on Windows it needs only three routines from here:
 //!
 //! - `stone.gpu_nvcuda` (`gpu_sys.nvcuda()`) loads `nvcuda.dll` from the system directory alone
 //!   (`LoadLibraryExW` with `LOAD_LIBRARY_SEARCH_SYSTEM32`, so no copy beside the program or in

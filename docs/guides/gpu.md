@@ -6,15 +6,14 @@ flag asks for it: each piece of arithmetic such as `xs * 2.0 + ys` becomes a ker
 
 ## What you need
 
-- An NVIDIA GPU and its driver. Linux executables speak to the driver themselves, with no
-  libcuda, and so far know driver version 595 and the Ampere (`sm_86`) and Ada
-  (`sm_89`) generations. Windows executables use `nvcuda.dll` and run on any GPU it supports.
-  `stone build` finds the GPU through `nvidia-smi`, which comes with the driver;
-  `nvidia-smi --query-gpu=name,compute_cap,driver_version --format=csv` shows what it
-  finds (a compute capability of 8.9 is `sm_89`).
-- NVIDIA's `ptxas`, which compiles the kernels to machine code. Linux executables need it, since
-  they run only machine code; Windows ones can leave the PTX to the driver. It needs no GPU and
-  comes in a Python wheel:
+- To run: an NVIDIA GPU from the Maxwell generation (`sm_50`) on, and its driver. Windows
+  executables load `nvcuda.dll`; Linux executables load `libcuda.so.1`, including WSL's, through
+  the system's glibc, which they start inside themselves the first time they reach the GPU
+  (they still need no library to start, and a machine without glibc, such as a musl one,
+  computes on the processor). Nothing else needs installing where the program runs.
+- To build: nothing. Optionally, NVIDIA's `ptxas`, which compiles the kernels to machine code
+  for the common GPUs, so they start without the driver compiling the kernels first. It needs
+  no GPU and comes in a Python wheel:
 
   ```sh
   python3 -m venv ~/.local/share/stone-gpu/venv
@@ -47,23 +46,24 @@ Build it as any program:
 
 ```console
 $ stone build saxpy.stn
-note: measured the GPU, NVIDIA RTX 4000 Ada Generation (sm_89), to decide where arithmetic on lists runs; later builds reuse it
+Compiled build/saxpy
+```
+
+The executable carries the kernels for NVIDIA GPUs, whatever machine built it: as PTX for
+`sm_50`, which the driver of any newer GPU compiles when the program runs, and, when `ptxas`
+runs, as machine code for `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90`, and `sm_120`. So the
+same executable runs on any machine, using the GPU where there is one.
+
+`stone build --no-gpu` writes no GPU code. The `STONE_GPU_DEVICES` environment variable names
+the GPUs to write code for instead (`STONE_GPU_DEVICES=sm_86,sm_89`), and then the build also
+writes each one's kernels beside the executable, as text and, with `ptxas`, as machine code:
+
+```console
+$ STONE_GPU_DEVICES=sm_89 stone build saxpy.stn
 Compiled build/saxpy
 $ ls build
 saxpy  saxpy.s  saxpy.sm_89.cubin  saxpy.sm_89.ptx
 ```
-
-The `.ptx` and `.cubin` files are the kernels as text and as machine code; the executable
-carries both, so it is all you need to run. The first build on a machine also measures its
-GPU, which takes about a second, and keeps what it found in `gpu/` under stone's home
-directory, so later builds measure nothing (see [When the GPU computes](#when-the-gpu-computes)).
-
-`stone build --no-gpu` writes no GPU code. A build for another machine (`--target`) writes
-none either, unless the `STONE_GPU_DEVICES` environment variable names GPUs to write code for
-(`STONE_GPU_DEVICES=sm_86,sm_89`), in which case the program measures the GPU it finds when it
-first reaches such arithmetic. When `stone build` finds no usable GPU, it writes no GPU code
-and, if it measured the GPU, says why, such as
-`note: no GPU code: NVIDIA's driver is missing or unsupported`.
 
 ## Running
 
@@ -73,15 +73,15 @@ $ ./build/saxpy
 1499999500000.0
 ```
 
-When the program cannot use a GPU (no driver, a driver or GPU it does not know, no machine code
-for the GPU), it computes on the processor instead and prints the same thing. The `STONE_GPU`
+When the program cannot use a GPU (no driver, no GPU, no code the GPU runs), it computes on
+the processor instead and prints the same thing. The `STONE_GPU`
 environment variable changes this:
 
 - `STONE_GPU=off` always computes on the processor.
 - `STONE_GPU=always` launches every kernel on the GPU, however short its lists.
 - `STONE_GPU=require` launches every kernel as `always` does, and stops with an error at the
   arithmetic when no GPU ran it, such as
-  `no GPU ran this program's kernels: NVIDIA's driver is missing or unsupported`. Use it to
+  `no GPU ran this program's kernels: libcuda.so.1 could not be loaded`. Use it to
   check that the GPU really runs your program:
 
   ```console
@@ -98,12 +98,15 @@ PS> $env:STONE_GPU = "require"; .\build\saxpy.exe
 1499999500000.0
 ```
 
-On Linux, `strace` shows the program opening the driver's devices:
+On Linux, `LD_DEBUG` shows the system's loader loading the driver's library inside the program,
+which itself needs none:
 
 ```console
-$ strace -e trace=openat ./build/saxpy 2>&1 | grep nvidia
-openat(AT_FDCWD, "/dev/nvidiactl", O_RDWR|O_CLOEXEC) = 3
-openat(AT_FDCWD, "/dev/nvidia-uvm", O_RDWR|O_CLOEXEC) = 4
+$ LD_DEBUG=libs STONE_GPU=require ./build/saxpy 2>&1 | grep 'calling init'
+      4242:	calling init: /lib64/ld-linux-x86-64.so.2
+      4242:	calling init: /lib/x86_64-linux-gnu/libc.so.6
+...
+      4242:	calling init: /lib/x86_64-linux-gnu/libcuda.so.1
 ...
 ```
 
@@ -120,16 +123,18 @@ processor takes to compute it, so stone decides where each piece runs:
 - `stone build` records, for each kernel, how many bytes an element moves each way and how long
   an element takes on the processor (counting how many its vector instructions compute at a
   time at the target's level) and on the GPU.
-- `stone build` measures this machine's GPU once, by building and running a tiny program of
-  its own: the time a launch that does nothing takes, and how fast lists move. A GPU that
-  cannot finish that test in time, or moves lists too slowly, counts as one a program cannot
-  use. What it found is kept for each GPU, driver version, version of stone, and target.
-- From both, it works out for each kernel the shortest list worth a launch, and bakes those
-  lengths into the program. Before each launch the program compares the list's length with
-  it, so a short list costs one compare and never a call, and a program whose lists are all
-  short never starts the GPU's driver.
-- A program run on a GPU of another compute capability than the one measured, or built for
-  GPUs `STONE_GPU_DEVICES` names, measures the GPU itself the first time it launches a kernel.
+- The first time a program reaches a GPU, it measures it: the time a launch that does nothing
+  takes, and how fast lists move. A GPU that cannot finish that test in time, or moves lists
+  too slowly, counts as one the program cannot use. It keeps what it found in `gpu/measured`
+  under stone's home directory (`STONE_HOME`, else `~/.stone`, or `%LOCALAPPDATA%\stone` on
+  Windows), for that GPU and driver version.
+- Every program reads that file when it starts and works out for each kernel the shortest list
+  worth a launch. Before each launch it compares the list's length with it, so a short list
+  costs one compare and never a call, and a program whose lists are all short never starts the
+  GPU's driver. A program that starts another GPU or driver than the file's measures again and
+  rewrites it.
+- `STONE_GPU_CACHE_DIR` keeps the file elsewhere, `STONE_GPU_CACHE=off` keeps none (so each run
+  measures for itself), and `stone clean --cache` removes it.
 
 Under `STONE_GPU` unset, a kernel whose element is cheaper on the processor than the time it
 takes to move it never runs on the GPU, however long its lists. `STONE_GPU=always` and
@@ -152,18 +157,15 @@ a function may read a global. The program decides once, when it reaches the stre
 keeping its lists on the GPU is worth it. If the GPU stops computing partway, for a zero divisor
 or anything else, the program brings every list back and computes the rest on the processor.
 
-On Windows the lists kept on the GPU live in its own memory. On Linux they live in memory the GPU
-reads over the bus, not yet in its own, so keeping them there saves copies but each kernel still
-reads them over the bus.
+The lists kept on the GPU live in its own memory.
 
-On Windows, starting NVIDIA's driver takes a fifth of a second or so, which the program pays the
-first time it launches a kernel, once per run. Since the build already measured the GPU, that
-only happens for arithmetic on lists long enough to be worth the GPU; a program built for GPUs
-`STONE_GPU_DEVICES` names pays it, and measures the GPU, the first time it reaches arithmetic
-on lists. `STONE_GPU=off` skips that.
+Starting NVIDIA's driver takes a fifth of a second or so, which a program pays once per run,
+the first time it launches a kernel; on Linux that includes starting glibc. With a measurement
+kept, that only happens for arithmetic on lists long enough to be worth the GPU, and the first
+run on a machine, which has no measurement yet, pays it at its first arithmetic on lists.
+`STONE_GPU=off` skips it.
 
-To test all of this on a machine without a GPU, build with `STONE_GPU_SIMULATE=1` and
-`STONE_GPU_DEVICES=sm_75`: the program
+To test all of this on a machine without a GPU, build with `STONE_GPU_SIMULATE=1`: the program
 then computes each kernel on the processor, as the GPU would, and runs everything around it as
 it does with a GPU. Run it with `STONE_GPU=require` to send every kernel there.
 
@@ -173,3 +175,5 @@ it does with a GPU. Run it with `STONE_GPU=require` to send every kernel there.
   runs on the GPU; everything else runs on the processor.
 
 - `stone run` never uses a GPU, and macOS executables carry no GPU code.
+- On Linux, only the program's first thread reaches the GPU, and a program that starts tasks
+  with the `thread` module computes everything on the processor.

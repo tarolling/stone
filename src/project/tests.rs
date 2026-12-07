@@ -1543,20 +1543,20 @@ fn a_required_module_links_without_a_use() {
         Path::new("main.stn"),
         "print(1)\n",
         &sources_of(&[]),
-        &["gpu_nv"],
+        &["gpu_cuda"],
     );
     assert_eq!(with.diagnostics, []);
-    assert!(function_names(&with).contains(&"gpu_nv.launch".to_string()));
+    assert!(function_names(&with).contains(&"gpu_cuda.launch_placed".to_string()));
     // without it, nothing names the driver
     assert!(
         !function_names(&linked(&[("main.stn", "print(1)\n")]))
-            .contains(&"gpu_nv.launch".to_string())
+            .contains(&"gpu_cuda.launch_placed".to_string())
     );
 }
 
 #[test]
 fn only_stones_own_modules_can_use_its_internal_modules_written_in_stone() {
-    for module in ["gui_x11", "gui_wire", "gpu_nv"] {
+    for module in ["gui_x11", "gui_wire", "gpu_cuda", "gpu_load"] {
         assert_error(
             &[("main.stn", &format!("use {module}\n"))],
             "main.stn",
@@ -1588,17 +1588,6 @@ fn a_program_stone_writes_itself_can_use_its_internal_modules() {
         "{:?}",
         linked.diagnostics
     );
-    // and stone's own probe links and checks
-    let (_, checked) = crate::driver::check_linked(
-        link_internal(
-            Path::new("gpu_probe.stn"),
-            crate::stdlib::gpu::PROBE_SOURCE,
-            &sources,
-            &required,
-        ),
-        &sources,
-    );
-    assert!(checked.is_ok(), "{checked:?}");
 }
 
 /// Returns the name of every function the linked module defines from `files`, outside the

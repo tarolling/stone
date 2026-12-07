@@ -99,10 +99,10 @@ pub static INTERNAL_SOURCE_MODULES: [(&str, &str); 10] = [
     gui::INTERNAL_SOURCES[3],
     gui::INTERNAL_SOURCES[4],
     gui::INTERNAL_SOURCES[5],
-    (gpu::NV_MODULE, gpu::NV_SOURCE),
     (gpu::CUDA_MODULE, gpu::CUDA_SOURCE),
     (gpu::PLAN_MODULE, gpu::PLAN_SOURCE),
     (gpu::SIM_MODULE, gpu::SIM_SOURCE),
+    (gpu::LOAD_MODULE, gpu::LOAD_SOURCE),
 ];
 
 /// Returns the builtin module named `name`, internal ones included.

@@ -102,75 +102,51 @@ machine; windows need Windows 10 version 1703 or later. The `net` module and `os
 supported there yet, so building a program that uses them for Windows is an error, and so is
 running or checking one on Windows.
 
-A build for the machine stone runs on finds its NVIDIA GPU by itself and writes kernels for it:
-each piece of arithmetic on whole lists, such as `a * 2.0 + b`, becomes a kernel, and the
-kernels go next to the executable in a PTX file named after it and the GPU
-(`build/basics.sm_75.ptx`). It asks `nvidia-smi` (or the program `STONE_NVIDIA_SMI` names) for
-the first GPU, and measures that GPU once, by building and running a tiny program of its own: how
-long a launch takes and how fast lists move to the GPU and back. It keeps what it found in
-`gpu/` under stone's home directory (`STONE_HOME`, else `~/.stone`, or `%LOCALAPPDATA%\stone`
-on Windows), one file per GPU, driver version, version of stone, and target, so later builds
-only ask `nvidia-smi`, and says so the one time it measures:
+A build for Linux or Windows carries GPU code for NVIDIA GPUs, whatever machine builds it: each
+piece of arithmetic on whole lists, such as `a * 2.0 + b`, becomes a kernel, and the executable
+carries the kernels as PTX for `sm_50`, which the driver of any newer GPU compiles when the
+program runs, and, with NVIDIA's `ptxas` on `PATH` (or named by the `STONE_PTXAS` environment
+variable), as machine code for `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90`, and `sm_120`, so the
+common GPUs start without compiling. A build without `ptxas` carries only the PTX, and says
+nothing. A program with no arithmetic on lists has no GPU code.
 
-```console
-$ stone build saxpy.stn
-note: measured the GPU, Quadro T1000 (sm_75), to decide where arithmetic on lists runs; later builds reuse it
-Compiled build/saxpy
-```
+The `STONE_GPU_DEVICES` environment variable names the GPUs to write kernels for instead,
+separated by commas (`STONE_GPU_DEVICES=sm_75,sm_90`, or empty for none). Each named GPU gets
+its PTX and, when `ptxas` runs, its machine code, also written next to the executable
+(`build/basics.sm_75.ptx`, `build/basics.sm_75.cubin`); without `ptxas` the build warns and goes
+on, and a `ptxas` that rejects the kernels is an error. Only NVIDIA GPUs from `sm_50` to
+`sm_120` are supported, so naming an AMD GPU such as `gfx1100` is an error. `--no-gpu` builds no
+GPU code, and macOS executables never carry any.
 
-The executable carries the measurements and, for each kernel, the shortest list worth a launch,
-so it knows from its first instruction which arithmetic to send to the GPU, and a program whose
-lists are all short never starts the GPU's driver. Run on a GPU of another compute capability,
-it measures that GPU when it first launches a kernel. A program with no arithmetic on lists has
-no GPU code.
+When a program first launches a kernel, it loads NVIDIA's driver library: `nvcuda.dll` from the
+system directory on Windows, or `libcuda.so.1` on Linux, where the executable, which needs no
+library to start, first starts the system's dynamic loader and glibc inside itself. It picks
+code for the machine's first GPU: machine code made for a GPU of the same generation that is
+not newer than it, or else the newest PTX that is not newer than it, which the driver compiles.
+If nothing fits, or there is no driver, GPU, or (on Linux) glibc, it computes everything on the
+processor, so the executable runs on any machine. The results are the same either way, and a
+zero divisor is still reported at the element and position `stone run` reports.
 
-A build carries no GPU code at all with `--no-gpu`, for a target other than this machine (such
-as `--target x86_64-linux` from Windows; another level of the same processor still counts as
-this machine), for macOS, or when there is no usable GPU: no `nvidia-smi`, a GPU older than
-`sm_50`, a measurement that fails (`note: no GPU code: NVIDIA's driver is missing or
-unsupported`, kept like a measurement when it will not change), or, on Linux, no
-`/dev/nvidiactl` (as under WSL) or no `ptxas` (`note: no GPU code: cannot run 'ptxas' ...`),
-since Linux executables need machine code. The `STONE_GPU_DEVICES` environment variable names
-the GPUs to write kernels for instead, separated by commas (`STONE_GPU_DEVICES=sm_75,sm_90`, or
-empty for none), for any target; such a program measures its GPU when it first launches a
-kernel. Only NVIDIA GPUs from `sm_50` to `sm_120` are supported, so naming an AMD GPU such as
-`gfx1100` is an error.
-
-With NVIDIA's `ptxas` on `PATH` (or named by the `STONE_PTXAS` environment variable) the kernels
-are also compiled to machine code beside the PTX (`build/basics.sm_75.cubin`); a `ptxas` that
-rejects the kernels is an error. Without one, a build for GPUs `STONE_GPU_DEVICES` names warns
-and goes on.
-
-A Windows executable with GPU code runs its kernels on an NVIDIA GPU. It carries the PTX for
-every GPU it was built for, and the machine code when `ptxas` made it. When it first launches a
-kernel, it loads NVIDIA's driver, `nvcuda.dll`, from the system directory and picks code for the
-machine's first GPU: machine code made for a GPU of the same generation that is not newer than
-it, or else the newest PTX that is not newer than it, which the driver compiles. If nothing
-fits, or there is no driver or GPU, it computes everything on the processor, so the executable
-runs on any machine. The results are the same either way, and a zero divisor is still reported
-at the element and position `stone run` reports.
+The first time a program reaches a GPU it measures it: how long a launch takes and how fast
+lists move to the GPU and back. It keeps what it found in `gpu/measured` under stone's home
+directory (`STONE_HOME`, else `~/.stone`, or `%LOCALAPPDATA%\stone` on Windows), for that GPU and
+driver version, so later runs of any program read the file when they start, launch only lists
+long enough to repay reaching the GPU, and never start the driver for shorter ones. A program
+that finds another GPU or driver than the file's measures again and rewrites it.
+`STONE_GPU_CACHE_DIR` keeps the file in another directory, `STONE_GPU_CACHE=off` keeps none, and
+`stone clean --cache` removes it.
 
 The `STONE_GPU` environment variable changes this when the program runs: `off` computes
-everything on the processor, `always` launches every kernel whatever the length of its lists
-(a program otherwise launches only lists long enough to repay reaching the GPU), and
-`require` does as `always` but makes a program that cannot use the GPU stop with an error at
-the arithmetic instead, such as `no GPU ran this program's kernels: nvcuda.dll is missing or
-too old`, `there is no CUDA device`, `it has no code for compute capability 8.6`, or `CUDA
-error 2`.
+everything on the processor, `always` launches every kernel whatever the length of its lists,
+and `require` does as `always` but makes a program that cannot use the GPU stop with an error at
+the arithmetic instead, such as `no GPU ran this program's kernels: libcuda.so.1 could not be
+loaded` (or `nvcuda.dll is missing or too old`), `there is no CUDA device`, `it has no code for
+compute capability 8.6`, or `CUDA error 2`.
 
-With `STONE_GPU_SIMULATE` set, a build for Linux or Windows with GPU code (from
-`STONE_GPU_DEVICES` or this machine's GPU) makes a program whose GPU is simulated: it computes
-each kernel on the processor, as the GPU would, from a description the build carries, so tests
-reach every path a launch takes on a machine without a GPU.
-
-A Linux executable with GPU code runs the machine code `ptxas` made on an NVIDIA GPU too,
-on x86-64 and arm64, without libcuda or any other library: it speaks to NVIDIA's kernel driver
-through `/dev/nvidiactl` and `/dev/nvidia0` itself. So far it knows the interface of driver
-version 595 and the GPUs of the Ampere (`sm_86`) and Ada (`sm_89`) generations; on any
-other driver or GPU, or without machine code for the GPU, it computes on the processor, and
-under `STONE_GPU=require` stops with an error such as `NVIDIA's driver is missing or
-unsupported`. macOS executables carry no GPU code, so they compute everything on the processor.
-See [Running code on the GPU](../guides/gpu.md) to set this up.
+With `STONE_GPU_SIMULATE` set, a build for Linux or Windows with GPU code makes a program whose
+GPU is simulated: it computes each kernel on the processor, as the GPU would, from a description
+the build carries, so tests reach every path a launch takes on a machine without a GPU. See
+[Running code on the GPU](../guides/gpu.md) for more.
 
 `--windows-gui` builds Windows executables as programs with windows rather than console
 programs, so opening one from Explorer opens no console beside its window. Such a program has
@@ -295,7 +271,8 @@ Removes the build directory of the program in `PATH`, which is an entry file or 
 and defaults to the program the current directory is in (or the current directory, in none). It only removes a `build` directory that `stone build`
 made; any other is an error and stays as it is. With `--cache`, it empties the cache of
 optimized functions every build shares instead (see
-[Reusing optimized functions](#reusing-optimized-functions)).
+[Reusing optimized functions](#reusing-optimized-functions)), and removes what programs measured
+of this machine's GPU, which the next program to reach the GPU measures again.
 
 ```sh
 stone clean examples/basics.stn   # removes examples/build

@@ -15,6 +15,7 @@ pub mod cubin;
 pub mod detect;
 #[cfg(test)]
 mod eval;
+pub mod helper;
 pub mod image;
 pub mod ir;
 pub mod kernel;
@@ -59,24 +60,16 @@ pub fn min_length_label(record: u32) -> String {
     format!("{MIN_LENGTHS}.{record}")
 }
 
-/// Returns the text of the [`MIN_LENGTHS`] table of `records` records, each entry labeled by
-/// [`min_length_label`]: in `.data` holding `values`, the lengths a build that measured the GPU
-/// worked out, or else in `.bss`, zero until the runtime fills it.
+/// Returns the text of the [`MIN_LENGTHS`] table of `records` records in `.bss`, each entry
+/// labeled by [`min_length_label`] and zero until the planner fills it.
 ///
 /// For example, two records give the table's label, then `stone.gpu_min_len.0:` and
-/// `stone.gpu_min_len.1:`, each before 8 zero bytes, or each before a `.quad` of its value.
-pub fn min_length_table(records: usize, values: Option<&[i64]>) -> String {
-    let section = match values {
-        Some(_) => ".data",
-        None => ".bss",
-    };
-    let mut text = format!("\t{section}\n\t.p2align\t3\n{MIN_LENGTHS}:\n");
+/// `stone.gpu_min_len.1:`, each before 8 zero bytes.
+pub fn min_length_table(records: usize) -> String {
+    let mut text = format!("\t.bss\n\t.p2align\t3\n{MIN_LENGTHS}:\n");
     for record in 0..records {
-        let entry = match values.and_then(|values| values.get(record)) {
-            Some(value) => format!("\t.quad\t{value}"),
-            None => "\t.zero\t8".to_string(),
-        };
-        text.push_str(&format!("{}:\n{entry}\n", min_length_label(record as u32)));
+        let label = min_length_label(record as u32);
+        text.push_str(&format!("{label}:\n\t.zero\t8\n"));
     }
     if records == 0 {
         text.push_str("\t.zero\t8\n");
@@ -111,20 +104,12 @@ pub const CUDA_ERROR: &str = "no GPU ran this program's kernels: CUDA error {}";
 pub const TOO_MANY_VALUES: &str =
     "no GPU ran this program's kernels: a kernel takes more than 64 values";
 
-/// The error of a Linux program run with `STONE_GPU=require` on a machine without NVIDIA's
-/// kernel driver, or with a version of it stone does not speak.
+/// The error of a Linux program run with `STONE_GPU=require` on a machine where it cannot load
+/// NVIDIA's CUDA driver library: no glibc dynamic loader, or no `libcuda.so.1` it finds.
 pub const NO_LINUX_DRIVER: &str =
-    "no GPU ran this program's kernels: NVIDIA's driver is missing or unsupported";
+    "no GPU ran this program's kernels: libcuda.so.1 could not be loaded";
 
-/// The error of a Linux program run with `STONE_GPU=require` whose GPU's driver refused a
-/// request, with the driver's status or the system's error number in the hole.
-pub const DRIVER_ERROR: &str = "no GPU ran this program's kernels: the driver failed (status {})";
-
-/// The error of a Linux program run with `STONE_GPU=require` whose GPU did not finish a kernel
-/// in time.
-pub const TIMED_OUT: &str = "no GPU ran this program's kernels: the GPU did not finish in time";
-
-/// The error of a Linux program run with `STONE_GPU=require` whose GPU failed the test the
+/// The error of a program run with `STONE_GPU=require` whose GPU failed the test the
 /// planner runs when it starts the GPU: a submission that did nothing took too long, or moving
 /// a list to it was too slow.
 pub const PROBE_FAILED: &str =

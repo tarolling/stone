@@ -1,0 +1,293 @@
+// The internal `gpu_load` module, through which a Linux program with GPU code loads NVIDIA's CUDA
+// driver library, `libcuda.so.1`, as a Windows program loads `nvcuda.dll`.
+//
+// A stone program is static and has no C library, and a shared library needs the system's
+// dynamic loader and glibc. So the first time the program loads one, this module does in the
+// program itself what the kernel does to start a dynamically linked program: it maps the
+// system's dynamic loader from its file and the helper program the build embedded
+// (`gpu_sys.helper()`), builds a stack whose auxiliary vector names the helper as the program,
+// and starts the loader there (`gpu_sys.enter`). The loader loads glibc and starts the helper,
+// which calls back (`gpu_sys.loaded()`) with `dlopen` and `dlsym`, and the program goes on where
+// it was. Anything missing or unexpected before the loader starts gives 0, so the program
+// computes on the processor.
+//
+// The dynamic loader, glibc, and the libraries they load stay in the program from then on; glibc
+// sets the thread pointer of the thread that started it, which stone code never uses, and only
+// that thread calls into them (a program that starts tasks never launches kernels).
+//
+// It reaches the system through `gpu_sys`, which only stone's own modules may use.
+
+use gpu_sys
+
+// The auxiliary vector's keys this module reads or replaces.
+const at_null = 0
+const at_phdr = 3
+const at_phent = 4
+const at_phnum = 5
+const at_pagesz = 6
+const at_base = 7
+const at_entry = 9
+
+// The ELF constants: a shared object, and the program header types and flags it reads.
+const elf_magic = 0x464C457F
+const et_dyn = 3
+const pt_load = 1
+const pt_phdr = 6
+const pf_x = 1
+const pf_w = 2
+const pf_r = 4
+const phdr_size = 56
+
+// `mmap`'s and `mprotect`'s values.
+const prot_read = 1
+const prot_write = 2
+const prot_exec = 4
+const map_private = 0x02
+const map_fixed = 0x10
+const map_anonymous = 0x20
+
+// Where the helper keeps the address it calls back, as `codegen::gpu::helper::CALLBACK` says.
+const callback_at = 0x10000
+
+// The size of the stack the dynamic loader and glibc start on, which stays mapped.
+const stack_size = 0x40000
+
+// The ELF machine numbers of the processors whose loaders this module knows.
+const em_x86_64 = 62
+const em_aarch64 = 183
+
+// Where the dynamic loader of the processor `machine` may be, newest layouts first, since a
+// machine may also hold another processor's.
+fn loader_paths(machine: int) -> list[str]:
+    if machine == em_aarch64:
+        ret ["/lib/ld-linux-aarch64.so.1", "/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1", "/usr/lib/ld-linux-aarch64.so.1"]
+    ret ["/lib64/ld-linux-x86-64.so.2", "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", "/usr/lib64/ld-linux-x86-64.so.2", "/usr/lib/ld-linux-x86-64.so.2"]
+
+// Where a musl system keeps the loader of the processor `machine`, which cannot run the helper,
+// which needs glibc.
+fn musl_path(machine: int) -> str:
+    if machine == em_aarch64:
+        ret "/lib/ld-musl-aarch64.so.1"
+    ret "/lib/ld-musl-x86_64.so.1"
+
+// Returns the handle of the shared library `name`, loading the system's dynamic loader first if
+// no library was loaded yet, or 0 when it cannot be loaded.
+pub fn load(name: str) -> int:
+    library = gpu_sys.dlopen(name)
+    if library == -1:
+        if not start():
+            ret 0
+        library = gpu_sys.dlopen(name)
+    ret library.max(0)
+
+// Returns whether a file is at `path`, which the program may read.
+fn readable(path: str) -> bool:
+    fd = gpu_sys.open_read(path)
+    if fd < 0:
+        ret false
+    gpu_sys.close(fd)
+    ret true
+
+// Returns the value of `key` in the auxiliary vector at `auxv`, or 0.
+fn aux(auxv: int, key: int) -> int:
+    at = auxv
+    while gpu_sys.peek64(at) != at_null:
+        if gpu_sys.peek64(at) == key:
+            ret gpu_sys.peek64(at + 8)
+        at += 16
+    ret 0
+
+// Returns `n` rounded down to a multiple of `page`, a power of two.
+fn down(n: int, page: int) -> int:
+    ret n & ~(page - 1)
+
+// Returns `n` rounded up to a multiple of `page`, a power of two.
+fn up(n: int, page: int) -> int:
+    ret down(n + page - 1, page)
+
+// Returns the protection the program header flags `flags` ask for.
+fn protection(flags: int) -> int:
+    p = 0
+    if flags & pf_r != 0:
+        p |= prot_read
+    if flags & pf_w != 0:
+        p |= prot_write
+    if flags & pf_x != 0:
+        p |= prot_exec
+    ret p
+
+// Returns whether the ELF header at `e` is a 64-bit little-endian shared object for `machine`.
+fn fits(e: int, machine: int) -> bool:
+    if gpu_sys.peek32(e) != elf_magic or gpu_sys.peek32(e + 4) & 0xFFFF != 0x0102:
+        ret false
+    kind = gpu_sys.peek32(e + 16)
+    ret kind & 0xFFFF == et_dyn and kind >> 16 == machine and gpu_sys.peek32(e + 52) >> 16 == phdr_size
+
+// Places the segments of the ELF file whose header is at `e` (mapped from `fd`, or, when `fd`
+// is negative, all in memory there) as the kernel does, each at its address past a base this
+// picks, and returns the base, where its program headers are, how many there are, and its entry.
+fn place(e: int, fd: int, page: int) -> result[tuple[int, int, int, int], int]:
+    phoff = gpu_sys.peek64(e + 32)
+    count = gpu_sys.peek32(e + 56) & 0xFFFF
+    low = -1
+    high = 0
+    phdr = -1
+    for i in range(count):
+        p = e + phoff + phdr_size * i
+        kind = gpu_sys.peek32(p)
+        address = gpu_sys.peek64(p + 16)
+        if kind == pt_phdr:
+            phdr = address
+        if kind == pt_load:
+            if low < 0 or down(address, page) < low:
+                low = down(address, page)
+            end = up(address + gpu_sys.peek64(p + 40), page)
+            if end > high:
+                high = end
+    if low < 0:
+        ret err(0)
+    reserved = gpu_sys.mmap(0, high - low, 0, map_private | map_anonymous, -1, 0)
+    if reserved < 0:
+        ret err(reserved)
+    base = reserved - low
+    zeros = gpu_sys.mmap(0, page, prot_read, map_private | map_anonymous, -1, 0)
+    if zeros < 0:
+        ret err(zeros)
+    writable = prot_read | prot_write
+    for i in range(count):
+        p = e + phoff + phdr_size * i
+        if gpu_sys.peek32(p) != pt_load:
+            cont
+        flags = gpu_sys.peek32(p + 4)
+        offset = gpu_sys.peek64(p + 8)
+        address = gpu_sys.peek64(p + 16)
+        size = gpu_sys.peek64(p + 32)
+        memory = gpu_sys.peek64(p + 40)
+        skew = address - down(address, page)
+        start = base + address - skew
+        file_end = base + address + size
+        page_end = up(file_end, page)
+        end = up(base + address + memory, page)
+        if fd >= 0:
+            if size > 0:
+                got = gpu_sys.mmap(start, size + skew, writable, map_private | map_fixed, fd, offset - skew)
+                if got < 0:
+                    ret err(got)
+            // the rest of the file's last page is the segment's zeros
+            if memory > size and page_end > file_end:
+                gpu_sys.copy(file_end, zeros, page_end - file_end)
+        else:
+            got = gpu_sys.mmap(start, page_end - start, writable, map_private | map_fixed | map_anonymous, -1, 0)
+            if got < 0:
+                ret err(got)
+            gpu_sys.copy(base + address, e + offset, size)
+        if end > page_end:
+            got = gpu_sys.mmap(page_end, end - page_end, writable, map_private | map_fixed | map_anonymous, -1, 0)
+            if got < 0:
+                ret err(got)
+        gpu_sys.protect(start, end - start, protection(flags))
+    gpu_sys.munmap(zeros, page)
+    if phdr < 0:
+        phdr = phoff
+    ret ok((base, base + phdr, count, base + gpu_sys.peek64(e + 24)))
+
+// Opens the dynamic loader of the processor `machine`, giving its descriptor, or -1 if there is
+// none it can use.
+fn open_loader(machine: int) -> int:
+    if readable(musl_path(machine)):
+        ret -1
+    for path in loader_paths(machine):
+        fd = gpu_sys.open_read(path)
+        if fd >= 0:
+            ret fd
+    ret -1
+
+// Starts the system's dynamic loader on the helper program, which calls back once glibc started,
+// and returns whether it did.
+fn start() -> bool:
+    environment = gpu_sys.environment()
+    auxv = environment
+    while gpu_sys.peek64(auxv) != 0:
+        auxv += 8
+    auxv += 8
+    page = aux(auxv, at_pagesz)
+    if page <= 0 or page & (page - 1) != 0:
+        page = 4096
+    helper = gpu_sys.helper()
+    machine = gpu_sys.peek32(helper + 16) >> 16
+    fd = open_loader(machine)
+    if fd < 0:
+        ret false
+    header = gpu_sys.mmap(0, page, prot_read, map_private, fd, 0)
+    if header < 0:
+        gpu_sys.close(fd)
+        ret false
+    usable = fits(header, machine) and gpu_sys.peek64(header + 32) + phdr_size * (gpu_sys.peek32(header + 56) & 0xFFFF) <= page
+    placed = err(0)
+    if usable:
+        placed = place(header, fd, page)
+    gpu_sys.munmap(header, page)
+    gpu_sys.close(fd)
+    match placed:
+        case ok(loader):
+            loader_base, _phdr, _count, loader_entry = loader
+            match place(helper, -1, page):
+                case ok(program):
+                    base, phdr, count, entry = program
+                    gpu_sys.poke64(base + callback_at, gpu_sys.loaded())
+                    stack = gpu_sys.mmap(0, stack_size, prot_read | prot_write, map_private | map_anonymous, -1, 0)
+                    if stack < 0:
+                        ret false
+                    top = build_stack(stack + stack_size, environment, auxv, loader_base, phdr, count, entry)
+                    ret gpu_sys.enter(loader_entry, top) == 1
+                case err(_):
+                    ret false
+        case err(_):
+            ret false
+
+// Writes the stack a program starts with below `end`, as the kernel lays it out: the argument
+// count 1, the argument `stone`, the environment the program started with, and its auxiliary
+// vector with the program's headers, their count, and its entry those of the helper (`phdr`,
+// `count`, `entry`), and the dynamic loader's base `loader`. Returns where the stack starts,
+// 16-byte aligned.
+fn build_stack(end: int, environment: int, auxv: int, loader: int, phdr: int, count: int, entry: int) -> int:
+    name = end - 16
+    // "stone", then a 0 byte
+    gpu_sys.poke64(name, 0x656E6F7473)
+    gpu_sys.poke64(name + 8, 0)
+    variables = 0
+    while gpu_sys.peek64(environment + 8 * variables) != 0:
+        variables += 1
+    pairs = 0
+    while gpu_sys.peek64(auxv + 16 * pairs) != at_null:
+        pairs += 1
+    words = 3 + variables + 1 + 2 * (pairs + 1)
+    top = (name - 8 * words) & ~15
+    at = top
+    for value in [1, name, 0]:
+        gpu_sys.poke64(at, value)
+        at += 8
+    for i in range(variables):
+        gpu_sys.poke64(at, gpu_sys.peek64(environment + 8 * i))
+        at += 8
+    gpu_sys.poke64(at, 0)
+    at += 8
+    for i in range(pairs):
+        key = gpu_sys.peek64(auxv + 16 * i)
+        value = gpu_sys.peek64(auxv + 16 * i + 8)
+        if key == at_phdr:
+            value = phdr
+        elif key == at_phent:
+            value = phdr_size
+        elif key == at_phnum:
+            value = count
+        elif key == at_entry:
+            value = entry
+        elif key == at_base:
+            value = loader
+        gpu_sys.poke64(at, key)
+        gpu_sys.poke64(at + 8, value)
+        at += 16
+    gpu_sys.poke64(at, at_null)
+    gpu_sys.poke64(at + 8, 0)
+    ret top

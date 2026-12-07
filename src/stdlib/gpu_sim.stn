@@ -22,9 +22,31 @@ const bit_xor = 23
 
 // The size of the image's header, the size of a kernel's shape in it, and the flag of one that
 // computes floats.
-const header_size = 64
+const header_size = 32
 const shape_size = 48
 const flag_float = 2
+
+// What the simulated GPU is: a compute capability of 7.5, and an identity of a driver version and
+// a UUID that no GPU has.
+const capability_sm = 75
+const driver_version = 1
+
+// What measuring the simulated GPU finds: the latency of a launch, and the time per byte of
+// moving a list to it and back, in femtoseconds (10 microseconds, and 10 GB/s each way).
+const latency = 10000000000
+const byte_time = 100000
+
+// Returns the compute capability times 10 of the simulated GPU.
+pub fn capability() -> int:
+    ret capability_sm
+
+// Returns what tells the simulated GPU from another, as `gpu_cuda.identity` does.
+pub fn identity() -> tuple[int, int, int]:
+    ret (driver_version, 0x53494D, 0x53494D)
+
+// Returns what measuring the simulated GPU finds, as `gpu_cuda.probe` does.
+pub fn probe() -> result[tuple[int, int, int], int]:
+    ret ok((latency, byte_time, byte_time))
 
 // Rounds `v` up to a multiple of `to`, a power of two.
 fn align(v: int, to: int) -> int:

@@ -335,32 +335,29 @@ in registers as its tag and its values side by side, as a tuple is, once its typ
 known, so `some(x)` allocates nothing and a function returns an `option[int]` in two registers;
 the compiler decides this for each type, boxing one that would be wider than eight values or
 make a list's element or a boxed variant hold more than 32.
-The same arithmetic on lists is the first code stone writes for GPUs: on a machine with an
-NVIDIA GPU, which it finds itself (`--no-gpu` opts out), `stone build` turns each such
-expression into a kernel, in PTX for NVIDIA GPUs, that computes
-every element exactly as the processor does, rounding each float operation on its own and
-flagging a zero divisor for the program to report. No keyword marks the code for a GPU, since the
-compiler finds it. An x86-64 Windows program launches the kernels through NVIDIA's CUDA driver
-interface, `nvcuda.dll`, which it loads only when it runs, from a driver written in stone
-(`gpu_cuda`) over three native primitives (load the DLL, find a function, call it), so the same
-executable computes on the processor on a machine without one; `STONE_GPU=off` keeps it there,
-and `STONE_GPU=require` makes it an error not to use the GPU. A Linux program, which uses no C
-library and so cannot load libcuda, speaks to
-NVIDIA's kernel driver itself, through ioctls on `/dev/nvidia*`, from a driver written in stone
-(`gpu_nv`) over a few native primitives, and runs the machine code `ptxas` made at build time;
-so far it knows driver version 595 and Ampere and Ada GPUs, and computes on the processor
-anywhere else. The compiler also decides where each piece runs, since a GPU pays only when what
-it saves outweighs reaching it: it records each kernel's cost per element on either side, the
-build measures this machine's GPU's latency and bandwidth once (kept for later builds) and bakes
-the shortest list worth each launch into the program, and a list too short to
-repay a launch stays on the processor for the price of one compare. Lists stay on the GPU
-through runs of statements and loops that only compute on them, coming back once, where the
-processor next reads them, which the compiler finds by the same liveness that moves values. Both
-systems share one planner, written in stone (`gpu_plan`), for these decisions. On Windows those
-lists live in the GPU's own memory; on Linux they live in processor memory the GPU reads so far,
-not in its own. A program starts the GPU's driver only for arithmetic worth the GPU, which on
-Windows takes a fifth of a second the first time. Putting the lists in the GPU's memory on
-Linux, other drivers and generations, a cheaper start on Windows, and AMD GPUs are future work.
+The same arithmetic on lists is the first code stone writes for GPUs: a build for Linux or
+Windows (`--no-gpu` opts out) turns each such expression into a kernel that computes every
+element exactly as the processor does, rounding each float operation on its own and flagging a
+zero divisor for the program to report. No keyword marks the code for a GPU, since the compiler
+finds it, and the build depends on no GPU of its own: like PyTorch's fat binaries, the
+executable carries the kernels as PTX for the oldest GPU stone supports, which a newer GPU's
+driver compiles when the program runs, plus machine code for the common generations when
+`ptxas` is there. The program launches the kernels through NVIDIA's CUDA driver interface, the
+boundary NVIDIA keeps stable across driver versions, loaded only when it runs (`nvcuda.dll` on
+Windows, `libcuda.so.1` on Linux), from a driver written in stone (`gpu_cuda`) over three native
+primitives (load the library, find a function, call it), so the same executable computes on the
+processor on a machine without one; `STONE_GPU=off` keeps it there, and `STONE_GPU=require`
+makes it an error not to use the GPU. The compiler also decides where each piece runs, since a
+GPU pays only when what it saves outweighs reaching it: it records each kernel's cost per
+element on either side, the first program to reach a machine's GPU measures its latency and
+bandwidth once (kept in stone's home for that GPU and driver, so every later program knows them
+from its start), and a list too short to repay a launch stays on the processor for the price of
+one compare. Lists stay on the GPU, in its own memory, through runs of statements and loops that
+only compute on them, coming back once, where the processor next reads them, which the compiler
+finds by the same liveness that moves values. One planner, written in stone (`gpu_plan`), makes
+these decisions on both systems. A program starts the GPU's driver only for arithmetic worth the
+GPU, which takes a fifth of a second the first time. A cheaper start, reaching the GPU from
+tasks, and AMD GPUs are future work.
 Vector code beyond arithmetic on lists (searching strings, comparing lists, summing them),
 splitting a value's live range around calls, and removing reference counts it can prove
 redundant beyond moves at last use are future work.
@@ -439,11 +436,14 @@ calls `stone build` inlined in each site's record, allocating nothing. The walk 
 cost about 1.3 KB per executable plus 12 bytes per call, 8% over the benchmarks, and nothing
 until an error happens. More of the checker's errors in this form are future work.
 
-## Run anywhere: no libc
+## Run anywhere: no libc to start
 
 A program built with `stone build` should depend on nothing but the operating system kernel:
 no C library, no dynamic linker, no runtime to install. One file should run on any machine
-with the right processor and kernel, whatever distribution or libc version it has.
+with the right processor and kernel, whatever distribution or libc version it has. The one
+exception is hardware whose vendor offers only a library as its interface, such as NVIDIA's
+GPUs: a program loads that library only when it first needs it, as a Windows program loads a
+DLL, and computes without it where it is missing.
 
 On Linux this is fully achievable because the kernel's system call interface is stable. The
 runtime makes system calls directly, allocates memory with its own allocator on top of `mmap`,
@@ -494,6 +494,17 @@ none of the X11 and Wayland code, and one for Linux none of the Win32. A socket'
 backends, so a wait runs out at the same point under `stone run` and in a built program. `stone build` writes either executable itself, with its own assembler and linkers,
 including the Mach-O file's imports and its code signature, so it needs no assembler, linker,
 or C compiler installed, and builds for every target from any machine.
+
+A Linux program with GPU code reaches NVIDIA's driver library, `libcuda.so.1`, which needs
+glibc, without becoming a dynamically linked program: the first time it reaches the GPU, it does
+in itself what the kernel does to start one. It maps the system's dynamic loader from its file
+and a tiny helper program the build wrote (a position-independent executable that needs
+`libc.so.6` and `libdl.so.2` and does nothing but call back with `dlopen` and `dlsym`), builds
+a stack whose auxiliary vector names the helper as the program, and jumps to the loader, which
+starts glibc and the helper, whose callback returns to where the program was. The program
+itself never uses the thread pointer glibc sets, and only the thread that started glibc calls
+into it, so a program that starts tasks never reaches the GPU. A machine without glibc's loader,
+such as a musl one, computes on the processor.
 
 On x86-64 Windows, a built program is a console executable that imports only from
 `kernel32.dll` (plus `BCryptGenRandom` from `bcrypt.dll`, to seed `random`, and `ws2_32.dll`

@@ -335,14 +335,7 @@ match net.listen(\"127.0.0.1\", 0):
     generator.set_gpu_launch(crate::codegen::gpu::Launch::Device);
     let mut assembly = generator.assemble(&module).unwrap();
     // the image `stone build` appends, empty since only what the runtime calls matters here
-    let image = crate::codegen::gpu::image::build(
-        &[],
-        &[],
-        &[],
-        &[],
-        crate::codegen::gpu::image::Carry::Modules,
-    )
-    .unwrap();
+    let image = crate::codegen::gpu::image::build(&[], &[], &[], &[]).unwrap();
     assembly.push_str(&crate::codegen::gpu::image::assembly(&image));
     // Linux's threads, which Windows starts through ThreadStart and leaves by returning
     let linux_only = [Sys::Clone, Sys::ExitThread];

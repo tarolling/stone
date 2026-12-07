@@ -6,8 +6,8 @@ use crate::ast::{Expr, ExprKind, Mod};
 use crate::checker::{Analysis, Calls, TypeChecker};
 use crate::codegen::device::Device;
 use crate::codegen::gpu::compile::{CompileError, compile_cubin};
-use crate::codegen::gpu::detect::{self, Probed};
-pub use crate::codegen::gpu::detect::{Gpu, Measured};
+use crate::codegen::gpu::detect;
+pub use crate::codegen::gpu::detect::Gpu;
 use crate::codegen::gpu::{cubin, image, ptx};
 use crate::codegen::ir::opt::Options;
 use crate::codegen::{self, Os, Subsystem, Target};
@@ -466,7 +466,6 @@ pub fn compile_for_cached(
             subsystem: Subsystem::Console,
             gpu: &Gpu::default(),
             simulate: false,
-            quiet: false,
             tests: None,
             options,
             cache,
@@ -478,13 +477,11 @@ pub fn compile_for_cached(
 struct Build<'a> {
     target: Target,
     subsystem: Subsystem,
-    /// The GPUs to carry code for, and what the build measured of this machine's.
+    /// The GPUs to carry code for.
     gpu: &'a Gpu,
     /// Whether a program with GPU code simulates its GPU for tests, as
     /// [`codegen::gpu::SIMULATE`] asks.
     simulate: bool,
-    /// Whether to print no warning about the GPU code, as for the program that measures a GPU.
-    quiet: bool,
     /// The test functions of a build for `stone test`, or `None` for a program.
     tests: Option<Vec<String>>,
     options: Options,
@@ -494,9 +491,10 @@ struct Build<'a> {
 }
 
 /// Compiles a checked module, such as one from [`load`], to a native executable for `target` at
-/// `output`, which on Windows is a program of `subsystem`, and writes the kernels of its
-/// arithmetic on lists for each of `gpu`'s devices beside it ([`ptx_path`]), which the program
-/// runs on a GPU when it can, baking in what the build measured of this machine's GPU.
+/// `output`, which on Windows is a program of `subsystem`, carrying the kernels of its arithmetic
+/// on lists for each of `gpu`'s devices, which the program runs on a GPU when it can. For devices
+/// [`detect::DEVICES_VARIABLE`] named, the build also writes each one's PTX and cubin beside the
+/// executable ([`ptx_path`], [`cubin_path`]).
 ///
 /// Unless `cache` is false, the build takes every function an earlier build already optimized
 /// from the optimizer's cache ([`codegen::cache`]).
@@ -517,7 +515,6 @@ pub fn compile_module(
         subsystem,
         gpu,
         simulate: std::env::var_os(codegen::gpu::SIMULATE).is_some(),
-        quiet: false,
         tests: None,
         options: Options::from_env(),
         cache: cache.then(codegen::cache::Cache::from_env).flatten(),
@@ -544,7 +541,6 @@ pub fn compile_tests(
         subsystem: Subsystem::Console,
         gpu: &Gpu::default(),
         simulate: false,
-        quiet: false,
         tests: Some(tests),
         options: Options::from_env(),
         cache: codegen::cache::Cache::from_env(),
@@ -565,7 +561,6 @@ fn compile_with(
         subsystem,
         gpu,
         simulate,
-        quiet,
         tests,
         options,
         cache,
@@ -583,15 +578,12 @@ fn compile_with(
     let mut generator = target.generator();
     generator.set_sources(sources.clone());
     generator.set_analysis(Rc::clone(&checked.analysis));
-    // Linux and Windows programs launch kernels; others compute everything on the processor
-    let carry = match target.os {
-        Os::Linux => Some(image::Carry::Sass),
-        Os::Windows => Some(image::Carry::Modules),
-        Os::MacOs => None,
-    };
+    // Linux and Windows programs launch kernels through the CUDA driver library, which loads a
+    // cubin or compiles PTX; macOS programs compute everything on the processor
+    let launches = target.os != Os::MacOs;
     // the planner keeps its state for one thread, so a program that starts tasks computes on the
     // processor
-    let launch = if !gpu_build || carry.is_none() || starts_tasks(&checked.module) {
+    let launch = if !gpu_build || !launches || starts_tasks(&checked.module) {
         codegen::gpu::Launch::Never
     } else if simulate {
         codegen::gpu::Launch::Simulated
@@ -599,7 +591,6 @@ fn compile_with(
         codegen::gpu::Launch::Device
     };
     generator.set_gpu_launch(launch);
-    generator.set_gpu_measured(gpu.measured);
     if let Some(tests) = tests {
         generator.set_tests(tests);
     }
@@ -609,109 +600,74 @@ fn compile_with(
     }
     let mut assembly = generator.assemble(&checked.module)?;
     // a program with no arithmetic on lists has no kernels, and launches nothing
-    if gpu_build && !generator.device_kernels().is_empty() {
+    if gpu_build && launches && !generator.device_kernels().is_empty() {
         let numbered = codegen::gpu::numbered(generator.device_kernels(), target)?;
-        let mut embedded = Vec::new();
-        for &device in devices {
-            let text = ptx::module(&numbered.kernels, device)?;
-            std::fs::write(ptx_path(output, device), &text)?;
-            let cubin = match compile_cubin(&text, device) {
-                Ok(bytes) => {
-                    let kernels = cubin::parse(&bytes)?;
-                    std::fs::write(cubin_path(output, device), &bytes)?;
-                    Some(image::Cubin { bytes, kernels })
-                }
-                Err(CompileError::Missing(message)) => {
-                    match carry {
-                        // the driver compiles the PTX the program carries, as it does for every
-                        // build that found its GPU itself, so only named GPUs hear of it
-                        Some(image::Carry::Modules) if quiet || gpu.measured.is_some() => {}
-                        Some(image::Carry::Modules) => eprintln!(
-                            "warning: {message}, so the GPU's driver compiles the PTX when the \
-                             program runs"
-                        ),
-                        // without machine code the program computes on the processor
-                        _ if quiet => {}
-                        _ => eprintln!("warning: {message}"),
-                    }
-                    None
-                }
-                Err(error) => return Err(Box::new(error)),
-            };
-            let code = image::DeviceCode {
-                device,
-                cubin,
-                ptx: text,
-            };
-            match carry {
-                Some(image::Carry::Sass) if code.cubin.is_some() => {
-                    match embeddable(&code, &numbered) {
-                        Ok(()) => embedded.push(code),
-                        // the program still computes on the processor, as it did before
-                        Err(reason) if !quiet => eprintln!("warning: {reason}"),
-                        Err(_) => {}
-                    }
-                }
-                Some(image::Carry::Modules) => embedded.push(code),
-                _ => {}
-            }
-        }
-        if let Some(carry) = carry {
-            let image = image::build_measured(
-                &numbered.record_kernel,
-                &numbered.shapes,
-                &numbered.programs,
-                &embedded,
-                carry,
-                gpu.measured.as_ref(),
-            )?;
-            assembly.push_str(&image::assembly(&image));
-        }
+        let embedded = device_code(&numbered, gpu, output)?;
+        let image = image::build(
+            &numbered.record_kernel,
+            &numbered.shapes,
+            &numbered.programs,
+            &embedded,
+        )?;
+        assembly.push_str(&image::assembly(&image));
     }
     codegen::link(&assembly, output, target, subsystem)?;
     Ok(())
 }
 
-/// Returns whether a Linux program can carry the machine code of `code`, which has a cubin,
-/// in its image, else why not.
+/// Returns the code a build carries for `gpu`'s devices of the kernels `numbered` holds: for
+/// devices [`detect::DEVICES_VARIABLE`] named, each one's PTX and, when `ptxas` runs, its cubin,
+/// both also written beside `output`; for the default devices, the first's PTX, which every
+/// later GPU's driver compiles, and a cubin for each device `ptxas` can compile for, so a common
+/// GPU needs no compiling. Only named devices warn when there is no `ptxas`.
 ///
-/// For example, a cubin whose kernels keep a table of constants in `.nv.constant2` cannot be
-/// loaded without placing that section, which stone does not do, so its device's code is left
-/// out of the image and the program computes on the processor on those GPUs. The same holds for
-/// a kernel that needs a stack, since launches give a thread no local memory.
-fn embeddable(
-    code: &image::DeviceCode,
+/// For example, without `ptxas`, the default devices give `sm_50` with its PTX alone.
+fn device_code(
     numbered: &codegen::gpu::kernel::Numbered,
-) -> Result<(), String> {
-    let Some(cubin) = &code.cubin else {
-        return Err(format!("there is no cubin for {}", code.device));
-    };
-    let unplaceable = cubin::unplaceable_sections(&cubin.bytes)?;
-    if !unplaceable.is_empty() {
-        return Err(format!(
-            "the kernels for {} need {}, which a program cannot load itself, so it computes on \
-             the processor there",
-            code.device,
-            unplaceable.join(", ")
-        ));
+    gpu: &Gpu,
+    output: &Path,
+) -> Result<Vec<image::DeviceCode>, Box<dyn Error>> {
+    let mut embedded = Vec::new();
+    let mut ptxas = true;
+    for (index, &device) in gpu.devices.iter().enumerate() {
+        let text = ptx::module(&numbered.kernels, device)?;
+        if gpu.named {
+            std::fs::write(ptx_path(output, device), &text)?;
+        }
+        let cubin = match ptxas.then(|| compile_cubin(&text, device)) {
+            None => None,
+            Some(Ok(bytes)) => {
+                let kernels = cubin::parse(&bytes)?;
+                if gpu.named {
+                    std::fs::write(cubin_path(output, device), &bytes)?;
+                }
+                Some(image::Cubin { bytes, kernels })
+            }
+            Some(Err(CompileError::Missing(message))) => {
+                // the driver compiles the PTX the program carries
+                if gpu.named {
+                    eprintln!(
+                        "warning: {message}, so the GPU's driver compiles the PTX when the \
+                         program runs"
+                    );
+                }
+                ptxas = false;
+                None
+            }
+            // a ptxas too old for a default device leaves its GPUs to the PTX
+            Some(Err(_)) if !gpu.named => None,
+            Some(Err(error)) => return Err(Box::new(error)),
+        };
+        let ptx = if gpu.named || index == 0 {
+            text
+        } else {
+            String::new()
+        };
+        if cubin.is_some() || !ptx.is_empty() {
+            embedded.push(image::DeviceCode { device, cubin, ptx });
+        }
     }
-    // the runtime launches with no local memory, which a stack lives in
-    if let Some(kernel) = cubin.kernels.iter().find(|kernel| kernel.stack > 0) {
-        return Err(format!(
-            "the kernel {} for {} needs {} bytes of stack, which a program does not give it \
-             yet, so it computes on the processor there",
-            kernel.name, code.device, kernel.stack
-        ));
-    }
-    image::build(
-        &numbered.record_kernel,
-        &numbered.shapes,
-        &numbered.programs,
-        std::slice::from_ref(code),
-        image::Carry::Sass,
-    )
-    .map_err(|reason| format!("{reason}, so the program computes on the processor there"))?;
-    Ok(())
+    Ok(embedded)
 }
 
 /// Returns where `stone build` writes the PTX for `device` of the executable at `output`, which
@@ -730,22 +686,16 @@ pub fn cubin_path(output: &Path, device: Device) -> PathBuf {
     output.with_extension(format!("{device}.cubin"))
 }
 
-/// How long the program that measures a GPU may run before the build gives the GPU up.
-const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Returns the GPUs a build for `target` carries code for, and what it measured of this
-/// machine's GPU, or why the GPUs [`detect::DEVICES_VARIABLE`] names are not ones stone writes
-/// code for.
+/// Returns the GPUs a build for `target` carries code for, or why the GPUs
+/// [`detect::DEVICES_VARIABLE`] names are not ones stone writes code for.
 ///
 /// With `no_gpu`, and for macOS, whose programs compute on the processor, there are none. The
-/// variable, when set, names them (none when empty), and a program built for them measures the
-/// GPU when it first reaches one. Otherwise a build for this machine (at any level) carries code
-/// for the NVIDIA GPU `nvidia-smi` lists first, if measuring it once finds it usable, and bakes
-/// in what that found; the measurement is kept in `<stone home>/gpu/`, so later builds only ask
-/// `nvidia-smi`. A build for another machine, or one finding no usable GPU, has no GPU code.
+/// variable, when set, names them (none when empty); otherwise a build carries code for the
+/// default devices ([`detect::DEFAULT_DEVICES`]), whatever machine builds it. A program measures
+/// the GPU it finds when it first reaches one.
 ///
-/// For example, on a machine without `nvidia-smi`, `gpu_devices(Target::host()?, false)` is
-/// `Ok(Gpu::default())`, and with `STONE_GPU_DEVICES=sm_75` it gives `sm_75` alone.
+/// For example, `gpu_devices(Target::X64_LINUX, false)` gives the default devices, and with
+/// `STONE_GPU_DEVICES=sm_75` it gives `sm_75` alone.
 pub fn gpu_devices(target: Target, no_gpu: bool) -> Result<Gpu, String> {
     if no_gpu || target.os == Os::MacOs {
         return Ok(Gpu::default());
@@ -754,188 +704,10 @@ pub fn gpu_devices(target: Target, no_gpu: bool) -> Result<Gpu, String> {
         let devices = detect::forced_devices(&value.to_string_lossy())?;
         return Ok(Gpu {
             devices,
-            measured: None,
+            named: true,
         });
     }
-    Ok(found_gpu(target).unwrap_or_default())
-}
-
-/// Returns the GPU code of a build for `target` for this machine's GPU, measuring the GPU unless
-/// an earlier build did, or `None`, printing why when it measured the GPU and found it unusable.
-fn found_gpu(target: Target) -> Option<Gpu> {
-    let host = Target::host().ok()?;
-    if (target.arch, target.os) != (host.arch, host.os) {
-        return None;
-    }
-    // Linux programs reach the GPU through the kernel driver's files, which WSL lacks
-    if target.os == Os::Linux && !Path::new("/dev/nvidiactl").exists() {
-        return None;
-    }
-    let smi = std::env::var_os(detect::SMI_VARIABLE).unwrap_or_else(|| "nvidia-smi".into());
-    let output = std::process::Command::new(smi)
-        .args(detect::SMI_QUERY)
-        .output()
-        .ok()?;
-    let text = String::from_utf8(output.stdout).ok()?;
-    let line = text.lines().find(|line| !line.trim().is_empty())?;
-    let smi = detect::parse_smi(line)?;
-    let device = smi.device().ok()?;
-    device.ptx_version().ok()?;
-    // Linux programs carry machine code, which only ptxas makes
-    if target.os == Os::Linux
-        && let Err(message) = codegen::gpu::compile::ptxas_runs(device)
-    {
-        eprintln!("note: no GPU code: {message}");
-        return None;
-    }
-    let name = detect::cache_name(line, env!("CARGO_PKG_VERSION"), &target.to_string());
-    let home = crate::package::store::stone_home().map(|home| home.join("gpu"));
-    let cache = home.as_ref().map(|dir| dir.join(&name));
-    let cached = cache
-        .as_ref()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|text| Probed::parse(&text));
-    let probed = match cached {
-        Some(probed) => probed,
-        None => {
-            let probed = match probe(target, device, home.as_deref()) {
-                Ok(probed) => probed,
-                Err(reason) => {
-                    eprintln!("note: no GPU code: {reason}");
-                    return None;
-                }
-            };
-            if probed.lasts()
-                && let Some(path) = &cache
-            {
-                // a failure to keep it only means the next build measures again
-                let _ = keep_measurement(path, &probed);
-            }
-            match probed {
-                Probed::Measured(_) => eprintln!(
-                    "note: measured the GPU, {} ({device}), to decide where arithmetic on lists \
-                     runs; later builds reuse it",
-                    smi.name
-                ),
-                Probed::Refused(code) => {
-                    eprintln!("note: no GPU code: {}", detect::refusal_reason(code));
-                }
-            }
-            probed
-        }
-    };
-    match probed {
-        Probed::Measured(measured) => Some(Gpu {
-            devices: vec![device],
-            measured: Some(measured),
-        }),
-        Probed::Refused(_) => None,
-    }
-}
-
-/// Writes what measuring a GPU found to `path`, through a file of its own that it renames into
-/// place, so a build that reads it while another writes it never sees half of it.
-fn keep_measurement(path: &Path, probed: &Probed) -> std::io::Result<()> {
-    let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let partial = path.with_extension(format!("{}.partial", std::process::id()));
-    std::fs::write(&partial, probed.text())?;
-    std::fs::rename(&partial, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&partial);
-    })
-}
-
-/// Measures this machine's GPU, which runs the code of `device`, by building the program
-/// [`crate::stdlib::gpu::PROBE_SOURCE`] for `target` into a directory of its own under `home`
-/// (else the system's temporary directory), running it for at most [`PROBE_TIMEOUT`], and
-/// reading what it prints, or gives why it could not.
-fn probe(target: Target, device: Device, home: Option<&Path>) -> Result<Probed, String> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static COUNT: AtomicUsize = AtomicUsize::new(0);
-    let entry = Path::new("gpu_probe.stn");
-    let required = [crate::stdlib::gpu::PLAN_MODULE];
-    let source = crate::stdlib::gpu::PROBE_SOURCE;
-    let linked = project::link_internal(entry, source, &MapSources::default(), &required);
-    let (sources, loaded) = check_linked(linked, &MapSources::default());
-    let checked =
-        loaded.map_err(|error| format!("the program that measures the GPU fails: {error}"))?;
-    let base = home.map_or_else(std::env::temp_dir, Path::to_path_buf);
-    let dir = base.join(format!(
-        "probe-{}-{}",
-        std::process::id(),
-        COUNT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir)
-        .map_err(|error| format!("cannot make {}: {error}", dir.display()))?;
-    let result = build_and_run_probe(&checked, &sources, &dir, target, device);
-    let _ = std::fs::remove_dir_all(&dir);
-    result
-}
-
-/// Builds the checked program that measures a GPU into `dir` for `target` with code for
-/// `device`, runs it, and reads what it prints.
-fn build_and_run_probe(
-    checked: &Checked,
-    sources: &SourceMap,
-    dir: &Path,
-    target: Target,
-    device: Device,
-) -> Result<Probed, String> {
-    let exe = dir.join(match target.os {
-        Os::Windows => "probe.exe",
-        _ => "probe",
-    });
-    let gpu = Gpu {
-        devices: vec![device],
-        measured: None,
-    };
-    let build = Build {
-        target,
-        subsystem: Subsystem::Console,
-        gpu: &gpu,
-        simulate: false,
-        quiet: true,
-        tests: None,
-        options: Options::default(),
-        cache: None,
-    };
-    compile_with(checked, sources, &exe, build)
-        .map_err(|error| format!("the program that measures the GPU does not build: {error}"))?;
-    let mut child = std::process::Command::new(&exe)
-        .env_remove(codegen::gpu::VARIABLE)
-        .env_remove("STONE_LEAK_CHECK")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|error| format!("cannot run the program that measures the GPU: {error}"))?;
-    let started = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() > PROBE_TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "measuring the GPU took more than {} seconds",
-                    PROBE_TIMEOUT.as_secs()
-                ));
-            }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
-            Err(error) => return Err(format!("cannot wait for the GPU's measurement: {error}")),
-        }
-    }
-    let mut text = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        use std::io::Read;
-        let _ = stdout.read_to_string(&mut text);
-    }
-    Probed::parse(&text).ok_or_else(|| {
-        format!(
-            "the program that measures the GPU printed {:?}",
-            text.trim()
-        )
-    })
+    Ok(Gpu::standard())
 }
 
 /// The builtin functions a Windows program cannot use yet, by linked name.
@@ -1249,29 +1021,6 @@ mod tests {
     use crate::checker::Type;
     use crate::codegen::ir::lower::TEST_VARIABLE;
     use crate::span::FileId;
-
-    #[test]
-    fn a_linux_program_leaves_out_kernels_that_need_a_stack() {
-        let bytes = include_bytes!("codegen/gpu/testdata/stack.sm_75.cubin").to_vec();
-        let kernels = cubin::parse(&bytes).unwrap();
-        let device = "sm_75".parse().unwrap();
-        let code = image::DeviceCode {
-            device,
-            cubin: Some(image::Cubin { bytes, kernels }),
-            ptx: String::new(),
-        };
-        let numbered = codegen::gpu::kernel::Numbered {
-            kernels: Vec::new(),
-            record_kernel: Vec::new(),
-            shapes: Vec::new(),
-            programs: Vec::new(),
-        };
-        assert_eq!(
-            embeddable(&code, &numbered).unwrap_err(),
-            "the kernel stone_k0 for sm_75 needs 64 bytes of stack, which a program does not \
-             give it yet, so it computes on the processor there"
-        );
-    }
 
     #[test]
     fn windows_programs_cannot_use_unix_sockets_yet() {

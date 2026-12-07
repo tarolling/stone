@@ -3,11 +3,14 @@
 // outweighs what reaching it costs. `stone build` records each kernel's cost per element on
 // either side in the image (bytes in and out, femtoseconds per element). What this machine's
 // GPU costs to reach (the latency of a launch and the time per byte of moving lists to and from
-// it) is measured once: by `stone build` itself, which runs `measure` in a program of its own
-// and bakes the numbers and each kernel's shortest list worth a launch into the program it
-// builds, or, for a program built without them, by the first launch, which starts the GPU and
-// works the shortest lists out then. Compiled code compares each list's length with that minimum
-// before it calls `launch`, so a short list never pays for a call, nor for starting the GPU.
+// it) is measured by the first launch, which starts the GPU, and kept in a file for every later
+// run of any program on the machine (`<stone home>/gpu/measured`, the home being `STONE_HOME`,
+// else `~/.stone`, or `%LOCALAPPDATA%\stone` on Windows; `STONE_GPU_CACHE_DIR` moves it and
+// `STONE_GPU_CACHE=off` turns it off). `prepare` reads the file without starting the GPU and
+// works out each kernel's shortest list worth a launch from it; the first launch that starts
+// the GPU then checks the file was written for this GPU and driver, and measures and writes it
+// again if not. Compiled code compares each list's length with that minimum before it calls
+// `launch`, so a short list never pays for a call, nor for starting the GPU.
 //
 // `STONE_GPU` chooses: unset, the costs decide; `off`, the processor computes everything;
 // `always`, every kernel is launched whatever its length; `require`, as `always`, but a program
@@ -25,8 +28,8 @@
 // the rest of the region runs as if there were none.
 
 use os
+use fs
 use gpu_sys
-use gpu_nv
 use gpu_cuda
 use gpu_sim
 
@@ -45,6 +48,13 @@ const at_refused = 16
 const at_latency = 24
 const at_up = 32
 const at_down = 40
+
+// What the measurement file said the measurements are of, 8 bytes each: whether it was read,
+// the compute capability times 10, the driver's version, and the GPU's UUID as two numbers.
+const at_cached = 72
+const at_cached_sm = 80
+const at_cached_driver = 88
+const at_cached_uuid = 96
 
 // How many regions are open, counting those past the last a frame is kept for, then the frames
 // of the regions: per region the first slot it uses, how many it uses, and whether it keeps
@@ -84,7 +94,7 @@ const unknown_trips = 16
 // shows: a nan for floats, an unlikely int for ints.
 const poison = 0x7FF4DEADDEADDEAD
 
-// The kind of refusal of a GPU whose probe failed, after the kinds `gpu_nv` gives.
+// The kind of refusal of a GPU whose probe failed, after the kinds `gpu_cuda` gives.
 const probe_failed = 8
 
 // A length no list reaches, which keeps a kernel on the processor.
@@ -92,9 +102,13 @@ const never = 0x7FFFFFFFFFFFFFFF
 
 // The version of the image's layout this module reads, the size of its header, and the size of a
 // kernel's shape in it.
-const image_version = 5
-const header_size = 64
+const image_version = 6
+const header_size = 32
 const shape_size = 48
+
+// The first word of the measurement file's line, which a change of its layout changes, so a
+// file of another layout is measured again.
+const cache_format = "v1"
 
 // The most a launch may take to start and finish, and the least bandwidth, for a GPU that
 // passes its probe: 50 ms, and 100 MB/s as femtoseconds per byte.
@@ -148,13 +162,6 @@ fn readable() -> bool:
     image = gpu_sys.image()
     ret gpu_sys.peek64(image) == 0x555047454E4F5453 and gpu_sys.peek32(image + 8) == image_version
 
-// Returns the compute capability times 10 of the GPU `stone build` measured for the program, or
-// 0 when it measured none.
-fn measured_sm() -> int:
-    if not readable():
-        ret 0
-    ret gpu_sys.peek32(gpu_sys.image() + 32)
-
 // Sets every record's shortest list worth a launch, as `mode` says: `never` when off, 1 when
 // every kernel is launched, and else what the costs and the measurements give.
 fn fill(mode: int):
@@ -187,60 +194,34 @@ fn stop(refused: int):
 
 // Reads `STONE_GPU` before the program's first statement and readies the table of shortest
 // lists for it: every kernel kept on the processor when off, and every one launched whatever its
-// length when always launched. For the costs to decide, the table is the one `stone build` baked
-// in from what it measured of the GPU, whose measurements this keeps for regions, or else zeros,
-// so the first launch measures the GPU. It never starts the GPU.
+// length when always launched. For the costs to decide, the table comes from the measurement
+// file when there is one, else it is zeros, so the first launch measures the GPU. It never
+// starts the GPU.
 pub fn prepare():
     mode = mode_of(os.env("STONE_GPU").unwrap_or(""))
     keep(at_mode, mode)
     if mode == mode_off:
         stop(0)
         ret
-    if measured_sm() > 0:
-        image = gpu_sys.image()
-        keep(at_latency, gpu_sys.peek64(image + 40))
-        keep(at_up, gpu_sys.peek64(image + 48))
-        keep(at_down, gpu_sys.peek64(image + 56))
-    // a simulated GPU is always there, and launching every kernel reaches every path
-    if mode == mode_always or mode == mode_require or gpu_sys.simulated():
+    // launching every kernel reaches every path
+    if mode == mode_always or mode == mode_require:
         fill(mode_always)
-
-// Measures this machine's GPU for `stone build`, which calls it from a program of its own, and
-// prints what it found: `ok`, the GPU's compute capability times 10, the latency of a launch,
-// and the times per byte of moving a list to it and back, in femtoseconds, or `none` and the
-// refusal code of a GPU that cannot be used.
-pub fn measure():
-    state = driver_open(1)
-    if state < 0:
-        print("none {-driver_refused(state)}")
         ret
-    match driver_probe(state):
-        case ok(measured):
-            latency, up, down = measured
-            if plausible(latency, up, down):
-                print("ok {driver_capability(state)} {latency} {up} {down}")
-            else:
-                print("none {probe_failed}")
-        case err(code):
-            print("none {code}")
+    if read_measured():
+        fill(mode_cost)
 
-// Starts the GPU on the first launch worth one, measures it unless `stone build` measured this
-// GPU, and sets every kernel's shortest list.
+// Starts the GPU on the first launch worth one, measures it unless the measurement file holds
+// this GPU's, and sets every kernel's shortest list.
 fn start():
     mode = field(at_mode)
     if mode == mode_off:
         stop(0)
         ret
-    if gpu_sys.simulated():
-        // a simulated GPU is always there, and launching every kernel reaches every path
+    if gpu_sys.simulated() and mode != mode_cost:
+        // a simulated GPU is always there
         keep(at_started, 1)
         fill(mode_always)
-    else:
-        start_device(mode)
-
-// Starts the GPU for `mode`, measures it unless `stone build` measured a GPU of its capability,
-// whose measurements `prepare` kept, and sets every kernel's shortest list.
-fn start_device(mode: int):
+        ret
     require = 0
     if mode == mode_require:
         require = 1
@@ -248,8 +229,9 @@ fn start_device(mode: int):
     if state < 0:
         stop(driver_refused(state))
         ret
-    sm = measured_sm()
-    if sm == 0 or driver_capability(state) != sm:
+    sm = driver_capability(state)
+    driver, uuid0, uuid1 = driver_identity(state)
+    if not measured_for(sm, driver, uuid0, uuid1):
         match driver_probe(state):
             case ok(measured):
                 latency, up, down = measured
@@ -259,6 +241,7 @@ fn start_device(mode: int):
                 keep(at_latency, latency)
                 keep(at_up, up)
                 keep(at_down, down)
+                write_measured(sm, driver, uuid0, uuid1)
             case err(code):
                 stop(driver_give_up(state, code))
                 ret
@@ -266,116 +249,195 @@ fn start_device(mode: int):
     fill(mode)
 
 ////////////////////////////////////////////////////////////////
-// the driver: `gpu_cuda` on Windows and `gpu_nv` elsewhere, picked by a constant, so a program
-// lowers only its own system's
+// the measurement file
 ////////////////////////////////////////////////////////////////
 
-// Starts the GPU, as `gpu_nv.open` describes.
-fn driver_open(require: int) -> int:
+// Returns stone's home directory: `STONE_HOME`, else `~/.stone`, or `%LOCALAPPDATA%\stone` on
+// Windows, or "" when the environment names none.
+fn stone_home() -> str:
+    home = os.env("STONE_HOME").unwrap_or("")
+    if home != "":
+        ret home
     if gpu_sys.on_windows():
-        ret gpu_cuda.open(require)
+        base = os.env("LOCALAPPDATA").unwrap_or("")
+        if base == "":
+            ret ""
+        ret base + "/stone"
     else:
-        ret gpu_nv.open(require)
+        base = os.env("HOME").unwrap_or("")
+        if base == "":
+            ret ""
+        ret base + "/.stone"
+
+// Returns the directory that holds the measurement file, or "" when there is none.
+fn measured_dir() -> str:
+    if os.env("STONE_GPU_CACHE").unwrap_or("") == "off":
+        ret ""
+    dir = os.env("STONE_GPU_CACHE_DIR").unwrap_or("")
+    if dir != "":
+        ret dir
+    home = stone_home()
+    if home == "":
+        ret ""
+    ret home + "/gpu"
+
+// Reads the measurement file into the plan block, giving whether it held plausible
+// measurements.
+fn read_measured() -> bool:
+    dir = measured_dir()
+    if dir == "":
+        ret false
+    match fs.read(dir + "/measured"):
+        case ok(text):
+            words = text.split()
+            if words.len() != 8 or words[0] != cache_format:
+                ret false
+            values = []
+            for word in words[1:]:
+                match int(word):
+                    case ok(v):
+                        values.append(v)
+                    case err(_):
+                        ret false
+            if not plausible(values[4], values[5], values[6]):
+                ret false
+            keep(at_cached, 1)
+            keep(at_cached_sm, values[0])
+            keep(at_cached_driver, values[1])
+            keep(at_cached_uuid, values[2])
+            keep(at_cached_uuid + 8, values[3])
+            keep(at_latency, values[4])
+            keep(at_up, values[5])
+            keep(at_down, values[6])
+            ret true
+        case err(_):
+            ret false
+
+// Returns whether the measurement file held the measurements of the GPU of compute capability
+// `sm` (times 10) with the driver `driver` and the UUID `uuid0`, `uuid1`.
+fn measured_for(sm: int, driver: int, uuid0: int, uuid1: int) -> bool:
+    if field(at_cached) != 1 or field(at_cached_sm) != sm or field(at_cached_driver) != driver:
+        ret false
+    ret field(at_cached_uuid) == uuid0 and field(at_cached_uuid + 8) == uuid1
+
+// Writes the measurements in the plan block to the measurement file, as those of the GPU
+// `measured_for` names. A file that cannot be written only means a later run measures again.
+fn write_measured(sm: int, driver: int, uuid0: int, uuid1: int):
+    dir = measured_dir()
+    if dir == "":
+        ret
+    if os.env("STONE_GPU_CACHE_DIR").unwrap_or("") == "":
+        _made = fs.make_dir(stone_home())
+    _made = fs.make_dir(dir)
+    line = "{cache_format} {sm} {driver} {uuid0} {uuid1} {field(at_latency)} {field(at_up)} {field(at_down)}\n"
+    _written = fs.write(dir + "/measured", line)
+
+////////////////////////////////////////////////////////////////
+// the driver: `gpu_cuda`, which reaches NVIDIA's CUDA driver library on every system, unless the
+// build simulates its GPU
+////////////////////////////////////////////////////////////////
+
+// Starts the GPU, as `gpu_cuda.open` describes; a simulated GPU is always there.
+fn driver_open(require: int) -> int:
+    if gpu_sys.simulated():
+        ret 1
+    else:
+        ret gpu_cuda.open(require)
 
 // Returns the compute capability times 10 of the GPU the driver started with `state`.
 fn driver_capability(state: int) -> int:
     if gpu_sys.simulated():
-        ret 0
-    elif gpu_sys.on_windows():
-        ret gpu_cuda.capability(state)
+        ret gpu_sim.capability()
     else:
-        ret gpu_nv.capability(state)
+        ret gpu_cuda.capability(state)
+
+// Returns what tells the GPU the driver started with `state` from another, as
+// `gpu_cuda.identity` does.
+fn driver_identity(state: int) -> tuple[int, int, int]:
+    if gpu_sys.simulated():
+        ret gpu_sim.identity()
+    else:
+        ret gpu_cuda.identity(state)
 
 // Returns what a launch gives once the driver gave up with `state`.
 fn driver_refused(state: int) -> int:
-    if gpu_sys.on_windows():
-        ret gpu_cuda.refused(state)
+    if gpu_sys.simulated():
+        ret 0
     else:
-        ret gpu_nv.refused(state)
+        ret gpu_cuda.refused(state)
 
 // Measures the GPU the driver started with `state`.
 fn driver_probe(state: int) -> result[tuple[int, int, int], int]:
-    if gpu_sys.on_windows():
-        ret gpu_cuda.probe(state)
+    if gpu_sys.simulated():
+        ret gpu_sim.probe()
     else:
-        ret gpu_nv.probe(state)
+        ret gpu_cuda.probe(state)
 
 // Gives the GPU up after `code` went wrong, and returns what a launch gives.
 fn driver_give_up(state: int, code: int) -> int:
-    if gpu_sys.on_windows():
-        ret gpu_cuda.give_up(state, code)
+    if gpu_sys.simulated():
+        ret 0
     else:
-        ret gpu_nv.give_up(state, code)
+        ret gpu_cuda.give_up(state, code)
 
 // Returns whether the driver gave the GPU up for the rest of the run.
 fn gave_up() -> bool:
-    if gpu_sys.on_windows():
-        ret gpu_cuda.gave_up()
+    if gpu_sys.simulated():
+        ret false
     else:
-        ret gpu_sys.state() < 0
+        ret gpu_cuda.gave_up()
 
 ////////////////////////////////////////////////////////////////
 // lists kept on the device
 ////////////////////////////////////////////////////////////////
 
-// Returns the address of `bytes` bytes of the device's memory, or -1. Both the simulated
-// device's memory and the memory `gpu_nv` keeps lists in so far are the processor's, mapped
-// into the GPU, so the processor copies lists to and from them itself; `gpu_cuda` keeps them
-// in the GPU's own memory, which it copies.
+// Returns the address of `bytes` bytes of the device's memory, or -1. The simulated device's
+// memory is the processor's, so the processor copies lists to and from it itself; `gpu_cuda`
+// keeps them in the GPU's own memory, which it copies.
 fn device_alloc(bytes: int) -> int:
     if gpu_sys.simulated():
         ret gpu_sim.alloc(bytes)
-    elif gpu_sys.on_windows():
-        ret gpu_cuda.alloc_device(bytes)
     else:
-        ret gpu_nv.alloc_device(bytes)
+        ret gpu_cuda.alloc_device(bytes)
 
 // Copies `bytes` bytes of the processor's memory at `host` to the device's at `device`, giving
 // whether it could. The processor's copy is untouched either way.
 fn upload(device: int, host: int, bytes: int) -> bool:
     if gpu_sys.simulated():
         gpu_sys.copy(device, host, bytes)
-    elif gpu_sys.on_windows():
-        ret gpu_cuda.upload(device, host, bytes)
+        ret true
     else:
-        gpu_sys.copy(device, host, bytes)
-    ret true
+        ret gpu_cuda.upload(device, host, bytes)
 
 // Copies `bytes` bytes of the device's memory at `device` to the processor's at `host`.
 fn download(host: int, device: int, bytes: int):
     if gpu_sys.simulated():
         gpu_sys.copy(host, device, bytes)
-    elif gpu_sys.on_windows():
-        gpu_cuda.download(host, device, bytes)
     else:
-        gpu_sys.copy(host, device, bytes)
+        gpu_cuda.download(host, device, bytes)
 
 // Copies `bytes` bytes of the device's memory from `from` to `to`.
 fn move(to: int, from: int, bytes: int):
     if gpu_sys.simulated():
         gpu_sys.copy(to, from, bytes)
-    elif gpu_sys.on_windows():
-        gpu_cuda.move(to, from, bytes)
     else:
-        gpu_sys.copy(to, from, bytes)
+        gpu_cuda.move(to, from, bytes)
 
 // Returns what a kernel pays per byte of a list kept on the device, in femtoseconds, beyond
 // what its shape says.
 fn device_byte() -> int:
     if gpu_sys.simulated():
         ret 0
-    elif gpu_sys.on_windows():
-        ret gpu_cuda.device_byte()
     else:
-        ret gpu_nv.device_byte()
+        ret gpu_cuda.device_byte()
 
 // Runs the kernel of record `record` over `args` on the device, with the lists whose bits are
 // set in `placed` already in its memory.
 fn driver_launch(record: int, args: list[int], placed: int) -> int:
-    if gpu_sys.on_windows():
-        ret gpu_cuda.launch_placed(record, args, placed)
+    if gpu_sys.simulated():
+        ret gpu_sim.launch(record, args)
     else:
-        ret gpu_nv.launch_placed(record, args, placed)
+        ret gpu_cuda.launch_placed(record, args, placed)
 
 // Runs the kernel of record `record` over `args`, in which each list whose bit is set in
 // `placed` is in the device's memory, into the elements at `into` (there too if bit 0 is set).
@@ -608,7 +670,7 @@ fn launch_kept(f: int, record: int, args: list[int], residency: int) -> int:
 pub fn launch(record: int, args: list[int], residency: int) -> int:
     f = active_frame()
     kept = residency != 0 and f >= 0
-    // a list shorter than the shortest the build found worth a launch never starts the GPU, as
+    // a list shorter than the shortest the measurement found worth a launch never starts the GPU, as
     // in a region that keeps nothing, whose launches compiled code makes whatever their length
     if not kept and (args.len() < 2 or args[1] < gpu_sys.peek64(gpu_sys.min_lengths() + 8 * record)):
         ret 0
@@ -622,7 +684,7 @@ pub fn launch(record: int, args: list[int], residency: int) -> int:
             // the processor computes this from lists it must have back
             flush()
         ret ran
-    // starting a GPU the build did not measure works out the minimums only now
+    // a run with no measurement of its own works out the minimums only once it starts the GPU
     if args.len() < 2 or args[1] < gpu_sys.peek64(gpu_sys.min_lengths() + 8 * record):
         ret 0
     if gpu_sys.simulated():

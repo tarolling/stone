@@ -5590,7 +5590,7 @@ impl<'a> Lowerer<'a> {
 
     /// Tries kernel number `record`, which computes `kernel` for `len` elements into the list
     /// `result`, on a GPU: calls `gpu_plan.launch` (stone code, which drives the GPU through
-    /// `gpu_nv` on Linux and `gpu_cuda` on Windows) with the kernel's number, a list of its
+    /// `gpu_cuda` on Linux and Windows) with the kernel's number, a list of its
     /// arguments (the result's and the lists' element addresses and the length and numbers, in
     /// the order the kernel takes them), and its residency in a region, then branches. Control
     /// continues in a new block, where the processor computes the elements, if the call gives 0,
@@ -5733,27 +5733,19 @@ impl<'a> Lowerer<'a> {
             rhs: Operand::Imm(4),
         });
         use crate::codegen::gpu;
-        // Windows reaches the GPU through nvcuda.dll, whose errors are CUDA's
-        let windows = self.context.os == Os::Windows;
+        // every system reaches the GPU through CUDA's driver library, whose errors are CUDA's
         let kinds = [
             (
                 1,
-                match windows {
+                match self.context.os == Os::Windows {
                     true => gpu::NO_DRIVER,
                     false => gpu::NO_LINUX_DRIVER,
                 },
             ),
             (2, gpu::NO_DEVICE),
             (3, gpu::NO_CODE),
-            (
-                4,
-                match windows {
-                    true => gpu::CUDA_ERROR,
-                    false => gpu::DRIVER_ERROR,
-                },
-            ),
+            (4, gpu::CUDA_ERROR),
             (5, gpu::TOO_MANY_VALUES),
-            (6, gpu::TIMED_OUT),
         ];
         for (number, message) in kinds {
             let (fail, next) = (self.new_block(), self.new_block());

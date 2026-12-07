@@ -247,9 +247,13 @@ fn clean_empties_the_cache_and_no_cache_leaves_it_alone() {
     assert_eq!(size_of(&cache), 0);
     build(&cache, "cleaned", &format!("use math\n{MAGNITUDES}"));
     assert!(size_of(&cache) > 0);
+    // a home of its own, so the GPU measurement it also removes is never this machine's
+    let home = cache.parent().unwrap().join("cleaned-home");
     let cleaned = Command::new(env!("CARGO_BIN_EXE_stone"))
         .args(["clean", "--cache"])
         .env("STONE_CACHE_DIR", &cache)
+        .env("STONE_HOME", &home)
+        .env_remove("STONE_GPU_CACHE_DIR")
         .output()
         .unwrap();
     assert!(cleaned.status.success());

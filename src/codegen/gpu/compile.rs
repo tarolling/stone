@@ -1,7 +1,8 @@
 //! Compiles PTX to a cubin with NVIDIA's `ptxas`.
 //!
-//! A program that talks to the GPU's kernel driver itself has no driver compiler to hand it PTX,
-//! so `stone build` compiles each module to machine code first and embeds the result.
+//! A program carries PTX, which the GPU's driver compiles when the program runs, and, where
+//! `ptxas` runs at build time, machine code for the devices it builds for, so those GPUs start
+//! without compiling.
 //! `ptxas` comes with the CUDA toolkit, or from PyPI as the `nvidia-cuda-nvcc-cu12` package (in
 //! `nvidia/cuda_nvcc/bin`), which needs no GPU. `STONE_PTXAS` names another path for it.
 

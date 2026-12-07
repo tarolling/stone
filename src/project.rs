@@ -464,7 +464,7 @@ pub fn link_in(root: &Path, entry: &Path, source: &str, sources: &dyn Sources) -
 /// Links like [`link`], loading the modules written in stone named in `required` as well, used
 /// or not, as a build for a GPU loads the driver its kernels need.
 ///
-/// For example, `link_with(entry, "print(1)", sources, &["gpu_nv"])` links `gpu_nv` with a
+/// For example, `link_with(entry, "print(1)", sources, &["gpu_cuda"])` links `gpu_cuda` with a
 /// program that never names it.
 pub fn link_with(entry: &Path, source: &str, sources: &dyn Sources, required: &[&str]) -> Linked {
     let root = entry.parent().unwrap_or(Path::new(""));

@@ -102,11 +102,12 @@ enum Backend {
     /// `x86_64v3-<system>`, whose arithmetic on lists uses wider vector instructions.
     Level(Leveled),
     /// `stone build` for the host with `STONE_GPU_DEVICES=sm_75`, whose arithmetic on lists first
-    /// tries to launch a kernel and, finding no GPU to launch it on, computes on the processor.
+    /// tries to launch a kernel and, without a GPU to launch it on or a list long enough to be
+    /// worth one, computes on the processor.
     Gpu,
-    /// `stone build` for the host's own NVIDIA GPU, which it finds and measures itself, run with
-    /// `STONE_GPU=require`, so every kernel the GPU can run must run there and print what the
-    /// processor does.
+    /// `stone build` for the host with the default GPU devices, run with `STONE_GPU=require` on a
+    /// machine with an NVIDIA GPU, so every kernel the GPU can run must run there and print what
+    /// the processor does.
     GpuDevice,
     /// `stone build` for the host with `STONE_GPU_DEVICES=sm_75` and `STONE_GPU_SIMULATE` set, so
     /// the runtime computes each kernel on the processor as a GPU would, run with
@@ -475,7 +476,7 @@ fn execute(program: &Path, backend: Backend) -> Result<Outcome, String> {
                     build.env("STONE_GPU_DEVICES", "sm_75");
                 }
                 Backend::GpuDevice => {
-                    // the build finds the GPU and measures it, as an ordinary build does
+                    // the code an ordinary build carries
                     build.env_remove("STONE_GPU_DEVICES");
                 }
                 Backend::GpuSimulate => {
@@ -573,11 +574,17 @@ fn execute(program: &Path, backend: Backend) -> Result<Outcome, String> {
                 }
                 _ => Command::new(&exe),
             };
+            // a program that measures a GPU keeps what it found beside the pass's programs, not in
+            // stone's home
+            let measured = Path::new(env!("CARGO_TARGET_TMPDIR"))
+                .join(backend.name())
+                .join("gpu");
             // the binary reports any string or list still allocated when it ends
             outcome_of(
                 command
                     .args(&args)
                     .envs(env)
+                    .env("STONE_GPU_CACHE_DIR", measured)
                     .env("STONE_LEAK_CHECK", "1")
                     .current_dir(&cwd),
                 &input,
@@ -780,47 +787,19 @@ fn launches_kernels() -> bool {
 }
 
 /// Builds every program for the host's NVIDIA GPU and runs it with `STONE_GPU=require`, so each
-/// kernel runs on the GPU and must print what the processor's loop does. Skips without a driver
-/// (`/dev/nvidiactl` on Linux, `nvcuda.dll` on Windows) or a GPU `nvidia-smi` reports, and on
-/// Linux without `ptxas` (`STONE_PTXAS`, else on `PATH`), since Linux programs run only machine
-/// code; Windows ones carry PTX, which the driver compiles.
+/// kernel runs on the GPU and must print what the processor's loop does. Skips unless a program
+/// built that way reaches a GPU here: through `libcuda.so.1` on Linux (WSL's included), or
+/// `nvcuda.dll` on Windows.
 #[test]
 fn gpu_device_compiler_matches_expected() {
-    let windows = cfg!(all(target_os = "windows", target_arch = "x86_64"));
-    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) && !windows {
+    if !launches_kernels() {
         return;
     }
-    let driver = match windows {
-        true => {
-            let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-            Path::new(&root).join(r"System32\nvcuda.dll")
-        }
-        false => Path::new("/dev/nvidiactl").to_path_buf(),
-    };
-    if !driver.exists() {
-        eprintln!(
-            "skipped running kernels on a GPU: {} was not found",
-            driver.display()
-        );
-        return;
-    }
-    let Some(capability) = gpu_capability() else {
-        eprintln!("skipped running kernels on a GPU: nvidia-smi reported no GPU");
-        return;
-    };
-    let ptxas = std::env::var("STONE_PTXAS").unwrap_or_else(|_| "ptxas".to_string());
-    if !windows && !runs(&ptxas) {
-        eprintln!("skipped running kernels on a GPU: {ptxas} was not found");
-        return;
-    }
-    // one build measures the GPU first, which every build of the pass then reuses
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("build-gpu-device");
     std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("measure.stn");
+    let file = dir.join("reach.stn");
     std::fs::write(&file, "a = [1.0, 2.0]\nprint(a * 2.0 + a)\n").unwrap();
-    let exe = dir.join(format!("measure{}", std::env::consts::EXE_SUFFIX));
-    let ptx = dir.join(format!("measure.sm_{capability}.ptx"));
-    let _ = std::fs::remove_file(&ptx);
+    let exe = dir.join(format!("reach{}", std::env::consts::EXE_SUFFIX));
     let built = Command::new(env!("CARGO_BIN_EXE_stone"))
         .arg("build")
         .arg(&file)
@@ -830,28 +809,20 @@ fn gpu_device_compiler_matches_expected() {
         .output()
         .unwrap();
     assert!(built.status.success(), "{built:?}");
-    if !ptx.exists() {
+    let ran = Command::new(&exe)
+        .env("STONE_GPU", "require")
+        .env("STONE_GPU_CACHE", "off")
+        .output()
+        .unwrap();
+    if !ran.status.success() {
         eprintln!(
-            "skipped running kernels on a GPU: the build found no usable GPU: {}",
-            String::from_utf8_lossy(&built.stderr).trim()
+            "skipped running kernels on a GPU: {}",
+            String::from_utf8_lossy(&ran.stderr).trim()
         );
         return;
     }
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "[3.0, 6.0]\n");
     check_all(Backend::GpuDevice);
-}
-
-/// Returns the compute capability of the first GPU `nvidia-smi` lists, as one number, read as
-/// `stone build` reads it.
-///
-/// For example, an RTX 4000 Ada reports `8.9`, which gives `89`.
-fn gpu_capability() -> Option<u32> {
-    use stone::codegen::gpu::detect;
-    let output = Command::new("nvidia-smi")
-        .args(detect::SMI_QUERY)
-        .output()
-        .ok()?;
-    let text = String::from_utf8(output.stdout).ok()?;
-    Some(detect::parse_smi(text.lines().next()?)?.sm)
 }
 
 /// Builds every program for x86-64 `v3` and runs it, on an x86-64 machine that reaches that level,

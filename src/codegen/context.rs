@@ -123,7 +123,7 @@ const STRING_ROUTINES: &[&str] = &[
 ///
 /// For example, `os.env("HOME")` lowers to a call of `stone.os_env`. The `math` module lowers
 /// to plain IR instead, so it has none.
-pub const MODULE_ROUTINES: [(&str, &str); 65] = [
+pub const MODULE_ROUTINES: [(&str, &str); 69] = [
     ("os.env", "stone.os_env"),
     ("os.has_env", "stone.os_has_env"),
     ("os.platform", "stone.os_platform"),
@@ -173,9 +173,7 @@ pub const MODULE_ROUTINES: [(&str, &str); 65] = [
     ("gui_sys.window_set_title", "stone.win_set_title"),
     ("gui_sys.window_close", "stone.win_close"),
     // the system calls and raw memory behind GPU kernels, which only Linux builds use
-    ("gpu_sys.open", "stone.gpu_open"),
     ("gpu_sys.close", "stone.gpu_close"),
-    ("gpu_sys.ioctl", "stone.gpu_ioctl"),
     ("gpu_sys.mmap", "stone.gpu_mmap"),
     ("gpu_sys.munmap", "stone.gpu_munmap"),
     ("gpu_sys.peek32", "stone.gpu_peek32"),
@@ -183,7 +181,6 @@ pub const MODULE_ROUTINES: [(&str, &str); 65] = [
     ("gpu_sys.poke32", "stone.gpu_poke32"),
     ("gpu_sys.poke64", "stone.gpu_poke64"),
     ("gpu_sys.copy", "stone.gpu_copy"),
-    ("gpu_sys.fence", "stone.gpu_fence"),
     ("gpu_sys.state", "stone.gpu_get_slot"),
     ("gpu_sys.set_state", "stone.gpu_set_slot"),
     ("gpu_sys.image", "stone.gpu_image_address"),
@@ -194,6 +191,13 @@ pub const MODULE_ROUTINES: [(&str, &str); 65] = [
     ("gpu_sys.nvcuda", "stone.gpu_nvcuda"),
     ("gpu_sys.symbol", "stone.gpu_symbol"),
     ("gpu_sys.call", "stone.gpu_call"),
+    ("gpu_sys.open_read", "stone.gpu_open_read"),
+    ("gpu_sys.protect", "stone.gpu_protect"),
+    ("gpu_sys.environment", "stone.gpu_environment"),
+    ("gpu_sys.helper", "stone.gpu_helper_address"),
+    ("gpu_sys.loaded", "stone.gpu_loaded_address"),
+    ("gpu_sys.enter", "stone.gpu_enter"),
+    ("gpu_sys.dlopen", "stone.gpu_dlopen"),
 ];
 
 /// The routines of the `fs` module that can return an error, which needs the routines that
@@ -623,9 +627,6 @@ pub struct Context {
     /// Whether arithmetic on lists that a GPU could compute first tries one, which a build with
     /// GPU code for a system that can reach the GPU asks for.
     pub gpu_launch: crate::codegen::gpu::Launch,
-    /// What the build measured of this machine's GPU, from which the table of each record's
-    /// shortest list worth a launch is baked into the program ([`Context::min_lengths`]).
-    pub gpu_measured: Option<crate::codegen::gpu::detect::Measured>,
     /// The linked names of the test functions a build for `stone test` runs, one per run, or
     /// `None` for an ordinary build.
     pub tests: Option<Vec<String>>,
@@ -659,36 +660,6 @@ impl Context {
         }
         self.analysis = Rc::new(analysis);
         Ok(())
-    }
-
-    /// Returns each record's shortest list worth a launch on `target`, from the kernels' costs
-    /// and what the build measured of the GPU, as the planner works it out, or `None` when the
-    /// build measured nothing, so the program measures the GPU itself.
-    ///
-    /// For example, a kernel that saves no time on the GPU gets
-    /// [`NEVER`](crate::codegen::gpu::cost::NEVER).
-    pub fn min_lengths(&self, target: Target) -> Option<Vec<i64>> {
-        use crate::codegen::gpu::cost::min_length;
-        let measured = self.gpu_measured?;
-        let numbered = crate::codegen::gpu::numbered(&self.program.device_kernels, target).ok()?;
-        let (latency, up, down) = (
-            i64::try_from(measured.latency).ok()?,
-            i64::try_from(measured.up).ok()?,
-            i64::try_from(measured.down).ok()?,
-        );
-        let lengths = numbered.record_kernel.iter().map(|&kernel| {
-            let cost = numbered.shapes[kernel].cost;
-            min_length(
-                i64::from(cost.cpu_fs),
-                i64::from(cost.gpu_fs),
-                i64::from(cost.in_bytes),
-                i64::from(cost.out_bytes),
-                latency,
-                up,
-                down,
-            )
-        });
-        Some(lengths.collect())
     }
 
     /// Lowers the checked `module` to IR for a program that runs on `os`, then notes every
@@ -1180,7 +1151,13 @@ impl Context {
     /// through the leak check every program with strings or lists ends with, which looks for
     /// `STONE_LEAK_CHECK`.
     pub fn needs_env(&self) -> bool {
-        self.counts_references || self.uses(&["stone.os_env", "stone.os_has_env", "stone.os_run"])
+        self.counts_references
+            || self.uses(&[
+                "stone.os_env",
+                "stone.os_has_env",
+                "stone.os_run",
+                "stone.gpu_environment",
+            ])
     }
 
     /// Returns the runtime routines of a builtin module that the program calls, by the prefix

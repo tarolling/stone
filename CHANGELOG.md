@@ -10,6 +10,30 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Programs with GPU code run on any machine with an NVIDIA GPU, whichever machine built them.
+  `stone build` no longer looks for a GPU (no `nvidia-smi`, no measuring at build time): a
+  build for Linux or Windows of a program with arithmetic on lists carries its kernels as PTX
+  for `sm_50`, which the driver of any newer GPU compiles, plus, when `ptxas` runs, machine code
+  for `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90`, and `sm_120`. `STONE_GPU_DEVICES` still names
+  other GPUs, and `--no-gpu` still writes none.
+- Linux executables reach the GPU through NVIDIA's CUDA driver library, `libcuda.so.1`, as
+  Windows ones do through `nvcuda.dll`, instead of speaking to the kernel driver themselves. So
+  they run on every driver version and GPU generation CUDA supports, WSL's included, rather than
+  driver 595 on Ampere and Ada GPUs alone, and keep lists in the GPU's own memory. An executable
+  still needs no library to start: the first time it reaches the GPU, it starts the system's
+  dynamic loader and glibc inside itself and loads the library then, and a machine without
+  glibc computes on the processor. On arm64 too.
+- A program measures the GPU the first time it reaches one, and keeps what it found in
+  `gpu/measured` under stone's home directory for that GPU and driver, so every later program
+  knows which lists are worth a launch from its start. `STONE_GPU_CACHE_DIR` moves the file,
+  `STONE_GPU_CACHE=off` keeps none, and `stone clean --cache` removes it.
+
+### Removed
+
+- `STONE_NVIDIA_SMI`, and the build-time GPU measurements kept in `gpu/` under stone's home.
+
 ## [0.5.0] - 2026-12-05
 
 ### Added

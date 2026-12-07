@@ -79,10 +79,11 @@ enum Command {
         /// several; each target other than this machine builds into `build/<TARGET>/`.
         #[arg(long = "target", value_name = "TARGET", value_parser = str::parse::<Target>)]
         targets: Vec<Target>,
-        /// Computes everything on the processor, even on a machine with a GPU stone can use.
-        /// By default, a build for this machine finds its NVIDIA GPU, measures it once (the
-        /// results are kept in stone's home directory), and runs arithmetic on lists there
-        /// when that is faster. `STONE_GPU_DEVICES` names GPUs to write code for instead.
+        /// Writes no GPU code, so the program computes everything on the processor. By default,
+        /// a build for Linux or Windows carries code for NVIDIA GPUs, and the program runs
+        /// arithmetic on lists on the machine's GPU when that is faster, measuring the GPU the
+        /// first time (the results are kept in stone's home directory). `STONE_GPU_DEVICES`
+        /// names GPUs to write code for instead.
         #[arg(long)]
         no_gpu: bool,
         /// Builds Windows programs as programs with windows, which start with no console, so
@@ -104,7 +105,8 @@ enum Command {
         /// the current directory.
         path: Option<PathBuf>,
         /// Empties the cache of optimized functions every build shares instead (in stone's
-        /// home directory, or `STONE_CACHE_DIR`).
+        /// home directory, or `STONE_CACHE_DIR`), and removes what programs measured of this
+        /// machine's GPU.
         #[arg(long, conflicts_with = "path")]
         cache: bool,
     },
@@ -212,7 +214,7 @@ enum ExecutionMode {
         output: Option<PathBuf>,
         /// What to build for, or the host if empty.
         targets: Vec<Target>,
-        /// Whether to write no GPU code, even for a GPU this machine has.
+        /// Whether to write no GPU code.
         no_gpu: bool,
         /// Whether Windows executables start with no console.
         windows_gui: bool,
@@ -526,8 +528,8 @@ fn with_dashes_tip(mut error: clap::Error) -> clap::Error {
 /// For example, building `a.stn` and `b.stn` on an x86-64 Linux machine writes `build/a` and
 /// `build/b`, and adding `--target aarch64-macos` also writes `build/aarch64-macos/a` and
 /// `build/aarch64-macos/b`. Windows executables are programs of `subsystem`, and unless
-/// `no_gpu`, a build for this machine carries code for its GPU, with a `.ptx` file beside each
-/// executable (see [`driver::gpu_devices`]).
+/// `no_gpu`, a build for Linux or Windows with arithmetic on lists carries code for NVIDIA GPUs
+/// (see [`driver::gpu_devices`]).
 fn build(
     files: &[String],
     output: Option<&Path>,
@@ -757,6 +759,23 @@ fn clean(path: Option<&Path>, cache: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
         println!("Emptied {}", root.display());
+        // what programs measured of this machine's GPU, kept where they keep it, which they
+        // measure again when it is gone
+        let moved = std::env::var_os("STONE_GPU_CACHE_DIR").filter(|dir| !dir.is_empty());
+        let home = stone::package::store::stone_home().map(|home| home.join("gpu"));
+        if let Some(dir) = moved.map(PathBuf::from).or(home) {
+            let measured = dir.join("measured");
+            match std::fs::remove_file(&measured) {
+                Ok(()) => println!("Removed {}", measured.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            // the directory too, when nothing else is in it
+            let _ = std::fs::remove_dir(&dir);
+        }
         return ExitCode::SUCCESS;
     }
     let root = driver::program_dir().unwrap_or_default();

@@ -2002,9 +2002,14 @@ fn a_windows_program_for_a_gpu_goes_through_the_planner_as_a_linux_one_does() {
     // a refusal names what Windows lacks: nvcuda.dll, or the CUDA error
     assert!(windows.contains("nvcuda.dll is missing"), "{windows}");
     assert!(windows.contains("CUDA error"), "{windows}");
-    assert!(!windows.contains("NVIDIA's driver is missing"), "{windows}");
+    assert!(!windows.contains("libcuda.so.1"), "{windows}");
+    // Linux names libcuda.so.1, and its driver's errors are CUDA's too
     let linux = dump_launching_for(source, true, Os::Linux, &[]);
-    assert!(linux.contains("NVIDIA's driver is missing"), "{linux}");
+    assert!(
+        linux.contains("libcuda.so.1 could not be loaded"),
+        "{linux}"
+    );
+    assert!(linux.contains("CUDA error"), "{linux}");
     assert!(!linux.contains("nvcuda.dll"), "{linux}");
 }
 
@@ -2028,10 +2033,12 @@ fn each_system_lowers_only_its_own_gpu_driver() {
     let source = "a = [1.0, 2.0]\nprint(a * 2.0)\n";
     let windows = dump_launching_for(source, true, Os::Windows, &[PLAN_MODULE]);
     assert!(windows.contains("fn gpu_cuda.launch_placed("), "{windows}");
-    assert!(!windows.contains("gpu_nv."), "gpu_nv in {windows}");
+    // Windows loads nvcuda.dll itself, and Linux loads libcuda.so.1 through gpu_load
+    assert!(!windows.contains("gpu_load."), "gpu_load in {windows}");
     let linux = dump_launching_for(source, true, Os::Linux, &[PLAN_MODULE]);
-    assert!(linux.contains("fn gpu_nv.launch_placed("), "{linux}");
-    assert!(!linux.contains("gpu_cuda."), "gpu_cuda in {linux}");
+    assert!(linux.contains("fn gpu_cuda.launch_placed("), "{linux}");
+    assert!(linux.contains("fn gpu_load.load("), "{linux}");
+    assert!(!linux.contains("nvcuda"), "nvcuda in {linux}");
 }
 
 #[test]
@@ -2048,7 +2055,7 @@ fn a_program_for_a_gpu_tries_each_kernel_before_the_loop() {
     assert_eq!(with.matches("= gpu_min_len 0\n").count(), 1, "{with}");
     assert_eq!(with.matches("= gpu_min_len 1\n").count(), 1, "{with}");
     // a refusal under `STONE_GPU=require` fails at the arithmetic
-    assert_eq!(with.matches("the GPU did not finish in time").count(), 2);
+    assert_eq!(with.matches("CUDA error").count(), 2);
     assert_eq!(
         with.matches("the GPU failed its test at startup").count(),
         2

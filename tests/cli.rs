@@ -743,9 +743,12 @@ fn build_writes_ptx_for_each_gpu_beside_the_program() {
     assert!(text.contains("\tmul.rn.f64 \t"), "{text}");
     let newer = std::fs::read_to_string(dir.join("gpu_kernels.sm_90.ptx")).unwrap();
     assert!(newer.contains(".version 7.8\n.target sm_90\n"), "{newer}");
-    // nothing launches kernels yet, so the program computes as before
+    // two elements are never worth a launch, so the program computes as before
     if cfg!(target_os = "linux") {
-        let ran = Command::new(&exe).output().unwrap();
+        let ran = Command::new(&exe)
+            .env("STONE_GPU_CACHE", "off")
+            .output()
+            .unwrap();
         assert_eq!(
             String::from_utf8_lossy(&ran.stdout),
             "[2.5, 4.25]\n[3, 6]\n"
@@ -813,67 +816,84 @@ fn embedded_image(exe: &Path) -> stone::codegen::gpu::image::Image {
         .expect("the executable holds an image")
 }
 
-// only Linux programs carry the image so far
+/// Writes a `ptxas` named `name` in `dir` that gives the fixture cubin `two_kernels.sm_75.cubin`
+/// for every device, so a test needs no CUDA toolkit, and returns its path and the cubin's bytes.
 #[cfg(target_os = "linux")]
-#[test]
-fn build_embeds_the_machine_code_of_each_gpu_in_the_program() {
+fn fake_ptxas(dir: &Path, name: &str) -> (PathBuf, Vec<u8>) {
     use std::os::unix::fs::PermissionsExt;
-    use stone::codegen::gpu::cubin;
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    // a `ptxas` that gives the fixture's cubin, so no CUDA toolkit is needed
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/codegen/gpu/testdata");
-    let cubin_file = fixture.join("two_kernels.sm_75.cubin");
-    let fake = dir.join("fake_ptxas_for_the_image");
+    let cubin = fixture.join("two_kernels.sm_75.cubin");
+    let fake = dir.join(name);
     std::fs::write(
         &fake,
         format!(
             "#!/bin/sh\nwhile [ \"$1\" != -o ]; do shift; done\ncp '{}' \"$2\"\n",
-            cubin_file.display()
+            cubin.display()
         ),
     )
     .unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let file = dir.join("gpu_image.stn");
-    std::fs::write(&file, TWO_KERNEL_PROGRAM).unwrap();
-    let exe = dir.join("gpu_image");
-    let _ = std::fs::remove_file(&exe);
-    let build = || {
-        Command::new(env!("CARGO_BIN_EXE_stone"))
-            .args(["build", "-o"])
-            .env("STONE_GPU_DEVICES", "sm_90,sm_75")
-            .arg(&exe)
-            .arg(&file)
-            .env("STONE_PTXAS", &fake)
-            .output()
-            .unwrap()
-    };
-    let mut output = build();
-    // another test may have a fork holding the script open for writing
+    (fake, std::fs::read(&cubin).unwrap())
+}
+
+/// Runs `command`, again while it fails because another test's fork holds a script it runs open
+/// for writing.
+fn output_retrying(command: &mut Command) -> Output {
+    let mut output = command.output().unwrap();
     for _ in 0..20 {
         if !String::from_utf8_lossy(&output.stderr).contains("Text file busy") {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
-        output = build();
+        output = command.output().unwrap();
     }
+    output
+}
+
+/// Returns the compute capability, whether the code is specific to it, whether it carries a
+/// cubin, and whether it carries PTX, of each device of `image`.
+fn device_parts(image: &stone::codegen::gpu::image::Image) -> Vec<(u32, bool, bool, bool)> {
+    image
+        .devices
+        .iter()
+        .map(|d| (d.sm, d.specific, !d.cubin.is_empty(), !d.ptx.is_empty()))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn build_embeds_the_code_of_each_gpu_in_the_program() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let (fake, cubin) = fake_ptxas(&dir, "fake_ptxas_for_the_image");
+    let file = dir.join("gpu_image.stn");
+    std::fs::write(&file, TWO_KERNEL_PROGRAM).unwrap();
+    let exe = dir.join("gpu_image");
+    let _ = std::fs::remove_file(&exe);
+    let output = output_retrying(
+        Command::new(env!("CARGO_BIN_EXE_stone"))
+            .args(["build", "-o"])
+            .arg(&exe)
+            .arg(&file)
+            .env("STONE_GPU_DEVICES", "sm_90,sm_75")
+            .env("STONE_PTXAS", &fake),
+    );
     assert!(output.status.success(), "{output:?}");
     assert_eq!(String::from_utf8_lossy(&output.stderr), "");
 
     let image = embedded_image(&exe);
     assert_eq!(image.record_kernel, [0, 1]);
-    let devices: Vec<(u32, bool)> = image.devices.iter().map(|d| (d.sm, d.specific)).collect();
-    assert_eq!(devices, [(75, false), (90, false)]);
-    let kernels = cubin::parse(&std::fs::read(&cubin_file).unwrap()).unwrap();
+    // named devices carry their cubin and their PTX, which a newer GPU's driver compiles
+    assert_eq!(
+        device_parts(&image),
+        [(75, false, true, true), (90, false, true, true)]
+    );
     for device in &image.devices {
-        for (index, kernel) in device.kernels.iter().enumerate() {
-            let expected = kernels
-                .iter()
-                .find(|k| k.name == format!("stone_k{index}"))
-                .unwrap();
-            assert_eq!(kernel.sass, expected.sass);
-            assert_eq!(kernel.registers, expected.registers);
-            assert_eq!(kernel.param_size, expected.param_size);
-        }
+        assert_eq!(device.cubin, cubin);
+        let ptx = String::from_utf8_lossy(&device.ptx);
+        assert!(
+            ptx.contains(&format!(".target sm_{}\n", device.sm)),
+            "{ptx}"
+        );
     }
     assert!(!image.shapes[0].fail_flag);
     assert!(image.shapes[1].fail_flag);
@@ -882,72 +902,137 @@ fn build_embeds_the_machine_code_of_each_gpu_in_the_program() {
         assert_eq!((shape.cost.in_bytes, shape.cost.out_bytes), (16, 8));
         assert!(shape.cost.cpu_fs > shape.cost.gpu_fs, "{shape:?}");
     }
-
-    if cfg!(target_os = "linux") {
-        let ran = Command::new(&exe).output().unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&ran.stdout),
-            "[2.5, 4.25]\n[2.0, 8.0]\n"
-        );
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn a_gpu_build_without_ptxas_embeds_an_image_with_no_devices() {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    let file = dir.join("gpu_image_empty.stn");
-    std::fs::write(&file, TWO_KERNEL_PROGRAM).unwrap();
-    let exe = dir.join("gpu_image_empty");
-    let _ = std::fs::remove_file(&exe);
-    let output = Command::new(env!("CARGO_BIN_EXE_stone"))
-        .args(["build", "-o"])
-        .env("STONE_GPU_DEVICES", "sm_75")
-        .arg(&exe)
-        .arg(&file)
-        .env("STONE_PTXAS", "/nonexistent/ptxas")
+    let ran = Command::new(&exe)
+        .env("STONE_GPU_CACHE", "off")
         .output()
         .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("warning: cannot run '/nonexistent/ptxas'"),
-        "{stderr}"
-    );
-    let image = embedded_image(&exe);
-    assert_eq!(image.record_kernel, [0, 1]);
-    assert!(image.devices.is_empty());
-    let ran = Command::new(&exe).output().unwrap();
     assert_eq!(
         String::from_utf8_lossy(&ran.stdout),
         "[2.5, 4.25]\n[2.0, 8.0]\n"
     );
-    let off = Command::new(&exe).env("STONE_GPU", "off").output().unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&off.stdout),
-        "[2.5, 4.25]\n[2.0, 8.0]\n"
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_carries_code_for_the_default_gpus_on_any_machine() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("default_gpus");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (fake, cubin) = fake_ptxas(&dir, "fake_ptxas_for_the_defaults");
+    let file = dir.join("program.stn");
+    std::fs::write(&file, TWO_KERNEL_PROGRAM).unwrap();
+    let exe = dir.join("program");
+    let output = output_retrying(
+        Command::new(env!("CARGO_BIN_EXE_stone"))
+            .args(["build", "-o"])
+            .arg(&exe)
+            .arg(&file)
+            .env_remove("STONE_GPU_DEVICES")
+            .env("STONE_PTXAS", &fake),
     );
-    // `always` launches even two elements, and computes on the processor when it cannot
-    let always = Command::new(&exe)
-        .env("STONE_GPU", "always")
-        .output()
-        .unwrap();
-    assert!(always.status.success(), "{always:?}");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    // only the oldest device carries PTX, which every later GPU's driver compiles
+    let image = embedded_image(&exe);
     assert_eq!(
-        String::from_utf8_lossy(&always.stdout),
-        "[2.5, 4.25]\n[2.0, 8.0]\n"
+        device_parts(&image),
+        [
+            (50, false, true, true),
+            (75, false, true, false),
+            (80, false, true, false),
+            (86, false, true, false),
+            (89, false, true, false),
+            (90, false, true, false),
+            (120, false, true, false),
+        ]
     );
-    // whether or not this machine has a driver, no GPU can run an image without code
-    let required = Command::new(&exe)
-        .env("STONE_GPU", "require")
-        .output()
-        .unwrap();
-    assert_eq!(required.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&required.stderr);
+    assert!(image.devices.iter().all(|device| device.cubin == cubin));
+    // and the build writes no files beside the program for them
+    let beside: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".ptx") || name.ends_with(".cubin"))
+        .collect();
+    assert_eq!(beside, Vec::<String>::new());
+}
+
+#[test]
+fn a_build_without_ptxas_carries_ptx_for_the_drivers_to_compile() {
+    if !cfg!(any(
+        target_os = "linux",
+        all(target_os = "windows", target_arch = "x86_64")
+    )) {
+        return;
+    }
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("gpu_ptx_only");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("program.stn");
+    std::fs::write(&file, TWO_KERNEL_PROGRAM).unwrap();
+    let exe = dir.join(format!("program{}", std::env::consts::EXE_SUFFIX));
+    let build = |devices: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_stone"));
+        command
+            .args(["build", "-o"])
+            .arg(&exe)
+            .arg(&file)
+            .env("STONE_PTXAS", "/nonexistent/ptxas")
+            .env_remove("STONE_GPU_DEVICES");
+        if let Some(devices) = devices {
+            command.env("STONE_GPU_DEVICES", devices);
+        }
+        command.output().unwrap()
+    };
+    // the default devices say nothing: the oldest's PTX serves every GPU
+    let output = build(None);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    assert_eq!(
+        device_parts(&embedded_image(&exe)),
+        [(50, false, false, true)]
+    );
+    // a device named for the build warns
+    let output = build(Some("sm_75"));
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains(":3:7: error: no GPU ran this program's kernels: "),
+        stderr
+            .contains("warning: cannot run '/nonexistent/ptxas' to compile the kernels for sm_75")
+            && stderr.contains("so the GPU's driver compiles the PTX when the program runs"),
         "{stderr}"
     );
+    let image = embedded_image(&exe);
+    assert_eq!(image.record_kernel, [0, 1]);
+    assert_eq!(device_parts(&image), [(75, false, false, true)]);
+    let expected = "[2.5, 4.25]\n[2.0, 8.0]\n";
+    for setting in ["", "off", "always"] {
+        let ran = Command::new(&exe)
+            .env("STONE_GPU", setting)
+            .env("STONE_GPU_CACHE", "off")
+            .output()
+            .unwrap();
+        assert!(ran.status.success(), "{setting}: {ran:?}");
+        assert_eq!(String::from_utf8_lossy(&ran.stdout), expected, "{setting}");
+    }
+    // `require` runs on a GPU where there is one, and otherwise fails at the arithmetic
+    let required = Command::new(&exe)
+        .env("STONE_GPU", "require")
+        .env("STONE_GPU_CACHE", "off")
+        .output()
+        .unwrap();
+    if required.status.success() {
+        assert_eq!(String::from_utf8_lossy(&required.stdout), expected);
+    } else {
+        assert_eq!(required.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&required.stderr);
+        assert!(
+            stderr.contains(":3:7: error: no GPU ran this program's kernels: "),
+            "{stderr}"
+        );
+    }
+    // a program with no arithmetic on lists carries no GPU code at all
+    std::fs::write(&file, "print(1)\n").unwrap();
+    let output = build(None);
+    assert!(output.status.success(), "{output:?}");
+    assert!(!holds_gpu_image(&std::fs::read(&exe).unwrap()));
 }
 
 /// Returns whether `bytes`, an executable, holds a GPU image.
@@ -976,148 +1061,44 @@ fn a_build_with_no_gpu_writes_no_gpu_code() {
     assert!(!holds_gpu_image(&std::fs::read(&exe).unwrap()));
 }
 
-/// Builds the program `source` with `stone build --no-gpu` into `exe` (with the system's
-/// extension for programs), giving the path it wrote, for a test that needs a program to stand
-/// in for another tool.
-fn build_tool(name: &str, source: &str, exe: &Path) -> PathBuf {
-    let exe = exe.with_extension(std::env::consts::EXE_EXTENSION);
-    let (output, _) = stone(
-        &["build", "--no-gpu", "-o", exe.to_str().unwrap()],
-        name,
-        source,
-    );
-    assert!(output.status.success(), "{output:?}");
-    exe
-}
+/// The measurement file a simulated GPU's program writes: the format, the simulated GPU's
+/// compute capability, driver version, and identity, then its launch latency and transfer times.
+const SIMULATED_MEASUREMENT: &str = "v1 75 1 5458253 5458253 10000000000 100000 100000\n";
 
+/// Builds a program with arithmetic on lists for a simulated GPU, so a run measures that GPU and
+/// keeps what it found as on a machine with a real one.
 #[test]
-fn a_build_where_nvidia_smi_finds_no_gpu_writes_no_gpu_code() {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("smi_no_gpu");
-    std::fs::create_dir_all(&dir).unwrap();
-    // what nvidia-smi prints on a machine with a driver and no GPU
-    let smi = build_tool(
-        "smi_no_gpu_tool",
-        "print(\"No devices were found\")\n",
-        &dir.join("nvidia-smi"),
-    );
-    let exe = dir.join("program");
-    let ptx = dir.join("program.sm_75.ptx");
-    let _ = std::fs::remove_file(&ptx);
-    let home = dir.join("home");
-    let _ = std::fs::remove_dir_all(&home);
-    let (output, _) = stone_with(
-        &["build", "-o", exe.to_str().unwrap()],
-        &[
-            ("STONE_NVIDIA_SMI", smi.as_os_str()),
-            ("STONE_HOME", home.as_os_str()),
-        ],
-        "smi_no_gpu",
-        "a = [1.0, 2.0]\nprint(a * 2.0 + a)\n",
-    );
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
-    assert!(!ptx.exists());
-    assert!(!holds_gpu_image(&std::fs::read(&exe).unwrap()));
-    // and nothing was measured, so nothing is kept
-    assert!(!home.join("gpu").exists());
-}
-
-/// Builds a program on a machine whose `nvidia-smi` reports a GPU that an earlier build measured,
-/// so the build bakes the measurement into the program and runs nothing to measure it.
-#[test]
-fn a_build_bakes_in_what_an_earlier_build_measured_of_the_gpu() {
-    use stone::codegen::Os;
-    use stone::codegen::gpu::detect::{Measured, cache_name};
-    let Ok(host) = stone::codegen::Target::host() else {
-        return;
-    };
-    // a Linux program reaches the GPU only through the kernel driver, with ptxas's machine code
-    let linux_without =
-        host.os == Os::Linux && (!Path::new("/dev/nvidiactl").exists() || !has_ptxas());
-    if host.os == Os::MacOs || linux_without {
-        eprintln!("skipped baking measurements: builds on this machine carry no GPU code");
+fn a_program_measures_the_gpu_once_and_keeps_what_it_found() {
+    if !cfg!(any(
+        target_os = "linux",
+        all(target_os = "windows", target_arch = "x86_64")
+    )) {
         return;
     }
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("smi_measured");
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("gpu_measured");
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let line = "Fake GPU, 7.5, 1.0, 00000000:01:00.0";
-    let smi = build_tool(
-        "smi_measured_tool",
-        &format!("print(\"{line}\")\n"),
-        &dir.join("nvidia-smi"),
-    );
-    let home = dir.join("home");
-    let _ = std::fs::remove_dir_all(&home);
-    let measured = Measured {
-        sm: 75,
-        latency: 20_000_000_000,
-        up: 90_000,
-        down: 90_000,
-    };
-    let cache = home.join("gpu").join(cache_name(
-        line,
-        env!("CARGO_PKG_VERSION"),
-        &host.to_string(),
-    ));
-    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
-    std::fs::write(&cache, "ok 75 20000000000 90000 90000\n").unwrap();
+    let file = dir.join("program.stn");
+    std::fs::write(&file, TWO_KERNEL_PROGRAM).unwrap();
     let exe = dir.join(format!("program{}", std::env::consts::EXE_SUFFIX));
-    let ptx = dir.join("program.sm_75.ptx");
-    let env = |devices: Option<&'static str>| {
-        let mut env = vec![
-            ("STONE_NVIDIA_SMI", smi.as_os_str()),
-            ("STONE_HOME", home.as_os_str()),
-        ];
-        env.extend(devices.map(|devices| ("STONE_GPU_DEVICES", OsStr::new(devices))));
-        env
-    };
-    // an empty STONE_GPU_DEVICES names no GPU, and finds none
-    let _ = std::fs::remove_file(&ptx);
-    let build = |devices| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_stone"));
-        command.args(["build", "-o"]).arg(&exe);
-        command.arg(dir.join("program.stn"));
-        command.env_remove("STONE_GPU_DEVICES");
-        command.envs(env(devices)).output().unwrap()
-    };
-    std::fs::write(dir.join("program.stn"), TWO_KERNEL_PROGRAM).unwrap();
-    let output = build(Some(""));
-    assert!(output.status.success(), "{output:?}");
-    assert!(!ptx.exists());
-
-    let output = build(None);
-    assert!(output.status.success(), "{output:?}");
-    // the measurement was kept, so nothing is measured or said
-    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
-    assert!(ptx.exists());
-    let image = embedded_image(&exe);
-    assert_eq!(image.measured, Some(measured));
-    assert_eq!(image.devices.len(), 1);
-    assert_eq!(image.devices[0].sm, 75);
-    // each record's shortest list worth a launch is in the program from its start
-    let assembly = std::fs::read_to_string(dir.join("program.s")).unwrap();
-    let table = assembly
-        .split("\t.data\n\t.p2align\t3\nstone.gpu_min_len:\n")
-        .nth(1)
-        .expect("the program has the table in .data");
-    for (record, &kernel) in image.record_kernel.iter().enumerate() {
-        let cost = image.shapes[kernel as usize].cost;
-        let shortest = stone::codegen::gpu::cost::min_length(
-            cost.cpu_fs.into(),
-            cost.gpu_fs.into(),
-            cost.in_bytes.into(),
-            cost.out_bytes.into(),
-            20_000_000_000,
-            90_000,
-            90_000,
-        );
-        let entry = format!("stone.gpu_min_len.{record}:\n\t.quad\t{shortest}\n");
-        assert!(table.contains(&entry), "{entry} in {table}");
-    }
-    // two elements are not worth a launch, so the program never starts the GPU
-    for setting in ["", "off"] {
+    let built = Command::new(env!("CARGO_BIN_EXE_stone"))
+        .args(["build", "-o"])
+        .arg(&exe)
+        .arg(&file)
+        .env("STONE_GPU_SIMULATE", "1")
+        .env("STONE_GPU_DEVICES", "sm_75")
+        .env("STONE_PTXAS", "/nonexistent/ptxas")
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    let home = dir.join("home");
+    let run = |vars: &[(&str, &OsStr)]| {
         let ran = Command::new(&exe)
-            .env("STONE_GPU", setting)
+            .env_remove("STONE_GPU")
+            .env_remove("STONE_GPU_CACHE")
+            .env_remove("STONE_GPU_CACHE_DIR")
+            .env("STONE_HOME", &home)
+            .envs(vars.iter().copied())
             .output()
             .unwrap();
         assert!(ran.status.success(), "{ran:?}");
@@ -1125,7 +1106,70 @@ fn a_build_bakes_in_what_an_earlier_build_measured_of_the_gpu() {
             String::from_utf8_lossy(&ran.stdout),
             "[2.5, 4.25]\n[2.0, 8.0]\n"
         );
+    };
+    // the first run measures the GPU and keeps it in stone's home
+    let measured = home.join("gpu").join("measured");
+    run(&[]);
+    assert_eq!(
+        std::fs::read_to_string(&measured).unwrap(),
+        SIMULATED_MEASUREMENT
+    );
+    // a later run that starts the same GPU with the same driver takes it as it is (costs this
+    // low make even two elements worth a launch, so the run starts the GPU)
+    let kept = "v1 75 1 5458253 5458253 1 1 1\n";
+    std::fs::write(&measured, kept).unwrap();
+    run(&[]);
+    assert_eq!(std::fs::read_to_string(&measured).unwrap(), kept);
+    // another driver's, or a file that does not parse, is measured again
+    for stale in ["v1 75 2 5458253 5458253 1 1 1\n", "v1 75 1 5458253\n", ""] {
+        std::fs::write(&measured, stale).unwrap();
+        run(&[]);
+        assert_eq!(
+            std::fs::read_to_string(&measured).unwrap(),
+            SIMULATED_MEASUREMENT,
+            "{stale:?}"
+        );
     }
+    // STONE_GPU_CACHE_DIR moves the file, and STONE_GPU_CACHE=off keeps none
+    let moved = dir.join("moved");
+    run(&[("STONE_GPU_CACHE_DIR", moved.as_os_str())]);
+    assert_eq!(
+        std::fs::read_to_string(moved.join("measured")).unwrap(),
+        SIMULATED_MEASUREMENT
+    );
+    let off = dir.join("off");
+    run(&[
+        ("STONE_GPU_CACHE_DIR", off.as_os_str()),
+        ("STONE_GPU_CACHE", OsStr::new("off")),
+    ]);
+    assert!(!off.exists());
+    // and `stone clean --cache` forgets the measurement
+    let cleaned = Command::new(env!("CARGO_BIN_EXE_stone"))
+        .args(["clean", "--cache"])
+        .env("STONE_HOME", &home)
+        .env_remove("STONE_CACHE_DIR")
+        .env_remove("STONE_GPU_CACHE_DIR")
+        .output()
+        .unwrap();
+    assert!(cleaned.status.success(), "{cleaned:?}");
+    assert!(
+        String::from_utf8_lossy(&cleaned.stdout)
+            .contains(&format!("Removed {}", measured.display())),
+        "{cleaned:?}"
+    );
+    assert!(!home.join("gpu").exists());
+    // and the one STONE_GPU_CACHE_DIR moved, leaving the rest of that directory alone
+    std::fs::write(moved.join("other"), "kept").unwrap();
+    let cleaned = Command::new(env!("CARGO_BIN_EXE_stone"))
+        .args(["clean", "--cache"])
+        .env("STONE_HOME", &home)
+        .env("STONE_GPU_CACHE_DIR", &moved)
+        .env_remove("STONE_CACHE_DIR")
+        .output()
+        .unwrap();
+    assert!(cleaned.status.success(), "{cleaned:?}");
+    assert!(!moved.join("measured").exists());
+    assert!(moved.join("other").exists());
 }
 
 #[test]

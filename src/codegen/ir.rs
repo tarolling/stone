@@ -18,6 +18,7 @@
 pub mod codec;
 pub mod inline;
 pub mod layout;
+pub mod lean;
 pub mod liveness;
 pub mod lower;
 pub mod opt;

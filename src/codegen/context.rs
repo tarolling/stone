@@ -680,6 +680,7 @@ impl Context {
                 trig::share(function);
                 trig::expand(function);
             }
+            crate::codegen::ir::lean::lean(&mut self.program);
             inline(&mut self.program);
         });
         let mut cache = self.cache.take();

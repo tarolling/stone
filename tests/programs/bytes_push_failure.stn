@@ -1,0 +1,7 @@
+// a byte out of range fails where it is made, even inside an append
+out = b"a"
+i = 254
+while i < 300:
+    out += byte(i)
+    print(out.len())
+    i += 1

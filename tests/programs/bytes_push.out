@@ -1,0 +1,7 @@
+70000 0 255 0 111
+b'ab' b'abc'
+b'abd' b'ab'
+Buffer(data=b'xy', count=1)
+[b'\x00\xff', b'qr']
+b'HELLO'
+b'start' b'start!'

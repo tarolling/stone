@@ -1,0 +1,39 @@
+// appending one byte at a time grows bytes in place and never changes a copy
+struct Buffer:
+    data: bytes
+    count: int
+
+fn ones(n: int) -> bytes:
+    out = b""
+    i = 0
+    while i < n:
+        out += byte(i % 256)
+        i += 1
+    ret out
+
+fn after(start: bytes, x: int) -> bytes:
+    start += byte(x)
+    ret start
+
+big = ones(70000)
+print(big.len(), big[0], big[255], big[256], big[69999])
+a = b"ab"
+b = a
+b += byte(99)
+print(a, b)
+print(after(a, 100), a)
+buf = Buffer(data=b"x", count=0)
+buf.data += byte(121)
+buf.count += 1
+print(buf)
+rows = [b"", b"q"]
+rows[1] += byte(114)
+rows[0] = rows[0] + byte(0) + byte(255)
+print(rows)
+s = b""
+for c in b"hello":
+    s = s + byte(c - 32)
+print(s)
+t = b"start"
+u = t + byte(33)
+print(t, u)

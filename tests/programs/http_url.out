@@ -1,0 +1,26 @@
+url(scheme='http', host='example.com', port=80, path='/', query='')
+url(scheme='https', host='example.com', port=8443, path='/a/b', query='x=1&y=2')
+url(scheme='http', host='::1', port=8080, path='/p', query='')
+url(scheme='https', host='example.com', port=443, path='/', query='q')
+url(scheme='http', host='127.0.0.1', port=80, path='/', query='')
+http: unsupported URL scheme 'ftp'
+http: invalid URL 'example.com/path'
+http: invalid URL 'http://example.com:99999/'
+url(scheme='http', host='example.com', port=80, path='/', query='')
+http: invalid URL 'http://user:secret@example.com/'
+http: invalid URL 'http:///path'
+http: invalid URL 'http://exa mple.com/'
+http: invalid URL 'http://[::1/'
+a%20b%2Fc%3Fd%3D%C3%A9~_.-
+ok('a b/c+d') ok('%zz%4') true
+q=stone%20lang&page=2&x=a%26b%3Dc
+ok([('q', 'stone lang'), ('page', '2'), ('flag', ''), ('x', 'a&b=')])
+ok([])
+request(method='GET', url='http://example.com/a/b?b=1&c', headers=[], body=b'', timeout=30.0, redirects=10)
+some('application/json') none [header(name='accept', value='application/json'), header(name='X-One', value='1')]
+/a/b ok([('b', '1'), ('c', '')])
+* ok([('y', ' ')])
+ok('')
+404 Not Found false ok('gone')
+true []
+true

@@ -2209,6 +2209,24 @@ fn appending_to_a_string_variable_moves_it_into_the_append() {
 }
 
 #[test]
+fn appending_to_a_field_moves_it_into_the_append() {
+    // `self.data += more` overwrites the field, so the field gives its reference to the append,
+    // and reading a whole body record by record copies each record once
+    let source = "struct buf:\n    data: bytes\n    n: int\n\
+                  impl buf:\n    fn add(self, more: bytes):\n        self.data += more\n        \
+                  self.n += 1\n\
+                  fn f(k: int) -> buf:\n    b = buf(data=b\"\", n=0)\n    for _i in range(k):\n        \
+                  b.data += b\"ab\"\n        b.add(b\"cd\")\n    ret b\n";
+    let text = dump(source);
+    assert_eq!(text.matches("call stone.str_append(").count(), 2, "{text}");
+    assert!(!text.contains("stone.str_concat"), "{text}");
+    // a field appended to itself still reads its value before giving it away
+    let text =
+        dump("struct t:\n    s: str\nfn f(x: t) -> t:\n    y = x\n    y.s += y.s\n    ret y\n");
+    assert!(text.contains("call stone.str_append("), "{text}");
+}
+
+#[test]
 fn a_parameter_a_sum_starts_from_at_its_last_use_is_owned() {
     // `ret out + x` takes the caller's buffer, so building one through calls copies nothing
     let source = "fn add(out: bytes, x: bytes) -> bytes:\n    ret out + x\n\

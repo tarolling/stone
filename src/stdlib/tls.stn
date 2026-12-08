@@ -1,0 +1,758 @@
+// TLS 1.3 connections (RFC 8446), written in stone over `net`'s sockets: `connect` opens one and
+// checks the server's certificate against the system's trusted roots and the host name, and a
+// `stream` sends and reads through it as a socket does.
+//
+// The client offers ChaCha20-Poly1305 and AES-GCM, X25519 and then P-256 when the server asks
+// for it, and ECDSA and RSA-PSS signatures. It resumes no session and sends no early data, and
+// there is no TLS 1.2. Secrets go through code that never branches on them, but the compiler
+// promises nothing about timing, and AES uses tables, so it is not constant time.
+use crypto_aead
+use crypto_ec
+use crypto_hash
+use crypto_hash.algorithm
+use net
+use net_address
+use os
+use time
+use tls_x509
+
+// The keys of one direction: the cipher, the nonce's base, how many records went, and the
+// secret, which a key update moves on. With an empty `iv`, records go as plain text.
+struct keys:
+    sealer: crypto_aead.aead
+    iv: bytes
+    seq: int
+    secret: bytes
+
+// What a connection keeps, which only this module changes.
+struct state:
+    sock: socket
+    host: str
+    suite: int
+    hash: algorithm
+    reading: keys
+    writing: keys
+    // application data received and not read yet
+    data: bytes
+    // handshake bytes received that make no whole message yet
+    pending: bytes
+    // whether the server has said it sends no more, or the connection has ended
+    ended: bool
+    closed: bool
+
+// A TLS connection, which sends and reads as a socket does.
+pub struct stream:
+    state: state
+
+// The cipher suites, in the order the client prefers them.
+const chacha20_poly1305_sha256 = 0x1303
+const aes_128_gcm_sha256 = 0x1301
+const aes_256_gcm_sha384 = 0x1302
+
+// The groups for key exchange.
+const x25519 = 29
+const secp256r1 = 23
+
+// The most plain text one record holds.
+const record_size = 16384
+
+// The most handshake bytes held at once, enough for any certificate chain.
+const handshake_limit = 262144
+
+// Alerts this client sends.
+const unexpected_message = 10
+const bad_record_mac = 20
+const record_overflow = 22
+const handshake_failure = 40
+const bad_certificate = 42
+const illegal_parameter = 47
+const unknown_ca = 48
+const decode_error = 50
+const decrypt_error = 51
+
+////////////////////////////////////////////////////////////////
+// connecting
+////////////////////////////////////////////////////////////////
+
+// A TLS connection to port `port` of `host`, whose certificate must name `host` and lead to a
+// trusted root of the system.
+pub fn connect(host: str, port: int) -> result[stream, str]:
+    roots = trusted()?
+    ret secure(net.connect(host, port)?, host, roots)
+
+// A TLS connection as `connect` makes, whose connecting and each wait after it give up after
+// `seconds`.
+pub fn connect_timeout(host: str, port: int, seconds: float) -> result[stream, str]:
+    roots = trusted()?
+    s = net.connect_timeout(host, port, seconds)?
+    s.set_timeout(seconds)
+    ret secure(s, host, roots)
+
+// A TLS connection over the open connection `s` to `host`, as after a protocol's `STARTTLS`.
+pub fn wrap(s: socket, host: str) -> result[stream, str]:
+    ret secure(s, host, trusted()?)
+
+// The system's trusted roots.
+fn trusted() -> result[tls_x509.store, str]:
+    found = tls_x509.system_roots()
+    if found.is_err():
+        ret err("tls: {found.unwrap_err()}")
+    ret found
+
+// A TLS connection over `s` to `host`, whose certificate leads to one of `roots`.
+fn secure(s: socket, host: str, roots: tls_x509.store) -> result[stream, str]:
+    now = int(time.now()).unwrap_or(0)
+    ret ok(stream(state=handshake(s, host, roots, now)?))
+
+// Keys that send and read plain text.
+fn plain() -> keys:
+    sealer = crypto_aead.new(crypto_aead.cipher.chacha20_poly1305, crypto_hash.zeros(32))
+    ret keys(sealer=sealer, iv=b"", seq=0, secret=b"")
+
+// The hash of the cipher suite `suite`.
+fn hash_of(suite: int) -> algorithm:
+    if suite == aes_256_gcm_sha384:
+        ret algorithm.sha384
+    ret algorithm.sha256
+
+// The keys for `secret` under the cipher suite `suite`.
+fn traffic(suite: int, secret: bytes) -> keys:
+    hash = hash_of(suite)
+    c = crypto_aead.cipher.chacha20_poly1305
+    if suite == aes_128_gcm_sha256:
+        c = crypto_aead.cipher.aes_128_gcm
+    elif suite == aes_256_gcm_sha384:
+        c = crypto_aead.cipher.aes_256_gcm
+    key = crypto_hash.expand_label(hash, secret, "key", b"", crypto_aead.key_size(c))
+    iv = crypto_hash.expand_label(hash, secret, "iv", b"", 12)
+    ret keys(sealer=crypto_aead.new(c, key), iv=iv, seq=0, secret=secret)
+
+// The secret after `secret` in `hash`'s key schedule for `label` and the transcript's hash
+// `context`.
+fn derive(hash: algorithm, secret: bytes, label: str, context: bytes) -> bytes:
+    ret crypto_hash.expand_label(hash, secret, label, context, crypto_hash.size(hash))
+
+// What a server's `ServerHello` or `HelloRetryRequest` says.
+struct reply:
+    retry: bool
+    suite: int
+    group: int
+    key: bytes
+    cookie: bytes
+
+// The random value that makes a `ServerHello` a `HelloRetryRequest`.
+fn retry_random() -> bytes:
+    ret crypto_hash.unhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
+
+// The handshake over `sock` with `host`, checking its certificates against `roots` at `now`,
+// seconds since 1970.
+fn handshake(sock: socket, host: str, roots: tls_x509.store, now: int) -> result[state, str]:
+    s = state(sock=sock, host=host, suite=0, hash=algorithm.sha256, reading=plain(), writing=plain(), data=b"", pending=b"", ended=false, closed=false)
+    random = os.random_bytes(32)
+    session = os.random_bytes(32)
+    group = x25519
+    secret = os.random_bytes(32)
+    first = client_hello(host, random, session, group, crypto_ec.x25519_base(secret), b"")
+    s.write(22, first)?
+    found = s.message()?
+    answer = server_hello(found, session)
+    if answer.is_none():
+        ret err(s.fail(illegal_parameter, "the server's hello is malformed"))
+    hello = answer.unwrap()
+    log = first + found
+    if hello.retry:
+        if hello.group != secp256r1:
+            ret err(s.fail(illegal_parameter, "the server asked for a group it was not offered"))
+        hash = hash_of(hello.suite)
+        // the first hello's place in the transcript is its hash
+        length = crypto_hash.size(hash)
+        log = bytes([254, 0, 0, length]).unwrap() + crypto_hash.digest(hash, first) + found
+        curve = crypto_ec.p256()
+        group = secp256r1
+        secret = crypto_ec.new_secret(curve)
+        second = client_hello(host, random, session, group, crypto_ec.public_key(curve, secret), hello.cookie)
+        s.write(22, second)?
+        found = s.message()?
+        answer = server_hello(found, session)
+        if answer.is_none() or answer.unwrap().retry:
+            ret err(s.fail(illegal_parameter, "the server's hello is malformed"))
+        if answer.unwrap().suite != hello.suite or answer.unwrap().group != group:
+            ret err(s.fail(illegal_parameter, "the server changed its choices"))
+        hello = answer.unwrap()
+        log = log + second + found
+    if hello.group != group:
+        ret err(s.fail(illegal_parameter, "the server answered a key it was not sent"))
+    shared = agree(group, secret, hello.key)
+    if shared.is_none():
+        ret err(s.fail(illegal_parameter, "the server's key share is invalid"))
+    if s.pending.len() > 0:
+        ret err(s.fail(unexpected_message, "the server's hello shares a record with more"))
+    hash = hash_of(hello.suite)
+    size = crypto_hash.size(hash)
+    s.suite = hello.suite
+    s.hash = hash
+    transcript = crypto_hash.start(hash)
+    transcript.update(log)
+    empty = crypto_hash.digest(hash, b"")
+    early = crypto_hash.extract(hash, crypto_hash.zeros(size), crypto_hash.zeros(size))
+    handshake_secret = crypto_hash.extract(hash, derive(hash, early, "derived", empty), shared.unwrap())
+    client_secret = derive(hash, handshake_secret, "c hs traffic", transcript.finish())
+    server_secret = derive(hash, handshake_secret, "s hs traffic", transcript.finish())
+    s.reading = traffic(s.suite, server_secret)
+    // the server's encrypted messages, in order
+    found = s.message()?
+    if found[0] != 8 or not extensions_well_formed(found):
+        ret err(s.fail(unexpected_message, "the server's extensions are malformed"))
+    transcript.update(found)
+    found = s.message()?
+    requested = false
+    context = b""
+    if found[0] == 13:
+        request = request_context(found)
+        if request.is_none():
+            ret err(s.fail(decode_error, "the server's certificate request is malformed"))
+        requested = true
+        context = request.unwrap()
+        transcript.update(found)
+        found = s.message()?
+    if found[0] != 11:
+        ret err(s.fail(unexpected_message, "the server sent no certificate"))
+    chain = certificates(found)
+    if chain.is_none():
+        ret err(s.fail(decode_error, "the server's certificates are malformed"))
+    checked = tls_x509.verify_chain(chain.unwrap(), roots, host, now)
+    if checked.is_err():
+        why = checked.unwrap_err()
+        alert = bad_certificate
+        if why.contains("unknown authority"):
+            alert = unknown_ca
+        ret err(s.fail(alert, why))
+    leaf = tls_x509.parse(chain.unwrap()[0]).unwrap()
+    transcript.update(found)
+    found = s.message()?
+    if found[0] != 15:
+        ret err(s.fail(unexpected_message, "the server sent no certificate verify"))
+    signed = verified(found, leaf.key, transcript.finish())
+    if signed.is_some():
+        ret err(s.fail(signed.unwrap()[0], signed.unwrap()[1]))
+    transcript.update(found)
+    found = s.message()?
+    expected = crypto_hash.hmac(hash, crypto_hash.expand_label(hash, server_secret, "finished", b"", size), transcript.finish())
+    if found[0] != 20 or found.len() != 4 + size or not crypto_hash.equal(found[4:found.len()], expected):
+        ret err(s.fail(decrypt_error, "the server's finished message does not verify"))
+    if s.pending.len() > 0:
+        ret err(s.fail(unexpected_message, "the server's finished message shares a record with more"))
+    transcript.update(found)
+    master = crypto_hash.extract(hash, derive(hash, handshake_secret, "derived", empty), crypto_hash.zeros(size))
+    client_application = derive(hash, master, "c ap traffic", transcript.finish())
+    server_application = derive(hash, master, "s ap traffic", transcript.finish())
+    // the change of cipher spec middleboxes expect, then the client's encrypted flight
+    s.write(20, b"\x01")?
+    s.writing = traffic(s.suite, client_secret)
+    if requested:
+        // no certificate of the client's
+        body = vector(context, 1) + bytes([0, 0, 0]).unwrap()
+        empty_certificate = message(11, body)
+        transcript.update(empty_certificate)
+        s.write(22, empty_certificate)?
+    finished = crypto_hash.hmac(hash, crypto_hash.expand_label(hash, client_secret, "finished", b"", size), transcript.finish())
+    s.write(22, message(20, finished))?
+    s.writing = traffic(s.suite, client_application)
+    s.reading = traffic(s.suite, server_application)
+    ret ok(s)
+
+// The secret shared with the server's key share `peer` in `group`, from `secret`.
+fn agree(group: int, secret: bytes, peer: bytes) -> option[bytes]:
+    if group == x25519:
+        if peer.len() != 32:
+            ret none
+        shared = crypto_ec.x25519(secret, peer)
+        if crypto_hash.equal(shared, crypto_hash.zeros(32)):
+            ret none
+        ret some(shared)
+    ret crypto_ec.shared_secret(crypto_ec.p256(), secret, peer).ok()
+
+////////////////////////////////////////////////////////////////
+// messages
+////////////////////////////////////////////////////////////////
+
+// `n` as `size` bytes, most significant first.
+fn number(n: int, size: int) -> bytes:
+    out = []
+    for i in range(size):
+        out.append(n >> 8 * (size - 1 - i) & 255)
+    ret bytes(out).unwrap()
+
+// `data` after its length in `size` bytes.
+fn vector(data: bytes, size: int) -> bytes:
+    ret number(data.len(), size) + data
+
+// The handshake message of type `kind` holding `body`.
+fn message(kind: int, body: bytes) -> bytes:
+    ret number(kind, 1) + vector(body, 3)
+
+// The extension of type `kind` holding `body`.
+fn extension(kind: int, body: bytes) -> bytes:
+    ret number(kind, 2) + vector(body, 2)
+
+// The `ClientHello` to `host` with a key share `share` for `group`, and the cookie extension
+// `cookie` a `HelloRetryRequest` gave, if any.
+fn client_hello(host: str, random: bytes, session: bytes, group: int, share: bytes, cookie: bytes) -> bytes:
+    extensions = b""
+    if net_address.parse_address(host).is_none():
+        names = number(0, 1) + vector(host.bytes(), 2)
+        extensions += extension(0, vector(names, 2))
+    extensions += extension(10, vector(number(x25519, 2) + number(secp256r1, 2), 2))
+    // ECDSA, RSA-PSS, and for certificates RSA's PKCS #1 v1.5
+    schemes = b""
+    for scheme in [0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601]:
+        schemes += number(scheme, 2)
+    extensions += extension(13, vector(schemes, 2))
+    extensions += extension(43, vector(number(0x0304, 2), 1))
+    extensions += extension(51, vector(number(group, 2) + vector(share, 2), 2))
+    if cookie.len() > 0:
+        extensions += extension(44, cookie)
+    suites = number(chacha20_poly1305_sha256, 2) + number(aes_128_gcm_sha256, 2) + number(aes_256_gcm_sha384, 2)
+    body = number(0x0303, 2) + random + vector(session, 1) + vector(suites, 2) + vector(number(0, 1), 1) + vector(extensions, 2)
+    ret message(1, body)
+
+// A reader of bytes from `at` to `end` of `data`.
+struct reader:
+    data: bytes
+    at: int
+    end: int
+
+impl reader:
+    // The number in the next `size` bytes.
+    fn number(self, size: int) -> option[int]:
+        if self.at + size > self.end:
+            ret none
+        n = 0
+        for i in range(size):
+            n = n * 256 + self.data[self.at + i]
+        self.at += size
+        ret some(n)
+
+    // The next `size` bytes.
+    fn take(self, size: int) -> option[bytes]:
+        if size < 0 or self.at + size > self.end:
+            ret none
+        self.at += size
+        ret some(self.data[self.at - size:self.at])
+
+    // The bytes after a length in `size` bytes.
+    fn vector(self, size: int) -> option[bytes]:
+        n = self.number(size)?
+        ret self.take(n)
+
+    // Whether every byte has been read.
+    fn done(self) -> bool:
+        ret self.at == self.end
+
+// A reader of the body of the handshake message `m`.
+fn body_of(m: bytes) -> reader:
+    ret reader(data=m, at=4, end=m.len())
+
+// What the `ServerHello` `m` says, if it is well formed, echoes `session`, and picks TLS 1.3.
+fn server_hello(m: bytes, session: bytes) -> option[reply]:
+    if m[0] != 2:
+        ret none
+    r = body_of(m)
+    if r.number(2)? != 0x0303:
+        ret none
+    retry = r.take(32)? == retry_random()
+    if r.vector(1)? != session:
+        ret none
+    suite = r.number(2)?
+    if suite != chacha20_poly1305_sha256 and suite != aes_128_gcm_sha256 and suite != aes_256_gcm_sha384:
+        ret none
+    if r.number(1)? != 0:
+        ret none
+    extensions = r.vector(2)?
+    if not r.done():
+        ret none
+    found = reply(retry=retry, suite=suite, group=0, key=b"", cookie=b"")
+    version = 0
+    e = reader(data=extensions, at=0, end=extensions.len())
+    while not e.done():
+        kind = e.number(2)?
+        value = e.vector(2)?
+        v = reader(data=value, at=0, end=value.len())
+        if kind == 43:
+            version = v.number(2)?
+        elif kind == 51:
+            found.group = v.number(2)?
+            if not retry:
+                found.key = v.vector(2)?
+        elif kind == 44:
+            found.cookie = extension(44, value)
+    if version != 0x0304 or found.group == 0:
+        ret none
+    ret some(found)
+
+// Whether the `EncryptedExtensions` `m` is a list of extensions.
+fn extensions_well_formed(m: bytes) -> bool:
+    ret listed(m).is_some()
+
+fn listed(m: bytes) -> option[bool]:
+    r = body_of(m)
+    list = r.vector(2)?
+    e = reader(data=list, at=0, end=list.len())
+    while not e.done():
+        e.number(2)?
+        e.vector(2)?
+    ret some(r.done())
+
+// The context of the `CertificateRequest` `m`, if it is well formed.
+fn request_context(m: bytes) -> option[bytes]:
+    r = body_of(m)
+    context = r.vector(1)?
+    r.vector(2)?
+    if not r.done():
+        ret none
+    ret some(context)
+
+// The certificates, as DER, of the `Certificate` message `m`, the server's first.
+fn certificates(m: bytes) -> option[list[bytes]]:
+    r = body_of(m)
+    r.vector(1)?
+    list = r.vector(3)?
+    if not r.done():
+        ret none
+    e = reader(data=list, at=0, end=list.len())
+    found = []
+    while not e.done():
+        found.append(e.vector(3)?)
+        e.vector(2)?
+    if found.len() == 0:
+        ret none
+    ret some(found)
+
+// Nothing if the `CertificateVerify` `m` holds a signature by `key` of the transcript's hash
+// `context`, else the alert to send and why.
+fn verified(m: bytes, key: tls_x509.public_key, context: bytes) -> option[tuple[int, str]]:
+    r = body_of(m)
+    parts = signature_parts(r)
+    if parts.is_none():
+        ret some((decode_error, "the server's certificate verify is malformed"))
+    scheme = scheme_of(parts.unwrap()[0], key)
+    if scheme.is_none():
+        ret some((illegal_parameter, "the server signed with a scheme it was not offered"))
+    content = b""
+    for _ in range(64):
+        content += b" "
+    content += b"TLS 1.3, server CertificateVerify\x00" + context
+    if not tls_x509.verify_signature(key, scheme.unwrap(), content, parts.unwrap()[1]):
+        ret some((decrypt_error, "the server's signature does not verify"))
+    ret none
+
+fn signature_parts(r: reader) -> option[tuple[int, bytes]]:
+    scheme = r.number(2)?
+    signature = r.vector(2)?
+    if not r.done():
+        ret none
+    ret some((scheme, signature))
+
+// How the signature scheme `scheme` signs with `key`, if it may.
+fn scheme_of(scheme: int, key: tls_x509.public_key) -> option[tls_x509.scheme]:
+    match key:
+        case tls_x509.public_key.p256(_):
+            if scheme == 0x0403:
+                ret some(tls_x509.scheme.ecdsa(algorithm.sha256))
+        case tls_x509.public_key.p384(_):
+            if scheme == 0x0503:
+                ret some(tls_x509.scheme.ecdsa(algorithm.sha384))
+        case tls_x509.public_key.rsa(_, _):
+            if scheme == 0x0804:
+                ret some(tls_x509.scheme.rsa_pss(algorithm.sha256))
+            if scheme == 0x0805:
+                ret some(tls_x509.scheme.rsa_pss(algorithm.sha384))
+            if scheme == 0x0806:
+                ret some(tls_x509.scheme.rsa_pss(algorithm.sha512))
+        case tls_x509.public_key.unsupported:
+            ret none
+    ret none
+
+// The name of the alert `code`.
+fn alert_name(code: int) -> str:
+    names = {0: "close_notify", 10: "unexpected_message", 20: "bad_record_mac", 22: "record_overflow", 40: "handshake_failure", 42: "bad_certificate", 43: "unsupported_certificate", 44: "certificate_revoked", 45: "certificate_expired", 46: "certificate_unknown", 47: "illegal_parameter", 48: "unknown_ca", 49: "access_denied", 50: "decode_error", 51: "decrypt_error", 70: "protocol_version", 71: "insufficient_security", 80: "internal_error", 86: "inappropriate_fallback", 90: "user_canceled", 109: "missing_extension", 110: "unsupported_extension", 112: "unrecognized_name", 113: "bad_certificate_status_response", 115: "unknown_psk_identity", 116: "certificate_required", 120: "no_application_protocol"}
+    ret names.get(code).unwrap_or("alert {code}")
+
+// The nonce of record `seq` under the base `iv`.
+fn nonce(iv: bytes, seq: int) -> bytes:
+    out = []
+    for i in range(12):
+        b = iv[i]
+        if i >= 4:
+            b = b ^ seq >> 8 * (11 - i) & 255
+        out.append(b)
+    ret bytes(out).unwrap()
+
+// How many bytes of `data` make whole UTF-8 characters, leaving one cut short at the end.
+fn complete(data: bytes) -> int:
+    n = data.len()
+    i = n - 1
+    while i >= 0 and n - i <= 3 and data[i] & 0xc0 == 0x80:
+        i -= 1
+    if i < 0:
+        ret n
+    lead = data[i]
+    need = 1
+    if lead >= 0xf0:
+        need = 4
+    elif lead >= 0xe0:
+        need = 3
+    elif lead >= 0xc0:
+        need = 2
+    if n - i < need:
+        ret i
+    ret n
+
+////////////////////////////////////////////////////////////////
+// records
+////////////////////////////////////////////////////////////////
+
+impl state:
+    // Sends `data` as records of type `kind`, encrypted once there are keys, giving how many
+    // bytes of `data` went.
+    fn write(self, kind: int, data: bytes) -> result[int, str]:
+        at = 0
+        while at < data.len():
+            end = (at + record_size).min(data.len())
+            piece = data[at:end]
+            if self.writing.iv.len() == 0:
+                version = 3
+                if kind == 22:
+                    version = 1
+                self.sock.send_bytes(bytes([kind, 3, version]).unwrap() + vector(piece, 2))?
+            else:
+                inner = piece + bytes([kind]).unwrap()
+                head = bytes([23, 3, 3]).unwrap() + number(inner.len() + 16, 2)
+                sealed = crypto_aead.seal(self.writing.sealer, nonce(self.writing.iv, self.writing.seq), head, inner)
+                self.writing.seq += 1
+                self.sock.send_bytes(head + sealed)?
+            at = end
+        ret ok(data.len())
+
+    // Sends the fatal alert `code` and gives the error `reason`.
+    fn fail(self, code: int, reason: str) -> str:
+        if not self.ended:
+            _sent = self.write(21, bytes([2, code]).unwrap())
+        self.ended = true
+        ret "tls: {reason}"
+
+    // The next record's type and contents, or type -1 once the connection ends. A change of
+    // cipher spec, which middleboxes expect, is skipped.
+    fn record(self) -> result[tuple[int, bytes], str]:
+        while true:
+            head = self.sock.read_exact(5)
+            if head.is_err():
+                if head.unwrap_err() == "connection closed early":
+                    ret ok((-1, b""))
+                ret err(head.unwrap_err())
+            header = head.unwrap()
+            kind = header[0]
+            size = header[3] * 256 + header[4]
+            if size > record_size + 256:
+                ret err(self.fail(record_overflow, "the server sent a record too long"))
+            content = self.sock.read_exact(size)?
+            if kind == 20 and content == b"\x01":
+                cont
+            if self.reading.iv.len() == 0:
+                if kind == 23:
+                    ret err(self.fail(unexpected_message, "the server sent data before keys"))
+                ret ok((kind, content))
+            if kind != 23:
+                ret err(self.fail(unexpected_message, "the server sent a record in the clear"))
+            opened = crypto_aead.open(self.reading.sealer, nonce(self.reading.iv, self.reading.seq), header, content)
+            if opened.is_err():
+                ret err(self.fail(bad_record_mac, "a record does not authenticate"))
+            self.reading.seq += 1
+            inner = opened.unwrap()
+            i = inner.len() - 1
+            while i >= 0 and inner[i] == 0:
+                i -= 1
+            if i < 0:
+                ret err(self.fail(unexpected_message, "the server sent a record of no type"))
+            if i > record_size:
+                ret err(self.fail(record_overflow, "the server sent a record too long"))
+            ret ok((inner[i], inner[0:i]))
+
+    // The error the alert `content` gives, or `none` for the end of the server's data.
+    fn alert(self, content: bytes) -> option[str]:
+        self.ended = true
+        if content.len() == 2 and content[1] == 0:
+            ret none
+        code = -1
+        if content.len() == 2:
+            code = content[1]
+        ret some("tls: {alert_name(code)} from '{self.host}'")
+
+    // The next whole handshake message.
+    fn message(self) -> result[bytes, str]:
+        while true:
+            if self.pending.len() >= 4:
+                size = self.pending[1] * 65536 + self.pending[2] * 256 + self.pending[3]
+                if self.pending.len() >= 4 + size:
+                    found = self.pending[0:4 + size]
+                    self.pending = self.pending[4 + size:self.pending.len()]
+                    ret ok(found)
+            if self.pending.len() > handshake_limit:
+                ret err(self.fail(handshake_failure, "the server sent a message too long"))
+            next = self.record()?
+            if next[0] == 22:
+                self.pending += next[1]
+            elif next[0] == 21:
+                ret err(self.alert(next[1]).unwrap_or("tls: the server closed the connection"))
+            elif next[0] == -1:
+                ret err("tls: the server closed the connection")
+            else:
+                ret err(self.fail(unexpected_message, "the server sent data during the handshake"))
+
+    // Reads the next record of data into `data`, giving false once the server sends no more.
+    // Messages after the handshake update keys or are skipped.
+    fn fill(self) -> result[bool, str]:
+        while not self.ended:
+            next = self.record()?
+            kind = next[0]
+            if kind == 23:
+                self.data += next[1]
+                ret ok(true)
+            elif kind == 21:
+                ended = self.alert(next[1])
+                if ended.is_some():
+                    ret err(ended.unwrap())
+            elif kind == 22:
+                self.pending += next[1]
+                self.after_handshake()?
+            elif kind == -1:
+                self.ended = true
+            else:
+                ret err(self.fail(unexpected_message, "the server sent a record of an unknown type"))
+        ret ok(false)
+
+    // Handles the whole messages in `pending`: a key update moves keys on, and session tickets
+    // are dropped, since sessions are not resumed.
+    fn after_handshake(self) -> result[bool, str]:
+        while self.pending.len() >= 4:
+            size = self.pending[1] * 65536 + self.pending[2] * 256 + self.pending[3]
+            if self.pending.len() < 4 + size:
+                ret ok(true)
+            found = self.pending[0:4 + size]
+            self.pending = self.pending[4 + size:self.pending.len()]
+            if found[0] == 24:
+                if size != 1 or found[4] > 1:
+                    ret err(self.fail(decode_error, "the server's key update is malformed"))
+                hash = self.hash
+                self.reading = traffic(self.suite, derive(hash, self.reading.secret, "traffic upd", b""))
+                if found[4] == 1:
+                    self.write(22, message(24, b"\x00"))?
+                    self.writing = traffic(self.suite, derive(hash, self.writing.secret, "traffic upd", b""))
+            elif found[0] != 4:
+                ret err(self.fail(unexpected_message, "the server sent a handshake message after the handshake"))
+        ret ok(true)
+
+    // The first `n` bytes of `data`, taken from it.
+    fn take(self, n: int) -> bytes:
+        found = self.data[0:n]
+        self.data = self.data[n:self.data.len()]
+        ret found
+
+////////////////////////////////////////////////////////////////
+// streams
+////////////////////////////////////////////////////////////////
+
+impl stream:
+    // Sends all of `text`, giving how many bytes went.
+    fn send(self, text: str) -> result[int, str]:
+        ret self.send_bytes(text.bytes())
+
+    // Sends all of `data`, giving how many bytes went.
+    fn send_bytes(self, data: bytes) -> result[int, str]:
+        if self.state.closed:
+            ret err("tls: the stream is closed")
+        ret self.state.write(23, data)
+
+    // Waits for data and gives what has arrived, up to `max` bytes, or `b""` once the server
+    // sends no more.
+    fn read_bytes(self, max: int) -> result[bytes, str]:
+        if max <= 0:
+            ret ok(b"")
+        if self.state.data.len() == 0:
+            self.state.fill()?
+        n = max.min(self.state.data.len())
+        ret ok(self.state.take(n))
+
+    // Waits for exactly `n` bytes, or gives the error `connection closed early` if the server
+    // sends no more first.
+    fn read_exact(self, n: int) -> result[bytes, str]:
+        while self.state.data.len() < n:
+            more = self.state.fill()?
+            if not more:
+                ret err("connection closed early")
+        ret ok(self.state.take(n.max(0)))
+
+    // Reads until the server sends no more, giving every byte that arrived.
+    fn read_all_bytes(self) -> result[bytes, str]:
+        more = true
+        while more:
+            more = self.state.fill()?
+        n = self.state.data.len()
+        ret ok(self.state.take(n))
+
+    // Waits for data and gives whatever has arrived, or `""` once the server sends no more. A
+    // character split between two reads comes whole with the second.
+    fn read(self) -> result[str, str]:
+        more = true
+        while more and complete(self.state.data) == 0:
+            more = self.state.fill()?
+        n = complete(self.state.data)
+        if not more:
+            n = self.state.data.len()
+        ret self.state.take(n).text()
+
+    // Reads until the server sends no more, giving everything that arrived.
+    fn read_all(self) -> result[str, str]:
+        ret self.read_all_bytes()?.text()
+
+    // Waits for the next line and gives it without its `\n` or `\r\n`, or `none` once the server
+    // sends no more and every line has been read.
+    fn read_line(self) -> result[option[str], str]:
+        searched = 0
+        while true:
+            data = self.state.data
+            for i in range(searched, data.len()):
+                if data[i] == 10:
+                    line = self.state.take(i + 1)
+                    end = i
+                    if end > 0 and line[end - 1] == 13:
+                        end -= 1
+                    ret ok(some(line[0:end].text()?))
+            searched = data.len()
+            more = self.state.fill()?
+            if not more:
+                if self.state.data.len() == 0:
+                    ret ok(none)
+                n = self.state.data.len()
+                ret ok(some(self.state.take(n).text()?))
+
+    // Makes each wait give up after `seconds`, as a socket's `set_timeout` does.
+    fn set_timeout(self, seconds: float):
+        self.state.sock.set_timeout(seconds)
+
+    // The cipher suite the connection uses, by its name in RFC 8446.
+    fn cipher_suite(self) -> str:
+        if self.state.suite == aes_128_gcm_sha256:
+            ret "TLS_AES_128_GCM_SHA256"
+        if self.state.suite == aes_256_gcm_sha384:
+            ret "TLS_AES_256_GCM_SHA384"
+        ret "TLS_CHACHA20_POLY1305_SHA256"
+
+    // Tells the server no more data comes and closes the connection.
+    fn close(self):
+        if not self.state.closed:
+            if not self.state.ended:
+                _sent = self.state.write(21, bytes([1, 0]).unwrap())
+            self.state.closed = true
+            self.state.ended = true
+            self.state.sock.close()

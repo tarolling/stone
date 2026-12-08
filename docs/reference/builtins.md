@@ -2524,3 +2524,248 @@ use thread
 
 print(thread.map([1, 2, 3, 4], |x| x * x))   // [1, 4, 9, 16]
 ```
+
+## The `tls` module
+
+`tls` makes TLS 1.3 connections, the encryption behind `https://`. Import it like a builtin
+module, with `use tls` to call `tls.connect(host, port)`. Like `net`, it is written in stone,
+over `net`'s sockets, so it behaves alike under `stone run` and in a built program. A file named
+`tls.stn` next to the entry file cannot be imported.
+
+A connection checks that the server's certificate names the host and leads to a certificate the
+system trusts: those of the file `SSL_CERT_FILE` names and the directory `SSL_CERT_DIR` names
+(its `.pem` and `.crt` files), if either is set; else, on Windows, the system's `ROOT` store,
+and elsewhere the first of `/etc/ssl/certs/ca-certificates.crt`,
+`/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/ca-bundle.pem`, and `/etc/ssl/cert.pem` that
+exists, else the files of `/etc/ssl/certs`. With none, connecting fails with
+`tls: no trusted certificates: set SSL_CERT_FILE`. Windows adds roots to its store as programs
+need them, so a root nothing on the machine has used yet may be missing.
+
+The client offers the cipher suites `TLS_CHACHA20_POLY1305_SHA256`, `TLS_AES_128_GCM_SHA256`,
+and `TLS_AES_256_GCM_SHA384`, key exchange over X25519 or P-256, and accepts certificates signed
+with ECDSA (P-256 and P-384) or RSA. It does not resume sessions, send a certificate of its own,
+or speak TLS 1.2 or earlier. Errors start with `tls: `, as `tls: the certificate is not valid
+for 'example.com'`, and an alert the server sends names it and the host, as
+`tls: handshake_failure from 'example.com'`. Public-key arithmetic is slow under `stone run`,
+where checking a certificate chain can take seconds; a built program connects in milliseconds.
+
+A connection is a `tls.stream`, whose methods are a socket's: `send`, `send_bytes`,
+`read_line`, `read`, `read_all`, `read_bytes`, `read_exact`, `read_all_bytes`, `set_timeout`,
+and `close`, which tells the server no more data comes before closing. They keep the
+connection's state in the stream, so each changes it as `append` changes a list, and a stream,
+unlike a socket, is a value: a copy does not share the connection's state. `s.cipher_suite()`
+gives the suite in use.
+
+```stone
+use tls
+
+match tls.connect("example.com", 443):
+    case ok(s):
+        s.send("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n").unwrap()
+        print(s.read_line())   // ok(some('HTTP/1.1 200 OK'))
+        s.close()
+    case err(e):
+        print(e)
+```
+
+### `tls.connect`
+
+```text
+tls.connect(host: str, port: int) -> result[stream, str]
+```
+
+Connects to port `port` of `host`, as `net.connect` does, and makes the connection secure.
+
+### `tls.connect_timeout`
+
+```text
+tls.connect_timeout(host: str, port: int, seconds: float) -> result[stream, str]
+```
+
+Connects as `tls.connect` does, giving up connecting, and each wait after it, after `seconds`.
+
+### `tls.wrap`
+
+```text
+tls.wrap(s: socket, host: str) -> result[stream, str]
+```
+
+Makes the open connection `s` to `host` secure, as a protocol does after its `STARTTLS`.
+
+## The `http` module
+
+`http` speaks HTTP/1.1: a client that sends a request to an `http://` or `https://` URL and
+reads the response, and a server that reads requests and answers them, one at a time. Import it
+like a builtin module, with `use http` to call `http.get(url)`. It is written in stone, over
+`net`'s sockets and, for `https`, `tls`'s streams, so it behaves alike under `stone run` and in a
+built program, and an `https` URL checks the server's certificate as `tls.connect` does. A file
+named `http.stn` next to the entry file cannot be imported.
+
+Each request has a connection of its own, which closes after the response, and a body comes
+whole, as `bytes`, of at most 64 MiB. The client sends `Host`, `User-Agent: stone`,
+`Accept-Encoding: identity`, `Connection: close`, and `Content-Length`, unless the request sets
+them itself, and reads a body of a known length, in chunks, or until the connection closes. It
+follows redirects: `307` and `308` repeat the request, `303` (and `301` or `302` after a `POST`)
+turn it into a `GET` without a body, a redirect to another host drops the `Authorization` and
+`Cookie` fields, and a redirect from `https` to `http` is an error. Its own errors start with
+`http: `, as `http: invalid URL 'example'`; errors from connecting are `net`'s and `tls`'s.
+
+```stone
+use http
+
+match http.get("https://example.com/"):
+    case ok(r):
+        print(r.status, r.reason, r.header("content-type"))   // 200 OK some('text/html')
+        print(r.text().unwrap().len())
+    case err(e):
+        print(e)
+```
+
+These are the module's types:
+
+- `http.request`, with the fields `method: str`, `url: str` (for a server, the target the request
+  names, such as `/search?q=stone`), `headers: list[http.header]`, `body: bytes`,
+  `timeout: float` (the seconds connecting and each wait may take, 30 by default; not above 0
+  waits forever), and `redirects: int` (the most to follow, 10 by default; not above 0 follows
+  none, giving the redirect itself). `http.request.new(method, url)` makes one with the defaults.
+- `http.response`, with the fields `status: int`, `reason: str`, `headers: list[http.header]`,
+  and `body: bytes`. `http.response.new(status, body)` makes one with the status's usual reason,
+  and `r.ok()` says whether the status is from 200 to 299.
+- `http.header`, with the fields `name: str` and `value: str`. Both requests and responses have
+  `header(name)` (an `option[str]`, the first field of that name in any case),
+  `set_header(name, value)` (in place of every field of that name), `remove_header(name)`, and
+  `text()` (the body as a `result[str, str]`); a request also has `path()` and `query()` (its
+  pairs, as `http.parse_query` gives them).
+- `http.url`, with the fields `scheme`, `host`, `port`, `path`, and `query`, which
+  `http.parse_url` gives.
+- `http.server`, which `http.listen` gives, with `next()` (a `result[http.exchange, str]`),
+  `port()`, `close()`, and the field `timeout: float`, the seconds a request may take to arrive
+  (30 by default).
+- `http.exchange`, with the field `request: http.request` and `respond(r)`, which sends `r` as
+  the response and closes the connection, giving how many bytes went.
+
+A server reads each request whole before `next` gives it. It answers a malformed request itself,
+with `400 Bad Request` (or `431`, `413`, `501`, or `505`) and the reason as the body, closes a
+connection that sends nothing, and waits for the next. A response gets the `Date`,
+`Content-Length`, and `Connection: close` fields it lacks, and no body for a `HEAD` request.
+
+```stone
+use http
+
+fn handle(r: http.request) -> http.response:
+    answer = http.response.new(200, "hello from {r.path()}\n".bytes())
+    answer.set_header("Content-Type", "text/plain")
+    ret answer
+
+http.serve("127.0.0.1", 8080, handle).unwrap()
+```
+
+### `http.get`
+
+```text
+http.get(target: str) -> result[response, str]
+```
+
+Sends a `GET` request for the URL `target` and gives the response.
+
+### `http.post`
+
+```text
+http.post(target: str, body: bytes, content_type: str) -> result[response, str]
+```
+
+Sends `body` to `target` in a `POST` request whose `Content-Type` is `content_type`.
+
+### `http.send`
+
+```text
+http.send(req: request) -> result[response, str]
+```
+
+Sends the request `req`, with its method, header fields, body, timeout, and redirects, and gives
+the response.
+
+```stone
+use http
+
+req = http.request.new("PUT", "https://example.com/items/1")
+req.set_header("Authorization", "Bearer abc")
+req.body = b"{\"name\": \"stone\"}"
+req.timeout = 5.0
+print(http.send(req))
+```
+
+### `http.listen`
+
+```text
+http.listen(host: str, port: int) -> result[server, str]
+```
+
+Listens on `port` of `host` for requests, as `net.listen` does; port 0 picks a free one.
+
+```stone
+use http
+
+srv = http.listen("127.0.0.1", 8080).unwrap()
+while true:
+    ex = srv.next().unwrap()
+    print(ex.request.method, ex.request.url)
+    ex.respond(http.response.new(204, b"")).unwrap()
+```
+
+### `http.serve`
+
+```text
+http.serve(host: str, port: int, handler: fn(request) -> response) -> result[int, str]
+```
+
+Listens on `port` of `host` and answers each request with what `handler` gives for it, one at a
+time. It returns only when listening fails, with that error.
+
+### `http.parse_url`
+
+```text
+http.parse_url(text: str) -> result[url, str]
+```
+
+The parts of the `http` or `https` URL `text`: `http.parse_url("https://Example.com:8443/a?b=1")`
+is `ok(url(scheme='https', host='example.com', port=8443, path='/a', query='b=1'))`. The scheme
+and host become lowercase, a missing port is the scheme's own, a missing path is `/`, an IPv6
+host is written in brackets (`http://[::1]:8080/`), and a fragment is left out. A URL with
+credentials (`user@host`) is an error.
+
+### `http.quote`
+
+```text
+http.quote(text: str) -> str
+```
+
+`text` with every byte but letters, digits, and `-._~` written as `%` and two hex digits, so it
+can be part of a path or a query: `http.quote("a b/é")` is `'a%20b%2F%C3%A9'`.
+
+### `http.unquote`
+
+```text
+http.unquote(text: str) -> result[str, str]
+```
+
+`text` with each `%` and two hex digits made the byte they write; a `%` without them stays. It is
+an error if the bytes are not UTF-8.
+
+### `http.encode_query`
+
+```text
+http.encode_query(pairs: list[tuple[str, str]]) -> str
+```
+
+The query string of `pairs`: `http.encode_query([("q", "a b"), ("n", "1")])` is
+`'q=a%20b&n=1'`.
+
+### `http.parse_query`
+
+```text
+http.parse_query(text: str) -> result[list[tuple[str, str]], str]
+```
+
+The pairs of the query string `text`, as forms send them: `+` is a space, names and values are
+unquoted, and a name without `=` has the value `""`.

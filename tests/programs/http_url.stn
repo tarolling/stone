@@ -1,0 +1,44 @@
+// URLs, query strings, and the headers of requests and responses, with no connection made
+use http
+
+fn show(text: str):
+    match http.parse_url(text):
+        case ok(u):
+            print(u)
+        case err(e):
+            print(e)
+
+show("http://example.com")
+show("HTTPS://Example.COM:8443/a/b?x=1&y=2#top")
+show("http://[::1]:8080/p")
+show("https://example.com?q")
+show("http://127.0.0.1:80/")
+show("ftp://example.com/")
+show("example.com/path")
+show("http://example.com:99999/")
+show("http://example.com:/")
+show("http://user:secret@example.com/")
+show("http:///path")
+show("http://exa mple.com/")
+show("http://[::1/")
+
+print(http.quote("a b/c?d=é~_.-"))
+print(http.unquote("a%20b%2fc+d"), http.unquote("%zz%4"), http.unquote("%ff").is_err())
+print(http.encode_query([("q", "stone lang"), ("page", "2"), ("x", "a&b=c")]))
+print(http.parse_query("q=stone+lang&page=2&&flag&x=a%26b%3D"))
+print(http.parse_query(""))
+
+r = http.request.new("GET", "http://example.com/a/b?b=1&c")
+print(r)
+r.set_header("Accept", "text/plain")
+r.set_header("X-One", "1")
+r.set_header("accept", "application/json")
+print(r.header("ACCEPT"), r.header("missing"), r.headers)
+print(r.path(), r.query())
+print(http.request.new("OPTIONS", "*").path(), http.request.new("GET", "/x?y=%20").query())
+print(r.text())
+
+found = http.response.new(404, b"gone")
+print(found.status, found.reason, found.ok(), found.text())
+print(http.response.new(204, b"").ok(), "[{http.response.new(299, b"").reason}]")
+print(http.response.new(200, bytes([255]).unwrap()).text().is_err())

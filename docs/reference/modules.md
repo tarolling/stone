@@ -69,10 +69,10 @@ functions.
 
 ## Builtin modules
 
-`os`, `math`, `random`, `time`, `fs`, `net`, `gui`, and `json` are builtin modules, so
-`use math`, `use math.sqrt`, and `use math as m` work in any file without a `math.stn`. The first
-five have no file, and `net`, `gui`, and `json` are written in stone and linked with a program
-that uses them. A program cannot have
+`os`, `math`, `random`, `time`, `fs`, `net`, `gui`, `json`, `thread`, `tls`, and `http` are builtin
+modules, so `use math`, `use math.sqrt`, and `use math as m` work in any file without a
+`math.stn`. The first five have no file, and the rest are written in stone and linked with a
+program that uses them. A program cannot have
 a module of its own with one of those names: using it is the error
 `'math' is a builtin module, so rename math.stn`. `prelude` is taken too, since the functions of
 stone's prelude are linked as if in a module of that name. See [the builtins](builtins.md) for
@@ -88,6 +88,9 @@ their functions:
 | [`net`](builtins.md#the-net-module) | TCP and Unix-socket connections, and finding hosts' addresses |
 | [`gui`](builtins.md#the-gui-module) | drawing pictures and showing them in windows |
 | [`json`](builtins.md#the-json-module) | reading and writing JSON text |
+| [`thread`](builtins.md#the-thread-module) | running functions on other threads as tasks |
+| [`tls`](builtins.md#the-tls-module) | TLS 1.3 connections, checked against the system's trusted certificates |
+| [`http`](builtins.md#the-http-module) | HTTP/1.1 requests to `http` and `https` URLs, and a simple server |
 
 A builtin module's functions are only reachable through it, so a program can still name its
 own variables and functions `min`, `max`, `sleep`, or `env`.

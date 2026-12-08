@@ -1,0 +1,72 @@
+// A web server and a client of it in one program. The server answers a greeting and the sum of a
+// posted JSON list, and a task plays the client, since a request waits for its response.
+use http
+use json
+use thread
+
+// The sum of `text`, a JSON list of integers, or none if it is not one.
+fn total(text: str) -> option[int]:
+    parsed = json.parse(text)
+    if parsed.is_err():
+        ret none
+    match parsed.unwrap():
+        case json.value.array(items):
+            t = 0
+            for item in items:
+                match item:
+                    case json.value.integer(n):
+                        t += n
+                    case _:
+                        ret none
+            ret some(t)
+        case _:
+            ret none
+
+// The response to `r`: a greeting for `/hello`, the sum of a posted list for `/sum`, and
+// `404 Not Found` for anything else.
+fn handle(r: http.request) -> http.response:
+    if r.path() == "/hello":
+        name = "world"
+        for pair in r.query().unwrap_or([]):
+            if pair[0] == "name":
+                name = pair[1]
+        ret http.response.new(200, "hello, {name}\n".bytes())
+    if r.path() == "/sum" and r.method == "POST":
+        found = total(r.text().unwrap_or(""))
+        if found.is_none():
+            ret http.response.new(400, b"expected a JSON list of integers\n")
+        body = json.write(json.value.object({"total": json.value.integer(found.unwrap())}))
+        answer = http.response.new(200, body.bytes())
+        answer.set_header("Content-Type", "application/json")
+        ret answer
+    ret http.response.new(404, b"not found\n")
+
+// What a client gets for each of its requests to the server on `port`.
+fn client(port: int) -> list[str]:
+    base = "http://127.0.0.1:{port}"
+    out = []
+    for path in ["/hello", "/hello?name=ada%20lovelace", "/missing"]:
+        match http.get(base + path):
+            case ok(r):
+                out.append("{r.status} {r.text().unwrap_or("").strip()}")
+            case err(e):
+                out.append(e)
+    for body in [b"[1, 2, 3, 4]", b"[1, \"two\"]"]:
+        match http.post(base + "/sum", body, "application/json"):
+            case ok(r):
+                kind = r.header("content-type")
+                out.append("{r.status} {kind} {r.text().unwrap_or("").strip()}")
+            case err(e):
+                out.append(e)
+    ret out
+
+srv = http.listen("127.0.0.1", 0).unwrap()
+port = srv.port()
+task = thread.spawn(|| client(port))
+for _ in range(5):
+    ex = srv.next().unwrap()
+    print(ex.request.method, ex.request.url)
+    answer = handle(ex.request)
+    ex.respond(answer).unwrap()
+for line in task.join():
+    print(line)

@@ -15,9 +15,23 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
 - `os.random_bytes(n)` returns `n` random bytes from the operating system (`getrandom`,
   `getentropy`, or `BCryptGenRandom`), fit for keys and tokens, which `random.seed` never makes
   repeat.
+- The `tls` module makes TLS 1.3 connections (`tls.connect`, `tls.connect_timeout`, and
+  `tls.wrap` for a socket already open), checking the server's certificate against the system's
+  trusted certificates (`SSL_CERT_FILE` and `SSL_CERT_DIR`, the usual bundle files, or Windows'
+  root store) and the host name. A `tls.stream` sends and reads as a socket does. It is written in
+  stone, cryptography included, so both backends speak it alike and programs still need no libc.
+- The `http` module speaks HTTP/1.1 to `http://` and `https://` URLs: `http.get`, `http.post`,
+  and `http.send` for any request, following redirects and reading bodies of a known length, in
+  chunks, or to the end of the connection. `http.listen` and `http.serve` answer requests one at
+  a time, and `http.parse_url`, `http.quote`, `http.unquote`, `http.encode_query`, and
+  `http.parse_query` handle URLs. See the new guide, "HTTP and HTTPS".
 
 ### Changed
 
+- `+=` on a string or bytes field of a struct, such as `self.data += more` in a method, grows
+  the field in place instead of copying it, in both backends, so building a body record by
+  record takes time in proportion to its length; so does `+=` on a bytes variable under
+  `stone run`. Reading 10 MB over `tls` went from 3.8 s to 0.3 s in a built program.
 - Programs with GPU code run on any machine with an NVIDIA GPU, whichever machine built them.
   `stone build` no longer looks for a GPU (no `nvidia-smi`, no measuring at build time): a
   build for Linux or Windows of a program with arithmetic on lists carries its kernels as PTX

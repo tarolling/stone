@@ -174,8 +174,9 @@ pub enum Value {
     Float(f64),
     Bool(bool),
     Str(Rc<String>),
-    /// Bytes, which may hold any byte and never change.
-    Bytes(Rc<[u8]>),
+    /// Bytes, which may hold any byte, shared like a string's until `+=` grows them, in place
+    /// when nothing else refers to them.
+    Bytes(Rc<Vec<u8>>),
     /// No value, what a function without `->` returns, which no variable can hold.
     Unit,
     List(Rc<Vec<Value>>),
@@ -866,7 +867,7 @@ impl From<&Constant> for Value {
             Constant::Bool(b) => Value::Bool(*b),
             Constant::Str(s) => Value::Str(s.clone().into()),
             Constant::Char(c) => Value::Str(c.to_string().into()),
-            Constant::Bytes(b) => Value::Bytes(b.as_slice().into()),
+            Constant::Bytes(b) => Value::Bytes(Rc::new(b.clone())),
             Constant::Int(i) | Constant::I64(i) => Value::Int(*i),
             Constant::Float(x) | Constant::F64(x) => Value::Float(*x),
             // other literal kinds are not lexed yet
@@ -982,6 +983,19 @@ fn builtin_operator(function: &str, values: &[Value]) -> EvalResult<Value> {
 
 /// An augmented assignment's operator, and the impl of its trait it calls, if any.
 struct Augmented<'a>(Operator, Option<&'a code::OperatorCall>);
+
+/// Appends `piece` onto `target`, both strings or both bytes, writing onto `target` itself unless
+/// another value shares it.
+///
+/// For example, a `target` of `"ab"` that nothing else holds becomes `"abc"` for a `piece` of
+/// `"c"` without being copied.
+fn append_in_place(target: &mut Value, piece: &Value) {
+    match (target, piece) {
+        (Value::Str(text), Value::Str(piece)) => Rc::make_mut(text).push_str(piece),
+        (Value::Bytes(data), Value::Bytes(piece)) => Rc::make_mut(data).extend_from_slice(piece),
+        _ => {}
+    }
+}
 
 /// Applies `op` to two evaluated operands, computing it at once when both are numbers or
 /// strings and leaving it for [`elementwise`] when either holds a list.
@@ -1832,15 +1846,13 @@ impl<'out> Interpreter<'out> {
                 match target {
                     code::AugTarget::Var { var, span } => {
                         let old = self.read_var(*var).map_err(|e| located(e, *span))?;
-                        if appends && let Value::Str(_) = old {
+                        if appends && matches!(old, Value::Str(_) | Value::Bytes(_)) {
                             // `s += t` writes onto `s` itself unless another value shares it,
                             // so appending in a loop takes time in proportion to the length
                             let right = self.eval_expr(value)?;
                             drop(old);
-                            if let (Some(Value::Str(text)), Value::Str(piece)) =
-                                (self.variable_mut(*var), &right)
-                            {
-                                Rc::make_mut(text).push_str(piece);
+                            if let Some(target) = self.variable_mut(*var) {
+                                append_in_place(target, &right);
                             }
                             return Ok(ControlFlow::None);
                         }
@@ -1867,6 +1879,13 @@ impl<'out> Interpreter<'out> {
                         // the indexes once, then the old field, then the value
                         let (root, steps, spans) = self.eval_place(place)?;
                         let old = self.read_place(root, &steps, spans)?;
+                        if appends && matches!(old, Value::Str(_) | Value::Bytes(_)) {
+                            // as for a variable, the field grows in place
+                            let right = self.eval_expr(value)?;
+                            drop(old);
+                            append_in_place(self.place_value(root, &steps, spans)?, &right);
+                            return Ok(ControlFlow::None);
+                        }
                         let new = self.augmented(op, old, value, stmt.span)?;
                         *self.place_value(root, &steps, spans)? = new;
                     }
@@ -2878,7 +2897,7 @@ impl<'out> Interpreter<'out> {
             // len counts bytes, like the compiled strlen
             ("len", Value::Str(s), []) => Ok(Value::Int(s.len() as i64)),
             ("len", Value::Bytes(b), []) => Ok(Value::Int(b.len() as i64)),
-            ("bytes", Value::Str(s), []) => Ok(Value::Bytes(s.as_bytes().into())),
+            ("bytes", Value::Str(s), []) => Ok(Value::Bytes(Rc::new(s.as_bytes().to_vec()))),
             ("u16_le" | "u32_le" | "u64_le", Value::Bytes(b), [Value::Int(index)]) => {
                 let width = stdlib::bytes_read_width(name).unwrap_or(1);
                 Ok(Value::Int(stdlib::read_le(b, *index, width)?))
@@ -3451,7 +3470,7 @@ impl<'out> Interpreter<'out> {
             }
             ("byte", [Value::Int(n)]) => {
                 return match u8::try_from(*n) {
-                    Ok(byte) => Ok(Value::Bytes(Rc::from([byte]))),
+                    Ok(byte) => Ok(Value::Bytes(Rc::new(vec![byte]))),
                     Err(_) => Err(stdlib::fill(stdlib::BYTE_RANGE, &[*n]).into()),
                 };
             }

@@ -1,0 +1,982 @@
+// HTTP/1.1 (RFC 9110 and RFC 9112), written in stone over `net`'s sockets and `tls`'s streams: a
+// client that sends a request and reads its response, following redirects, and a server that
+// reads one request at a time and answers it.
+//
+// Each request has a connection of its own, which closes after the response (`Connection:
+// close`), and a body comes whole, as `bytes`. The client asks for no compression, and `https`
+// URLs go over TLS 1.3, whose certificates are checked against the system's trusted roots.
+use net
+use time
+use tls
+
+// One header field of a request or a response.
+pub struct header:
+    name: str
+    value: str
+
+// A request: what a client sends, or what a server reads.
+pub struct request:
+    method: str
+    // for a client, the absolute URL; for a server, the target the request names, such as
+    // `/search?q=stone`
+    url: str
+    headers: list[header]
+    body: bytes
+    // for a client, how many seconds connecting and each wait after it may take, or forever if
+    // not above 0
+    timeout: float
+    // for a client, the most redirects to follow, or none to follow if not above 0
+    redirects: int
+
+// A response: what a server sends, or what a client reads.
+pub struct response:
+    status: int
+    reason: str
+    headers: list[header]
+    body: bytes
+
+// The parts of a URL. `path` starts with `/`, and `query` is what follows `?`, without it.
+pub struct url:
+    scheme: str
+    host: str
+    port: int
+    path: str
+    query: str
+
+// A server listening for requests, which waits at most `timeout` seconds for each to arrive.
+pub struct server:
+    listener: listener
+    timeout: float
+
+// A request a server read, waiting for its response.
+pub struct exchange:
+    request: request
+    conn: conn
+
+// The connection a message goes over.
+enum way:
+    plain(socket)
+    secure(tls.stream)
+
+// A connection and what has arrived over it, of which the bytes from `pos` on have not been
+// read yet.
+struct conn:
+    way: way
+    data: bytes
+    pos: int
+
+// The most bytes a message's head (its first line and header fields) may take.
+const max_head = 65536
+
+// The most header fields a message may have.
+const max_headers = 100
+
+// The most bytes a body may take.
+const max_body = 67108864
+
+// How many bytes each read asks for.
+const read_size = 65536
+
+// The characters of a token, such as a method or a header's name, besides letters and digits.
+const token_symbols = "!#$%&'*+-.^_`|~"
+
+// What goes wrong reading a message.
+const ended_early = "http: the connection closed before the whole message arrived"
+const head_too_large = "http: the message's head is too large"
+const body_too_large = "http: the message's body is too large"
+const malformed_header = "http: malformed header"
+const malformed_length = "http: malformed Content-Length"
+const malformed_chunk = "http: malformed chunk size"
+const malformed_request = "http: malformed request line"
+const malformed_status = "http: malformed status line"
+const unsupported_version = "http: unsupported HTTP version"
+const unsupported_coding = "http: unsupported Transfer-Encoding"
+const both_lengths = "http: both Content-Length and Transfer-Encoding"
+const too_many_redirects = "http: too many redirects"
+
+// What a server reads from a connection that closes before sending anything.
+const no_request = "http: no request"
+
+////////////////////////////////////////////////////////////////
+// clients
+////////////////////////////////////////////////////////////////
+
+// Sends a `GET` request for `target`, an `http` or `https` URL, and gives the response.
+pub fn get(target: str) -> result[response, str]:
+    ret send(request.new("GET", target))
+
+// Sends `body` to `target` in a `POST` request whose `Content-Type` is `content_type`, and
+// gives the response.
+pub fn post(target: str, body: bytes, content_type: str) -> result[response, str]:
+    r = request.new("POST", target)
+    r.body = body
+    r.set_header("Content-Type", content_type)
+    ret send(r)
+
+// Sends `req` and gives the response, following redirects as `req.redirects` allows: `303`,
+// and `301` or `302` after a `POST`, turn the request into a `GET` without a body, and a
+// redirect to another host drops the credentials. A redirect from `https` to `http` is an error.
+pub fn send(req: request) -> result[response, str]:
+    r = req
+    hops = 0
+    while true:
+        place = parse_url(r.url)?
+        answer = fetch(r, place)?
+        location = answer.header("location")
+        if r.redirects <= 0 or not is_redirect(answer.status) or location.is_none():
+            ret ok(answer)
+        if hops == r.redirects:
+            ret err(too_many_redirects)
+        hops += 1
+        target = resolve(place, location.unwrap())
+        next = parse_url(target)?
+        if place.scheme == "https" and next.scheme == "http":
+            ret err("http: refused a redirect from https to http")
+        status = answer.status
+        if status == 303 or ((status == 301 or status == 302) and r.method == "POST"):
+            if r.method != "HEAD":
+                r.method = "GET"
+            r.body = b""
+            r.remove_header("Content-Type")
+            r.remove_header("Content-Length")
+            r.remove_header("Transfer-Encoding")
+        if next.scheme != place.scheme or next.host != place.host or next.port != place.port:
+            r.remove_header("Authorization")
+            r.remove_header("Proxy-Authorization")
+            r.remove_header("Cookie")
+        r.url = target
+
+// Whether `status` is a redirect with a `Location` to follow.
+fn is_redirect(status: int) -> bool:
+    ret status == 301 or status == 302 or status == 303 or status == 307 or status == 308
+
+// Sends `r` to `place` over a connection of its own and reads the response.
+fn fetch(r: request, place: url) -> result[response, str]:
+    if not is_token(r.method):
+        ret err("http: invalid method '{r.method}'")
+    checked(r.headers)?
+    c = connect(place, r.timeout)?
+    c.send(request_bytes(r, place))?
+    answer = c.response(r.method)?
+    c.close()
+    ret ok(answer)
+
+// A connection to `place`, over TLS for `https`, which waits at most `seconds` if above 0.
+fn connect(place: url, seconds: float) -> result[conn, str]:
+    if place.scheme == "https":
+        if seconds > 0.0:
+            ret ok(opened(way.secure(tls.connect_timeout(place.host, place.port, seconds)?)))
+        ret ok(opened(way.secure(tls.connect(place.host, place.port)?)))
+    if seconds > 0.0:
+        s = net.connect_timeout(place.host, place.port, seconds)?
+        s.set_timeout(seconds)
+        ret ok(opened(way.plain(s)))
+    ret ok(opened(way.plain(net.connect(place.host, place.port)?)))
+
+// The bytes of `r` as it goes to `place`, with the header fields it lacks.
+fn request_bytes(r: request, place: url) -> bytes:
+    target = place.path
+    if place.query != "":
+        target += "?" + place.query
+    head = "{r.method} {target} HTTP/1.1\r\n"
+    if find(r.headers, "host").is_none():
+        head += "Host: {authority(place)}\r\n"
+    if find(r.headers, "user-agent").is_none():
+        head += "User-Agent: stone\r\n"
+    if find(r.headers, "accept-encoding").is_none():
+        head += "Accept-Encoding: identity\r\n"
+    if find(r.headers, "connection").is_none():
+        head += "Connection: close\r\n"
+    for h in r.headers:
+        head += "{h.name}: {h.value}\r\n"
+    framed = find(r.headers, "content-length").is_some() or find(r.headers, "transfer-encoding").is_some()
+    sends = r.body.len() > 0 or r.method == "POST" or r.method == "PUT" or r.method == "PATCH"
+    if sends and not framed:
+        head += "Content-Length: {r.body.len()}\r\n"
+    head += "\r\n"
+    ret head.bytes() + r.body
+
+// The host and port of `place` as a `Host` field names them, the port left out if it is the
+// scheme's own.
+fn authority(place: url) -> str:
+    host = place.host
+    if ":" in host:
+        host = "[" + host + "]"
+    if place.port == default_port(place.scheme):
+        ret host
+    ret "{host}:{place.port}"
+
+// The port of `scheme`'s servers.
+fn default_port(scheme: str) -> int:
+    if scheme == "https":
+        ret 443
+    ret 80
+
+// The URL a redirect from `place` to `location` leads to.
+fn resolve(place: url, location: str) -> str:
+    loc = location
+    hash = loc.find("#")
+    if hash.is_some():
+        loc = loc[0:hash.unwrap()]
+    if "://" in loc:
+        ret loc
+    if loc.startswith("//"):
+        ret place.scheme + ":" + loc
+    base = place.scheme + "://" + authority(place)
+    if loc.startswith("/"):
+        ret base + loc
+    if loc == "" or loc.startswith("?"):
+        ret base + place.path + loc
+    slash = place.path.rfind("/").unwrap_or(0)
+    ret base + place.path[0:slash + 1] + loc
+
+////////////////////////////////////////////////////////////////
+// servers
+////////////////////////////////////////////////////////////////
+
+// Listens on `port` of `host` (port 0 picks a free one) for requests, which `next` reads.
+pub fn listen(host: str, port: int) -> result[server, str]:
+    ret ok(server(listener=net.listen(host, port)?, timeout=30.0))
+
+// Answers each request that comes to `port` of `host` with what `handler` gives for it, one at
+// a time, until listening fails, which is the only way it returns.
+pub fn serve(host: str, port: int, handler: fn(request) -> response) -> result[int, str]:
+    srv = listen(host, port)?
+    while true:
+        ex = srv.next()?
+        answer = handler(ex.request)
+        _sent = ex.respond(answer)
+
+impl server:
+    // The port the server listens on.
+    fn port(self) -> int:
+        ret self.listener.port()
+
+    // Waits for the next request and gives it, to answer with `respond`. A malformed request is
+    // answered with an error, such as `400 Bad Request`, and a connection that sends nothing
+    // is closed, and either way the server waits for the next one.
+    fn next(self) -> result[exchange, str]:
+        while true:
+            s = self.listener.accept()?
+            if self.timeout > 0.0:
+                s.set_timeout(self.timeout)
+            c = opened(way.plain(s))
+            got = c.request()
+            match got:
+                case ok(req):
+                    ret ok(exchange(request=req, conn=c))
+                case err(e):
+                    status = failure_status(e)
+                    if status > 0:
+                        answer = response.new(status, "{e}\n".bytes())
+                        answer.set_header("Content-Type", "text/plain; charset=utf-8")
+                        _sent = c.send(response_bytes(answer, now(), true))
+                    c.close()
+
+    // Stops listening.
+    fn close(self):
+        self.listener.close()
+
+impl exchange:
+    // Sends `r` as the response to the request and closes the connection, giving how many
+    // bytes went. It adds the `Date`, `Content-Length`, and `Connection` fields `r` lacks, and
+    // sends no body for a `HEAD` request.
+    fn respond(self, r: response) -> result[int, str]:
+        checked(r.headers)?
+        with_body = self.request.method != "HEAD"
+        sent = self.conn.send(response_bytes(r, now(), with_body))
+        self.conn.close()
+        ret sent
+
+// The status a server answers a request that failed with `e` with, or 0 for none.
+fn failure_status(e: str) -> int:
+    if e == no_request or not e.startswith("http: "):
+        ret 0
+    if e == head_too_large:
+        ret 431
+    if e == body_too_large:
+        ret 413
+    if e == unsupported_version:
+        ret 505
+    if e == unsupported_coding:
+        ret 501
+    ret 400
+
+// The bytes of `r` sent at `now`, with the header fields it lacks, and its body if `with_body`.
+fn response_bytes(r: response, now: int, with_body: bool) -> bytes:
+    reason = r.reason
+    if reason == "":
+        reason = reason_of(r.status)
+    head = "HTTP/1.1 {r.status} {reason}\r\n"
+    if find(r.headers, "date").is_none():
+        head += "Date: {http_date(now)}\r\n"
+    for h in r.headers:
+        head += "{h.name}: {h.value}\r\n"
+    bodiless = r.status < 200 or r.status == 204 or r.status == 304
+    framed = find(r.headers, "content-length").is_some() or find(r.headers, "transfer-encoding").is_some()
+    if not bodiless and not framed:
+        head += "Content-Length: {r.body.len()}\r\n"
+    if find(r.headers, "connection").is_none():
+        head += "Connection: close\r\n"
+    head += "\r\n"
+    out = head.bytes()
+    if with_body and not bodiless:
+        out += r.body
+    ret out
+
+// The time now in seconds since 1970.
+fn now() -> int:
+    ret int(time.now()).unwrap_or(0)
+
+// The time `t`, in seconds since 1970, as HTTP writes it, such as
+// `Sun, 06 Nov 1994 08:49:37 GMT`.
+fn http_date(t: int) -> str:
+    days = t / 86400
+    secs = t % 86400
+    weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    // Howard Hinnant's civil_from_days
+    z = days + 719468
+    era = z / 146097
+    doe = z - era * 146097
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp = (5 * doy + 2) / 153
+    day = doy - (153 * mp + 2) / 5 + 1
+    month = mp + 3
+    if mp >= 10:
+        month = mp - 9
+    year = yoe + era * 400
+    if month <= 2:
+        year += 1
+    weekday = weekdays[(days + 4) % 7]
+    clock = "{secs / 3600:02}:{secs % 3600 / 60:02}:{secs % 60:02}"
+    ret "{weekday}, {day:02} {months[month - 1]} {year} {clock} GMT"
+
+////////////////////////////////////////////////////////////////
+// requests and responses
+////////////////////////////////////////////////////////////////
+
+impl request:
+    // A request with `method` for `target`, with no header fields or body, a timeout of 30
+    // seconds, and up to 10 redirects.
+    fn new(method: str, target: str) -> request:
+        ret request(method=method, url=target, headers=[], body=b"", timeout=30.0, redirects=10)
+
+    // The value of the first header field named `name`, in any case.
+    fn header(self, name: str) -> option[str]:
+        ret find(self.headers, name)
+
+    // Sets the header field `name` to `value`, in place of every field of that name.
+    fn set_header(self, name: str, value: str):
+        self.headers = replaced(self.headers, name, value)
+
+    // Removes every header field named `name`.
+    fn remove_header(self, name: str):
+        self.headers = without(self.headers, name)
+
+    // The body as text.
+    fn text(self) -> result[str, str]:
+        ret self.body.text()
+
+    // The path of the URL or target, without its query.
+    fn path(self) -> str:
+        if "://" in self.url:
+            match parse_url(self.url):
+                case ok(place):
+                    ret place.path
+                case err(_):
+                    ret ""
+        ret before(self.url, "?")
+
+    // The pairs of the query of the URL or target, decoded as `parse_query` does.
+    fn query(self) -> result[list[tuple[str, str]], str]:
+        target = before(self.url, "#")
+        mark = target.find("?")
+        if mark.is_none():
+            ret parse_query("")
+        ret parse_query(target[mark.unwrap() + 1:target.len()])
+
+impl response:
+    // A response with `status`, its usual reason, and `body`, with no header fields.
+    fn new(status: int, body: bytes) -> response:
+        ret response(status=status, reason=reason_of(status), headers=[], body=body)
+
+    // The value of the first header field named `name`, in any case.
+    fn header(self, name: str) -> option[str]:
+        ret find(self.headers, name)
+
+    // Sets the header field `name` to `value`, in place of every field of that name.
+    fn set_header(self, name: str, value: str):
+        self.headers = replaced(self.headers, name, value)
+
+    // Removes every header field named `name`.
+    fn remove_header(self, name: str):
+        self.headers = without(self.headers, name)
+
+    // The body as text.
+    fn text(self) -> result[str, str]:
+        ret self.body.text()
+
+    // Whether the status says the request succeeded, from 200 to 299.
+    fn ok(self) -> bool:
+        ret self.status >= 200 and self.status < 300
+
+// The value of the first field of `headers` named `name`, in any case.
+fn find(headers: list[header], name: str) -> option[str]:
+    wanted = name.lower()
+    for h in headers:
+        if h.name.lower() == wanted:
+            ret some(h.value)
+    ret none
+
+// `headers` with `name` set to `value`: the first field of that name becomes it, and the others
+// go, or it comes last if there is none.
+fn replaced(headers: list[header], name: str, value: str) -> list[header]:
+    wanted = name.lower()
+    out = []
+    found = false
+    for h in headers:
+        if h.name.lower() != wanted:
+            out.append(h)
+        elif not found:
+            out.append(header(name=name, value=value))
+            found = true
+    if not found:
+        out.append(header(name=name, value=value))
+    ret out
+
+// `headers` without the fields named `name`.
+fn without(headers: list[header], name: str) -> list[header]:
+    wanted = name.lower()
+    out = []
+    for h in headers:
+        if h.name.lower() != wanted:
+            out.append(h)
+    ret out
+
+// Fails unless every field of `headers` has a token for a name and a value with no line end.
+fn checked(headers: list[header]) -> result[int, str]:
+    for h in headers:
+        valid = is_token(h.name)
+        b = h.value.bytes()
+        for i in range(b.len()):
+            if b[i] == 0 or b[i] == 10 or b[i] == 13:
+                valid = false
+        if not valid:
+            ret err("http: invalid header '{h.name}'")
+    ret ok(headers.len())
+
+// Whether `text` is a token, as a method or a header's name must be.
+fn is_token(text: str) -> bool:
+    if text == "":
+        ret false
+    b = text.bytes()
+    for i in range(b.len()):
+        c = b[i]
+        if c <= 32 or c >= 127:
+            ret false
+        letter = (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+        if not letter and not (c >= 48 and c <= 57) and text[i:i + 1] not in token_symbols:
+            ret false
+    ret true
+
+// The part of `text` before the first `mark`, or all of it.
+fn before(text: str, mark: str) -> str:
+    at = text.find(mark)
+    if at.is_none():
+        ret text
+    ret text[0:at.unwrap()]
+
+// The usual reason of `status`, or `""` for one without.
+fn reason_of(status: int) -> str:
+    match status:
+        case 100:
+            ret "Continue"
+        case 101:
+            ret "Switching Protocols"
+        case 200:
+            ret "OK"
+        case 201:
+            ret "Created"
+        case 202:
+            ret "Accepted"
+        case 203:
+            ret "Non-Authoritative Information"
+        case 204:
+            ret "No Content"
+        case 205:
+            ret "Reset Content"
+        case 206:
+            ret "Partial Content"
+        case 300:
+            ret "Multiple Choices"
+        case 301:
+            ret "Moved Permanently"
+        case 302:
+            ret "Found"
+        case 303:
+            ret "See Other"
+        case 304:
+            ret "Not Modified"
+        case 307:
+            ret "Temporary Redirect"
+        case 308:
+            ret "Permanent Redirect"
+        case 400:
+            ret "Bad Request"
+        case 401:
+            ret "Unauthorized"
+        case 402:
+            ret "Payment Required"
+        case 403:
+            ret "Forbidden"
+        case 404:
+            ret "Not Found"
+        case 405:
+            ret "Method Not Allowed"
+        case 406:
+            ret "Not Acceptable"
+        case 407:
+            ret "Proxy Authentication Required"
+        case 408:
+            ret "Request Timeout"
+        case 409:
+            ret "Conflict"
+        case 410:
+            ret "Gone"
+        case 411:
+            ret "Length Required"
+        case 412:
+            ret "Precondition Failed"
+        case 413:
+            ret "Content Too Large"
+        case 414:
+            ret "URI Too Long"
+        case 415:
+            ret "Unsupported Media Type"
+        case 416:
+            ret "Range Not Satisfiable"
+        case 417:
+            ret "Expectation Failed"
+        case 421:
+            ret "Misdirected Request"
+        case 422:
+            ret "Unprocessable Content"
+        case 426:
+            ret "Upgrade Required"
+        case 428:
+            ret "Precondition Required"
+        case 429:
+            ret "Too Many Requests"
+        case 431:
+            ret "Request Header Fields Too Large"
+        case 500:
+            ret "Internal Server Error"
+        case 501:
+            ret "Not Implemented"
+        case 502:
+            ret "Bad Gateway"
+        case 503:
+            ret "Service Unavailable"
+        case 504:
+            ret "Gateway Timeout"
+        case 505:
+            ret "HTTP Version Not Supported"
+        case _:
+            ret ""
+
+////////////////////////////////////////////////////////////////
+// URLs
+////////////////////////////////////////////////////////////////
+
+// The parts of `text`, an `http` or `https` URL such as `https://example.com:8443/a?b=1`. The
+// scheme and host are made lowercase, an IPv6 host is written in brackets (`http://[::1]/`),
+// a missing path is `/`, and a fragment (`#...`) is left out. A URL with credentials in it
+// (`user@host`) is an error.
+pub fn parse_url(text: str) -> result[url, str]:
+    bad = "http: invalid URL '{text}'"
+    b = text.bytes()
+    for i in range(b.len()):
+        if b[i] <= 32 or b[i] == 127:
+            ret err(bad)
+    sep = text.find("://")
+    if sep.is_none():
+        ret err(bad)
+    scheme = text[0:sep.unwrap()].lower()
+    if scheme != "http" and scheme != "https":
+        if scheme != "" and is_token(scheme):
+            ret err("http: unsupported URL scheme '{scheme}'")
+        ret err(bad)
+    rest = before(text[sep.unwrap() + 3:text.len()], "#")
+    end = rest.len()
+    for mark in ["/", "?"]:
+        at = rest.find(mark)
+        if at.is_some() and at.unwrap() < end:
+            end = at.unwrap()
+    authority = rest[0:end]
+    tail = rest[end:rest.len()]
+    if "@" in authority:
+        ret err(bad)
+    host = authority
+    port_text = ""
+    if authority.startswith("["):
+        close = authority.find("]")
+        if close.is_none():
+            ret err(bad)
+        host = authority[1:close.unwrap()]
+        after = authority[close.unwrap() + 1:authority.len()]
+        if after != "":
+            if not after.startswith(":"):
+                ret err(bad)
+            port_text = after[1:after.len()]
+    else:
+        colon = authority.rfind(":")
+        if colon.is_some():
+            host = authority[0:colon.unwrap()]
+            port_text = authority[colon.unwrap() + 1:authority.len()]
+    if host == "":
+        ret err(bad)
+    port = default_port(scheme)
+    if port_text != "":
+        port = decimal(port_text, 5).unwrap_or(0)
+        if port < 1 or port > 65535:
+            ret err(bad)
+    path = before(tail, "?")
+    query = ""
+    if tail.len() > path.len():
+        query = tail[path.len() + 1:tail.len()]
+    if path == "":
+        path = "/"
+    ret ok(url(scheme=scheme, host=host.lower(), port=port, path=path, query=query))
+
+// `text` with every byte but letters, digits, and `-._~` written as `%` and two hex digits, so
+// it can be a part of a path or a query: `quote("a b/c")` is `a%20b%2Fc`.
+pub fn quote(text: str) -> str:
+    out = ""
+    b = text.bytes()
+    for i in range(b.len()):
+        c = b[i]
+        letter = (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+        if letter or (c >= 48 and c <= 57) or c == 45 or c == 46 or c == 95 or c == 126:
+            out += text[i:i + 1]
+        else:
+            out += "%{c:02X}"
+    ret out
+
+// `text` with each `%` and two hex digits made the byte they write. A `%` without two hex
+// digits stays as it is, and bytes that are not UTF-8 are an error.
+pub fn unquote(text: str) -> result[str, str]:
+    b = text.bytes()
+    out = b""
+    i = 0
+    while i < b.len():
+        if b[i] == 37 and i + 2 < b.len():
+            high = hex_digit(b[i + 1])
+            low = hex_digit(b[i + 2])
+            if high >= 0 and low >= 0:
+                out += bytes([high * 16 + low]).unwrap()
+                i += 3
+                cont
+        out += b[i:i + 1]
+        i += 1
+    match out.text():
+        case ok(decoded):
+            ret ok(decoded)
+        case err(_):
+            ret err("http: '{text}' is not UTF-8 once decoded")
+
+// The query string of `pairs`, each name and value quoted: `[("q", "a b")]` gives `q=a%20b`.
+pub fn encode_query(pairs: list[tuple[str, str]]) -> str:
+    parts = []
+    for name, value in pairs:
+        parts.append(quote(name) + "=" + quote(value))
+    ret "&".join(parts)
+
+// The pairs of the query string `text`, as forms send them: `+` is a space, each name and value
+// is unquoted, and a name without `=` has the value `""`.
+pub fn parse_query(text: str) -> result[list[tuple[str, str]], str]:
+    pairs = []
+    for part in text.split("&"):
+        if part == "":
+            cont
+        name = before(part, "=")
+        value = ""
+        if part.len() > name.len():
+            value = part[name.len() + 1:part.len()]
+        pairs.append((unquote(name.replace("+", " "))?, unquote(value.replace("+", " "))?))
+    ret ok(pairs)
+
+// The value of the hex digit `c`, or -1 if it is not one.
+fn hex_digit(c: int) -> int:
+    if c >= 48 and c <= 57:
+        ret c - 48
+    if c >= 65 and c <= 70:
+        ret c - 55
+    if c >= 97 and c <= 102:
+        ret c - 87
+    ret -1
+
+// The number the decimal digits of `text` write, if it has from 1 to `most` of them and nothing
+// else.
+fn decimal(text: str, most: int) -> option[int]:
+    if text == "" or text.len() > most:
+        ret none
+    n = 0
+    b = text.bytes()
+    for i in range(b.len()):
+        if b[i] < 48 or b[i] > 57:
+            ret none
+        n = n * 10 + b[i] - 48
+    ret some(n)
+
+////////////////////////////////////////////////////////////////
+// reading and writing messages
+////////////////////////////////////////////////////////////////
+
+// A connection over `w` with nothing read yet.
+fn opened(w: way) -> conn:
+    ret conn(way=w, data=b"", pos=0)
+
+impl conn:
+    // Reads more of what arrives, giving whether anything did before the connection ended.
+    fn fill(self) -> result[bool, str]:
+        more = b""
+        match self.way:
+            case way.plain(s):
+                more = s.read_bytes(read_size)?
+            case way.secure(t):
+                got = t.read_bytes(read_size)
+                self.way = way.secure(t)
+                more = got?
+        if more.len() == 0:
+            ret ok(false)
+        if self.pos > 0:
+            self.data = self.data[self.pos:self.data.len()]
+            self.pos = 0
+        self.data += more
+        ret ok(true)
+
+    // Sends all of `data`, giving how many bytes went.
+    fn send(self, data: bytes) -> result[int, str]:
+        match self.way:
+            case way.plain(s):
+                ret s.send_bytes(data)
+            case way.secure(t):
+                sent = t.send_bytes(data)
+                self.way = way.secure(t)
+                ret sent
+
+    // Closes the connection.
+    fn close(self):
+        match self.way:
+            case way.plain(s):
+                s.close()
+            case way.secure(t):
+                t.close()
+                self.way = way.secure(t)
+
+    // How many bytes have arrived and have not been read.
+    fn left(self) -> int:
+        ret self.data.len() - self.pos
+
+    // The next `n` bytes that arrived, which are read.
+    fn take(self, n: int) -> bytes:
+        taken = self.data[self.pos:self.pos + n]
+        self.pos += n
+        ret taken
+
+    // The next line, without its line end, if it takes at most `limit` bytes, or `none` if the
+    // connection ends before any byte of it.
+    fn line(self, limit: int) -> result[option[bytes], str]:
+        searched = 0
+        while true:
+            n = self.left()
+            for i in range(searched, n):
+                if self.data[self.pos + i] == 10:
+                    if i + 1 > limit:
+                        ret err(head_too_large)
+                    line = self.take(i + 1)
+                    end = i
+                    if end > 0 and line[end - 1] == 13:
+                        end -= 1
+                    ret ok(some(line[0:end]))
+            if n > limit:
+                ret err(head_too_large)
+            searched = n
+            if not self.fill()?:
+                if n == 0:
+                    ret ok(none)
+                ret err(ended_early)
+
+    // Exactly the next `n` bytes.
+    fn exact(self, n: int) -> result[bytes, str]:
+        while self.left() < n:
+            if not self.fill()?:
+                ret err(ended_early)
+        ret ok(self.take(n))
+
+    // Every byte until the connection ends.
+    fn rest(self) -> result[bytes, str]:
+        while self.fill()?:
+            if self.left() > max_body:
+                ret err(body_too_large)
+        n = self.left()
+        ret ok(self.take(n))
+
+    // The header fields up to the empty line that ends a message's head, of which `used` bytes
+    // were read already.
+    fn fields(self, used: int) -> result[list[header], str]:
+        headers = []
+        budget = max_head - used
+        while true:
+            found = self.line(budget)?
+            if found.is_none():
+                ret err(ended_early)
+            raw = found.unwrap()
+            budget -= raw.len() + 2
+            if raw.len() == 0:
+                ret ok(headers)
+            if headers.len() == max_headers:
+                ret err(head_too_large)
+            text = text_of(raw, malformed_header)?
+            colon = text.find(":")
+            if colon.is_none():
+                ret err(malformed_header)
+            name = text[0:colon.unwrap()]
+            if not is_token(name):
+                ret err(malformed_header)
+            value = text[colon.unwrap() + 1:text.len()].strip()
+            headers.append(header(name=name, value=value))
+
+    // The body that follows a head with `headers`, framed as they say. A request without a
+    // length has none, and a response without one goes on until the connection ends.
+    fn body(self, headers: list[header], is_request: bool) -> result[bytes, str]:
+        coding = find(headers, "transfer-encoding")
+        if coding.is_some():
+            if is_request and find(headers, "content-length").is_some():
+                ret err(both_lengths)
+            codings = coding.unwrap().split(",")
+            if codings[codings.len() - 1].strip().lower() == "chunked":
+                ret self.chunks()
+            if is_request:
+                ret err(unsupported_coding)
+            ret self.rest()
+        length = content_length(headers)?
+        if length > max_body:
+            ret err(body_too_large)
+        if length >= 0:
+            ret self.exact(length)
+        if is_request:
+            ret ok(b"")
+        ret self.rest()
+
+    // A body sent in chunks, without its trailer fields.
+    fn chunks(self) -> result[bytes, str]:
+        body = b""
+        while true:
+            found = self.line(max_head)?
+            if found.is_none():
+                ret err(ended_early)
+            size = chunk_size(found.unwrap())?
+            if size == 0:
+                self.fields(0)?
+                ret ok(body)
+            if body.len() + size > max_body:
+                ret err(body_too_large)
+            body += self.exact(size)?
+            end = self.line(2)?
+            if end.is_none() or end.unwrap().len() != 0:
+                ret err(malformed_chunk)
+
+    // The response to a request with `method`, after any informational ones.
+    fn response(self, method: str) -> result[response, str]:
+        while true:
+            found = self.line(max_head)?
+            if found.is_none():
+                ret err(ended_early)
+            raw = found.unwrap()
+            answer = status_line(text_of(raw, malformed_status)?)?
+            answer.headers = self.fields(raw.len() + 2)?
+            status = answer.status
+            if status >= 100 and status < 200 and status != 101:
+                cont
+            if method != "HEAD" and status >= 200 and status != 204 and status != 304:
+                answer.body = self.body(answer.headers, false)?
+            ret ok(answer)
+
+    // The request that arrives next, after sending `100 Continue` if it asks for that before
+    // sending its body.
+    fn request(self) -> result[request, str]:
+        found = self.line(max_head)?
+        if found.is_none():
+            ret err(no_request)
+        raw = found.unwrap()
+        line = text_of(raw, malformed_request)?
+        parts = line.split(" ")
+        if parts.len() != 3 or not is_token(parts[0]) or parts[1] == "":
+            ret err(malformed_request)
+        if not parts[2].startswith("HTTP/"):
+            ret err(malformed_request)
+        if parts[2] != "HTTP/1.1" and parts[2] != "HTTP/1.0":
+            ret err(unsupported_version)
+        target = parts[1].bytes()
+        for i in range(target.len()):
+            if target[i] < 32 or target[i] == 127:
+                ret err(malformed_request)
+        headers = self.fields(raw.len() + 2)?
+        expect = find(headers, "expect").unwrap_or("").lower()
+        has_body = find(headers, "content-length").is_some() or find(headers, "transfer-encoding").is_some()
+        if expect == "100-continue" and has_body:
+            _sent = self.send(b"HTTP/1.1 100 Continue\r\n\r\n")
+        r = request.new(parts[0], parts[1])
+        r.headers = headers
+        r.body = self.body(headers, true)?
+        ret ok(r)
+
+// `raw` as text, or the error `failure` if it is not UTF-8.
+fn text_of(raw: bytes, failure: str) -> result[str, str]:
+    match raw.text():
+        case ok(text):
+            ret ok(text)
+        case err(_):
+            ret err(failure)
+
+// A response with the status and reason of the status line `line`, such as `HTTP/1.1 200 OK`.
+fn status_line(line: str) -> result[response, str]:
+    if line.len() < 12 or not line.startswith("HTTP/1.") or line[8:9] != " ":
+        ret err(malformed_status)
+    status = decimal(line[9:12], 3).unwrap_or(0)
+    if status < 100 or status > 599:
+        ret err(malformed_status)
+    reason = ""
+    if line.len() > 12:
+        if line[12:13] != " ":
+            ret err(malformed_status)
+        reason = line[13:line.len()]
+    ret ok(response(status=status, reason=reason, headers=[], body=b""))
+
+// The length every `Content-Length` field of `headers` gives, or -1 if there is none.
+fn content_length(headers: list[header]) -> result[int, str]:
+    length = -1
+    for h in headers:
+        if h.name.lower() == "content-length":
+            for part in h.value.split(","):
+                n = decimal(part.strip(), 18)
+                if n.is_none() or (length >= 0 and n.unwrap() != length):
+                    ret err(malformed_length)
+                length = n.unwrap()
+    ret ok(length)
+
+// The size a chunk's first line `raw` gives in hex, before any extension.
+fn chunk_size(raw: bytes) -> result[int, str]:
+    digits = before(text_of(raw, malformed_chunk)?, ";").strip().bytes()
+    if digits.len() == 0 or digits.len() > 15:
+        ret err(malformed_chunk)
+    n = 0
+    for i in range(digits.len()):
+        d = hex_digit(digits[i])
+        if d < 0:
+            ret err(malformed_chunk)
+        n = n * 16 + d
+    ret ok(n)

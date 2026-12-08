@@ -1,0 +1,126 @@
+// a client's requests, made by a task, to a server of net's sockets that answers each connection
+// with prepared bytes: bodies of each kind, redirects, and malformed responses
+use http
+use net
+use thread
+
+// what the server answers, one connection each, in the order the client connects
+fn answers(port: int) -> list[str]:
+    a = []
+    a.append("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello")
+    a.append("HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n")
+    a.append("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;x=y\r\nabc\r\n0A\r\n0123456789\r\n0\r\nT: 1\r\n\r\n")
+    a.append("HTTP/1.0 200 OK\r\n\r\nuntil the end")
+    a.append("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+    a.append("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\nX-B: 2\r\n\r\n")
+    a.append("HTTP/1.1 301 Moved Permanently\r\nLocation: /r2\r\nContent-Length: 0\r\n\r\n")
+    a.append("HTTP/1.1 302 Found\r\nLocation: r3?q=1\r\n\r\n")
+    a.append("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone")
+    a.append("HTTP/1.1 303 See Other\r\nLocation: http://127.0.0.1:{port}/after\r\nContent-Length: 0\r\n\r\n")
+    a.append("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+    a.append("HTTP/1.1 307 Temporary Redirect\r\nLocation: /kept\r\nContent-Length: 0\r\n\r\n")
+    a.append("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    a.append("HTTP/1.1 302 Found\r\nLocation: /x\r\nContent-Length: 0\r\n\r\n")
+    a.append("HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n")
+    a.append("HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n")
+    a.append("HTP/1.1 200 OK\r\n\r\n")
+    a.append("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
+    a.append("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
+    a.append("HTTP/1.1 200 OK\r\nNoColon\r\n\r\n")
+    a.append("HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/moved\r\nContent-Length: 0\r\n\r\n")
+    a.append("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    ret a
+
+// the request that comes over `s` on one line, with the server's port left out
+fn request_of(s: socket, port: int) -> result[str, str]:
+    lines = []
+    length = 0
+    while true:
+        line = s.read_line()?.unwrap_or("")
+        if line == "":
+            break
+        if line.lower().startswith("content-length: "):
+            length = int(line[16:line.len()])?
+        lines.append(line.replace(":{port}", ":<port>"))
+    body = s.read_exact(length)?
+    ret ok("> " + " | ".join(lines) + " | " + str(body))
+
+fn describe(r: result[http.response, str]) -> str:
+    match r:
+        case ok(resp):
+            ret "{resp.status} {resp.reason} {resp.headers.len()} {resp.body}"
+        case err(e):
+            ret e
+
+fn client(port: int, dead: int) -> list[str]:
+    base = "http://127.0.0.1:{port}"
+    out = []
+    out.append(describe(http.get(base + "/plain?x=1")))
+    out.append(describe(http.post(base + "/post", b"{\"a\":1}", "application/json")))
+    r = http.request.new("PUT", base + "/put")
+    r.set_header("User-Agent", "tester")
+    r.set_header("X-A", "1")
+    r.body = b"xyz"
+    out.append(describe(http.send(r)))
+    out.append(describe(http.get(base + "/close")))
+    out.append(describe(http.send(http.request.new("HEAD", base + "/head"))))
+    out.append(describe(http.get(base + "/informational")))
+    // a redirect to a path, then to a relative one
+    out.append(describe(http.get(base + "/r1")))
+    // 303 turns a POST into a GET without the body
+    out.append(describe(http.post(base + "/form", b"a=1", "application/x-www-form-urlencoded")))
+    // 307 keeps both
+    keep = http.request.new("PUT", base + "/keep")
+    keep.body = b"b"
+    out.append(describe(http.send(keep)))
+    stay = http.request.new("GET", base + "/stay")
+    stay.redirects = 0
+    match http.send(stay):
+        case ok(resp):
+            out.append("{resp.status} {resp.header("location")}")
+        case err(e):
+            out.append(e)
+    looping = http.request.new("GET", base + "/loop")
+    looping.redirects = 1
+    out.append(describe(http.send(looping)))
+    out.append(describe(http.get(base + "/status")))
+    out.append(describe(http.get(base + "/chunks")))
+    out.append(describe(http.get(base + "/short")))
+    out.append(describe(http.get(base + "/header")))
+    // a redirect to another host leaves the credentials behind
+    auth = http.request.new("GET", base + "/auth")
+    auth.set_header("Authorization", "secret")
+    out.append(describe(http.send(auth)))
+    // failures before any connection, and a port nothing listens on
+    out.append(describe(http.get("nope")))
+    out.append(describe(http.get("https://")))
+    injected = http.request.new("GET", base + "/")
+    injected.set_header("X", "a\r\nb")
+    out.append(describe(http.send(injected)))
+    spaced = http.request.new("GET LOST", base + "/")
+    out.append(describe(http.send(spaced)))
+    refused = http.get("http://127.0.0.1:{dead}/")
+    out.append(str(refused.is_err() and refused.unwrap_err().startswith("connection refused")))
+    ret out
+
+fn serve() -> result[int, str]:
+    l = net.listen("127.0.0.1", 0)?
+    port = l.port()
+    closed = net.listen("127.0.0.1", 0)?
+    dead = closed.port()
+    closed.close()
+    task = thread.spawn(|| client(port, dead))
+    for answer in answers(port):
+        s = l.accept()?
+        print(request_of(s, port)?)
+        s.send(answer)?
+        s.close()
+    for line in task.join():
+        print(line)
+    ret ok(0)
+
+match serve():
+    case ok(_):
+        print("done")
+    case err(e):
+        print("failed:", e)

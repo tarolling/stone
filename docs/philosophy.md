@@ -475,7 +475,12 @@ and finds the addresses of a host without the C library's `getaddrinfo`: the `ne
 written in stone, reads `/etc/hosts` and `/etc/resolv.conf`, and asks DNS servers itself, over
 one primitive that sends a UDP packet and waits for its reply, so both backends find the same
 addresses the same way. On macOS that skips the system's own resolver, which also knows names
-from mDNS and per-network DNS settings. Windows from the `gui` module are drawn the same way: the module,
+from mDNS and per-network DNS settings. Encrypted connections follow the same rule: the `tls`
+module speaks TLS 1.3 in stone, with its hashes, ciphers, elliptic curves, RSA, and certificate
+checks written in stone too, so no OpenSSL or system TLS library is loaded; only the trusted
+roots come from the system, read from its bundle files, or on Windows from the `ROOT` store
+through `crypt32.dll`. The `http` module, also in stone, speaks HTTP/1.1 over those sockets and
+streams, as a client and as a server that answers one request at a time. Windows from the `gui` module are drawn the same way: the module,
 written in stone, speaks the Wayland or X11 protocol to the display server over a Unix socket,
 with no libwayland, Xlib, or xkbcommon (it reads the compositor's keymap itself, with a table
 of keysyms generated from X11's), so a built program that opens windows is still a static

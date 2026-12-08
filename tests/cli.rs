@@ -838,6 +838,7 @@ fn fake_ptxas(dir: &Path, name: &str) -> (PathBuf, Vec<u8>) {
 
 /// Runs `command`, again while it fails because another test's fork holds a script it runs open
 /// for writing.
+#[cfg(target_os = "linux")]
 fn output_retrying(command: &mut Command) -> Output {
     let mut output = command.output().unwrap();
     for _ in 0..20 {

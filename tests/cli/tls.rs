@@ -320,6 +320,12 @@ fn tls_streams_follow_the_servers_key_updates() {
         eprintln!("skipping: OpenSSL 3's openssl is not on PATH");
         return;
     }
+    // with standard input a pipe, s_server on Windows reads it before each read of the
+    // connection, so it would wait on its input instead of reading the client's lines
+    if cfg!(windows) {
+        eprintln!("skipping: openssl s_server waits on piped input on Windows");
+        return;
+    }
     let source = "use tls\n\
                   s = tls.connect(\"localhost\", int(args()[0]).unwrap()).unwrap()\n\
                   s.set_timeout(60.0)\n\

@@ -24,7 +24,7 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
   and `http.send` for any request, following redirects and reading bodies of a known length, in
   chunks, or to the end of the connection. `http.listen` and `http.serve` answer requests one at
   a time, and `http.parse_url`, `http.quote`, `http.unquote`, `http.encode_query`, and
-  `http.parse_query` handle URLs.
+  `http.parse_query` handle URLs. See the new guide, "HTTP and HTTPS".
 
 ### Changed
 

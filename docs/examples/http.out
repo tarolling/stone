@@ -1,0 +1,10 @@
+GET /hello
+GET /hello?name=ada%20lovelace
+GET /missing
+POST /sum
+POST /sum
+200 hello, world
+200 hello, ada lovelace
+404 not found
+200 some('application/json') {"total":10}
+400 none expected a JSON list of integers

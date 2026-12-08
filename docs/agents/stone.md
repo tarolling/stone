@@ -626,11 +626,12 @@ Builtin modules, imported with `use math` (or `use math.sqrt`):
 - `random`: `seed`, `random`, `randint(low, high)`, `choice(xs)`
 - `time`: `now`, `clock`, `sleep(seconds)`
 - `os`: `env(name)` (option), `has_env`, `platform`, `arch`, `hostname`, `cpu_count`, `pid`,
-  `cwd`, `exit(code)`, `run(cmd, args)`, which runs a program (no shell; a `cmd` without `/` is
-  looked up in `PATH`, and stdin is empty) and returns a `result[output, str]`: `ok` of the
-  prelude struct `output` with `status: int` (minus the signal's number if one stopped it),
-  `stdout: str`, and `stderr: str`, even for a nonzero status, or `err` of a message if the
-  program cannot start, such as `no such file or directory: 'gti'`
+  `cwd`, `exit(code)`, `random_bytes(n)` (secure random `bytes` from the system, for keys and
+  tokens), `run(cmd, args)`, which runs a program (no shell; a `cmd` without `/` is looked up in
+  `PATH`, and stdin is empty) and returns a `result[output, str]`: `ok` of the prelude struct
+  `output` with `status: int` (minus the signal's number if one stopped it), `stdout: str`, and
+  `stderr: str`, even for a nonzero status, or `err` of a message if the program cannot start,
+  such as `no such file or directory: 'gti'`
 - `fs`: `read(path)`, `read_lines(path)`, `write(path, text)`, `append(path, text)`,
   `list_dir(path)` (sorted names), `exists(path)` (bool), `remove(path)`, `make_dir(path)`,
   `read_bytes(path)`, `write_bytes(path, data)`, `append_bytes(path, data)`;

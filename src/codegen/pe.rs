@@ -1,7 +1,8 @@
 //! The built-in PE linker, which turns an assembled x86-64 [`Object`] into a Windows executable.
 //!
 //! Windows has no stable system call interface, so a Windows program calls the system through
-//! `kernel32.dll`, and `bcrypt.dll` for random numbers, the DLLs that every Windows has, plus
+//! `kernel32.dll`, `bcrypt.dll` for random numbers, and `crypt32.dll` for trusted roots, the
+//! DLLs that every Windows has, plus
 //! `user32.dll`, `gdi32.dll`, and `dwmapi.dll` for a program that opens a `gui` window. The
 //! executable is a PE32+ console program, or with [`Subsystem::Gui`] one with windows and no
 //! console, that imports the functions in [`IMPORTS`] it calls. Each call
@@ -46,7 +47,7 @@ pub const STACK_SIZE: u64 = 8 << 20;
 
 /// The functions a program may call, each through `call` with its name, such as
 /// `call WriteFile`, by the DLL that has them. Any other undefined symbol is an error.
-pub const IMPORTS: [(&str, &[&str]); 7] = [
+pub const IMPORTS: [(&str, &[&str]); 8] = [
     (
         "KERNEL32.dll",
         &[
@@ -104,6 +105,15 @@ pub const IMPORTS: [(&str, &[&str]); 7] = [
         ],
     ),
     ("bcrypt.dll", &["BCryptGenRandom"]),
+    // the system's trusted roots, for TLS
+    (
+        "crypt32.dll",
+        &[
+            "CertCloseStore",
+            "CertEnumCertificatesInStore",
+            "CertOpenSystemStoreW",
+        ],
+    ),
     // waiting on a word, for the thread module's tasks, which Windows 8 and later have
     (
         "api-ms-win-core-synch-l1-2-0.dll",

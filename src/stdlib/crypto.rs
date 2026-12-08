@@ -9,12 +9,13 @@
 //! under the interpreter and compiled.
 
 /// The modules, by name with their source.
-pub const INTERNAL_SOURCES: [(&str, &str); 5] = [
+pub const INTERNAL_SOURCES: [(&str, &str); 6] = [
     ("crypto_hash", include_str!("crypto_hash.stn")),
     ("crypto_aead", include_str!("crypto_aead.stn")),
     ("crypto_bignum", include_str!("crypto_bignum.stn")),
     ("crypto_ec", include_str!("crypto_ec.stn")),
     ("crypto_rsa", include_str!("crypto_rsa.stn")),
+    ("tls_x509", include_str!("tls_x509.stn")),
 ];
 
 #[cfg(test)]
@@ -166,5 +167,68 @@ mod tests {
     #[test]
     fn rsa_signatures_match_their_vectors() {
         vectors_hold("rsa");
+    }
+
+    #[test]
+    fn certificates_chains_and_host_names_check_as_python_says() {
+        vectors_hold("x509");
+    }
+
+    /// Whether Windows programs run here: on Windows, or under WSL, whose interop runs them.
+    fn runs_windows_programs() -> bool {
+        cfg!(windows)
+            || std::fs::read_dir("/proc/sys/fs/binfmt_misc").is_ok_and(|entries| {
+                entries.flatten().any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("WSLInterop")
+                })
+            })
+    }
+
+    #[test]
+    fn windows_programs_find_their_roots_in_the_system_store() {
+        // the store's roots are read natively, so the build checks the routine assembles and
+        // links on any machine, and runs where Windows programs can
+        let source = "use tls_x509\n\
+                      roots = tls_x509.system_roots().unwrap()\n\
+                      parsed = 0\n\
+                      for der in roots.roots:\n    \
+                          if tls_x509.parse(der).is_ok():\n        \
+                              parsed += 1\n\
+                      print(roots.roots.len() > 10 and parsed > 10)\n";
+        let linked = crate::project::link_internal(
+            Path::new("main.stn"),
+            source,
+            &MapSources::default(),
+            &[],
+        );
+        let (sources, checked) = crate::driver::check_linked(linked, &MapSources::default());
+        let checked = checked.unwrap_or_else(|_| panic!("the roots program does not check"));
+        let dir = std::env::temp_dir().join(format!("stone-crypto-{}-roots", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("roots.exe");
+        crate::driver::compile_module(
+            &checked,
+            &sources,
+            &exe,
+            crate::codegen::Target::X64_WINDOWS,
+            crate::codegen::pe::Subsystem::Console,
+            &crate::driver::Gpu::default(),
+            false,
+        )
+        .unwrap();
+        if runs_windows_programs() {
+            let output = std::process::Command::new(&exe)
+                .env_remove("SSL_CERT_FILE")
+                .env_remove("SSL_CERT_DIR")
+                .env("STONE_LEAK_CHECK", "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "true");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

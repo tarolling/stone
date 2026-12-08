@@ -29,13 +29,17 @@ pub const MODULE: &str = "net";
 /// The module's stone source, which `use net` links with the program.
 pub const SOURCE: &str = include_str!("net.stn");
 
+/// The internal module that reads addresses written as text, which `net.stn` and `tls_x509.stn`
+/// share, by name with its source.
+pub const ADDRESS_MODULE: (&str, &str) = ("net_address", include_str!("net_address.stn"));
+
 /// The name of the internal module through which `net.stn` reaches the system.
 pub const SYS_MODULE: &str = "net_sys";
 
 /// What the internal module is for.
 pub const SYS_MODULE_DOC: &str = "The system calls behind the builtin `net` module.";
 
-pub static SYS_DOCS: [BuiltinDoc; 7] = [
+pub static SYS_DOCS: [BuiltinDoc; 8] = [
     BuiltinDoc {
         name: "net_sys.connect",
         signature: "net_sys.connect(address: list[int], port: int, name: str) -> \
@@ -79,6 +83,13 @@ pub static SYS_DOCS: [BuiltinDoc; 7] = [
         description: "Returns the addresses the system's resolver gives `name`, each its \
                       length, 4 or 16, then its bytes, and none for a host it does not know. \
                       Errors quote `host`. Only Windows asks.",
+    },
+    BuiltinDoc {
+        name: "net_sys.windows_roots",
+        signature: "net_sys.windows_roots() -> bytes",
+        description: "Returns the certificates of Windows' `ROOT` store, each its length as 4 \
+                      little-endian bytes and then its DER, and nothing on other systems or if \
+                      the store does not open. Only Windows asks.",
     },
 ];
 
@@ -203,6 +214,67 @@ pub fn lookup(name: &str, host: &str) -> Result<Vec<u8>, String> {
                 _ => Ok(vec![]),
             }
         }
+    }
+}
+
+/// Returns the certificates of Windows' `ROOT` store for `net_sys.windows_roots`, each its
+/// length as 4 little-endian bytes and then its DER, as compiled code's
+/// `stone.net_windows_roots` writes them; nothing on other systems or if the store does not open.
+pub fn windows_roots() -> Vec<u8> {
+    #[cfg(windows)]
+    {
+        roots::windows_roots()
+    }
+    #[cfg(not(windows))]
+    {
+        vec![]
+    }
+}
+
+#[cfg(windows)]
+mod roots {
+    use std::ffi::c_void;
+
+    /// The start of Windows' `CERT_CONTEXT`, as far as the certificate's bytes.
+    #[repr(C)]
+    struct CertContext {
+        _encoding: u32,
+        encoded: *const u8,
+        size: u32,
+    }
+
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CertOpenSystemStoreW(provider: usize, name: *const u16) -> *mut c_void;
+        fn CertEnumCertificatesInStore(
+            store: *mut c_void,
+            previous: *const CertContext,
+        ) -> *const CertContext;
+        fn CertCloseStore(store: *mut c_void, flags: u32) -> i32;
+    }
+
+    /// See [`super::windows_roots`].
+    pub fn windows_roots() -> Vec<u8> {
+        let name: Vec<u16> = "ROOT".encode_utf16().chain([0]).collect();
+        let mut out = vec![];
+        // SAFETY: the store is opened, walked with each context passed back so Windows frees
+        // it, and closed; each context's bytes are read while Windows holds them
+        unsafe {
+            let store = CertOpenSystemStoreW(0, name.as_ptr());
+            if store.is_null() {
+                return out;
+            }
+            let mut context = CertEnumCertificatesInStore(store, std::ptr::null());
+            while !context.is_null() {
+                let size = (*context).size as usize;
+                let der = std::slice::from_raw_parts((*context).encoded, size);
+                out.extend((size as u32).to_le_bytes());
+                out.extend(der);
+                context = CertEnumCertificatesInStore(store, context);
+            }
+            CertCloseStore(store, 0);
+        }
+        out
     }
 }
 

@@ -111,7 +111,7 @@ fn call(r#gen: &mut dyn AssemblyGenerator) {
 /// Returns `text` in UTF-16 with a 0 after it, as little-endian quads, padded with zeros.
 ///
 /// For example, `wide_quads("ab")` is `[0x0000_0000_0062_0061]`.
-fn wide_quads(text: &str) -> Vec<u64> {
+pub(super) fn wide_quads(text: &str) -> Vec<u64> {
     let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
     units
         .chunks(4)

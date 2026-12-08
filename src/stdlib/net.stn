@@ -13,6 +13,7 @@
 
 use fs
 use os
+use net_address
 use net_sys
 
 // The most addresses `nameserver` lines may list, as in the C library.
@@ -128,7 +129,7 @@ fn check_port(port: int, name: str) -> result[int, str]:
 
 // Returns the addresses of `host`, never none.
 fn addresses(host: str) -> result[list[list[int]], str]:
-    literal = parse_address(host)
+    literal = net_address.parse_address(host)
     if literal.is_some():
         ret ok([literal.unwrap()])
     name = host.lower()
@@ -196,7 +197,7 @@ fn hosts_lookup(name: str) -> list[list[int]]:
         fields = before_comment(line, "#").split()
         if fields.len() < 2:
             cont
-        address = parse_address(fields[0])
+        address = net_address.parse_address(fields[0])
         if address.is_none():
             cont
         for alias in fields[1:]:
@@ -229,90 +230,6 @@ fn ipv4_first(found: list[list[int]]) -> list[list[int]]:
 ////////////////////////////////////////////////////////////////
 // addresses as text
 ////////////////////////////////////////////////////////////////
-
-// Returns the address `text` writes, such as `127.0.0.1` or `::1`, or none if it writes none.
-fn parse_address(text: str) -> option[list[int]]:
-    if ":" in text:
-        ret parse_ipv6(text)
-    ret parse_ipv4(text)
-
-// Returns the IPv4 address `text` writes as four decimal numbers from 0 to 255, without
-// leading zeros, as `inet_pton` reads them.
-fn parse_ipv4(text: str) -> option[list[int]]:
-    parts = text.split(".")
-    if parts.len() != 4:
-        ret none
-    address = []
-    for part in parts:
-        address.append(decimal_byte(part)?)
-    ret some(address)
-
-// Returns the number from 0 to 255 that `part` writes in decimal without leading zeros.
-fn decimal_byte(part: str) -> option[int]:
-    if part.len() == 0 or part.len() > 3 or (part.len() > 1 and part.startswith("0")):
-        ret none
-    n = 0
-    for c in part:
-        n = n * 10 + "0123456789".find(c)?
-    if n > 255:
-        ret none
-    ret some(n)
-
-// Returns the IPv6 address `text` writes: eight groups of up to four hex digits separated by
-// colons, with `::` standing for one or more groups of zeros, and possibly an IPv4 address as
-// the last two groups, as in `::ffff:1.2.3.4`.
-fn parse_ipv6(text: str) -> option[list[int]]:
-    halves = text.split("::")
-    if halves.len() > 2:
-        ret none
-    groups = hex_groups(halves[0], halves.len() == 1)?
-    if halves.len() == 2:
-        tail = hex_groups(halves[1], true)?
-        if groups.len() + tail.len() > 7:
-            ret none
-        for i in range(8 - groups.len() - tail.len()):
-            groups.append(0)
-        groups.extend(tail)
-    if groups.len() != 8:
-        ret none
-    address = []
-    for group in groups:
-        address.append(group / 256)
-        address.append(group % 256)
-    ret some(address)
-
-// Returns the 16-bit groups `part` writes between colons, where the last may be an IPv4 address
-// if `last` says `part` ends the address.
-fn hex_groups(part: str, last: bool) -> option[list[int]]:
-    groups = []
-    if part.len() == 0:
-        ret some(groups)
-    pieces = part.split(":")
-    for i in range(pieces.len()):
-        piece = pieces[i]
-        if last and i == pieces.len() - 1 and "." in piece:
-            v4 = parse_ipv4(piece)?
-            groups.append(v4[0] * 256 + v4[1])
-            groups.append(v4[2] * 256 + v4[3])
-        else:
-            groups.append(hex_group(piece)?)
-    ret some(groups)
-
-// Returns the number one to four hex digits write.
-fn hex_group(piece: str) -> option[int]:
-    if piece.len() == 0 or piece.len() > 4:
-        ret none
-    n = 0
-    for c in piece:
-        n = n * 16 + hex_digit(c)?
-    ret some(n)
-
-// Returns the value of the hex digit `c`, small or capital.
-fn hex_digit(c: str) -> option[int]:
-    i = "0123456789abcdefABCDEF".find(c)?
-    if i >= 16:
-        ret some(i - 6)
-    ret some(i)
 
 // Returns `address` as text: IPv4 as four decimal numbers, and IPv6 as RFC 5952 writes it, in
 // small hex digits without leading zeros, with the longest run of two or more zero groups (the
@@ -428,14 +345,14 @@ fn parse_server(text: str) -> option[tuple[list[int], int]]:
         port = int(text[close + 2:]).ok()?
         if port < 1 or port > 65535:
             ret none
-        ret some((parse_ipv6(text[1:close])?, port))
+        ret some((net_address.parse_ipv6(text[1:close])?, port))
     parts = text.split(":")
     if parts.len() == 2:
         port = int(parts[1]).ok()?
         if port < 1 or port > 65535:
             ret none
-        ret some((parse_ipv4(parts[0])?, port))
-    ret some((parse_address(text)?, dns_port))
+        ret some((net_address.parse_ipv4(parts[0])?, port))
+    ret some((net_address.parse_address(text)?, dns_port))
 
 // Asks the DNS servers for the addresses of `name` (as `host` was written), trying it in each
 // search domain as the C library's `res_search` does: as it is first if it has at least `ndots`

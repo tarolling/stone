@@ -1,0 +1,226 @@
+// The vectors of `tls_x509`, written by a script with Python's `cryptography`: a test PKI and
+// real roots parsed, chains checked against roots at a fixed time, host names matched, and
+// roots read from a file as `SSL_CERT_FILE` names it.
+use crypto_hash
+use tls_x509
+
+fn kind(key: tls_x509.public_key) -> str:
+    match key:
+        case tls_x509.public_key.rsa(n, e):
+            ret "rsa {n.len() * 8} {crypto_hash.hex(e)}"
+        case tls_x509.public_key.p256(_):
+            ret "p256"
+        case tls_x509.public_key.p384(_):
+            ret "p384"
+        case tls_x509.public_key.unsupported:
+            ret "unsupported"
+
+fn describe(label: str, der: bytes):
+    match tls_x509.parse(der):
+        case ok(c):
+            print("{label}: {kind(c.key)} ca={c.is_ca} path={c.path_length} usage={c.key_usage} server={c.server_auth} from={c.not_before} to={c.not_after} dns={c.dns_names} ips={c.ip_addresses.len()} subject={c.subject.len()}")
+        case err(e):
+            print("{label}: {e}")
+
+fn self_signed(label: str, der: bytes):
+    c = tls_x509.parse(der).unwrap()
+    print("{label} signs itself: {tls_x509.verify_signature(c.key, c.signed_with, c.signed, c.signature)}")
+
+fn check(label: str, chain: list[bytes], roots: tls_x509.store, host: str, now: int):
+    match tls_x509.verify_chain(chain, roots, host, now):
+        case ok(_):
+            print("{label}: ok")
+        case err(e):
+            print("{label}: {e}")
+
+fn one(text: str) -> bytes:
+    ret tls_x509.decode_pem(text)[0]
+
+fn root_ec() -> bytes:
+    ret one("-----BEGIN CERTIFICATE-----\nMIIBQDCB56ADAgECAgID6TAKBggqhkjOPQQDAjAXMRUwEwYDVQQDDAxUZXN0IFJv\nb3QgRUMwHhcNMjUwMTAxMDAwMDAwWhcNMzUwMTAxMDAwMDAwWjAXMRUwEwYDVQQD\nDAxUZXN0IFJvb3QgRUMwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARh2qsKPA4v\npmGPc6sNOIPvaGnic94geGeRPdn1NrRBsOiSjden7Gy3yCcPD2jhM0NFRJivGYI4\n2UCBYYR/oFH+oyMwITAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAK\nBggqhkjOPQQDAgNIADBFAiEA6mWIeiff5lBuaByVMDkV/PtCG3uCQjtxrZ0vcrN0\nz5ECIC1gf5t3lrhV82kv0ZrA7np+O6tf5xCobVw2VFzK8HVS\n-----END CERTIFICATE-----\n")
+
+fn root_rsa() -> bytes:
+    ret one("-----BEGIN CERTIFICATE-----\nMIICzzCCAbegAwIBAgICA+owDQYJKoZIhvcNAQEMBQAwGDEWMBQGA1UEAwwNVGVz\ndCBSb290IFJTQTAeFw0yNTAxMDEwMDAwMDBaFw0zNTAxMDEwMDAwMDBaMBgxFjAU\nBgNVBAMMDVRlc3QgUm9vdCBSU0EwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEK\nAoIBAQCm8SAJ1Ca0Tv/SpkxsL/Vc1+C0P/c63GcE9Fp8ubjGZUq1Z72WcRbHKn1l\n5RBrgGKo6bXNib+HLXz1ow92yTieiRUa0/EvzS3SH8CdPuXsmjqFAM2HODGzfn/H\nw0MEG1hXYjyVuVErGuO28Si8wAEaQYiZse2zpHvl3DN4Y4KhEnQcuBTDeeMOsVjL\nQtKgSqSHGJl5kO7vZeIRQFvZvQATcIhXirzYozu4r96UddqKD4stfBTS/Gba1fuJ\nVCA7aTYea3a0JLXZI2YxF/T1h55Ue6oqQf/YFqXpqflUlC4OWbHSBgf45J22rVX8\ny7T0796HIopc5tkBMN23oNqTnzw3AgMBAAGjIzAhMA8GA1UdEwEB/wQFMAMBAf8w\nDgYDVR0PAQH/BAQDAgGGMA0GCSqGSIb3DQEBDAUAA4IBAQCMW4YqeYxXk8N5BtJ2\nr0VgLjxfjb5xNVXOJMjrbcJS9B64hgfgs0j8gGtOQf+f+ZFQS42M2R7zT/OlwPay\n6KQVHZnrY16afeJGJBlO1LrFxFCsPFab4ua8clUTsW+aADh50sN+CPy8dj3OiXyt\nY8CrPBgKEe0xt4UKEdLDvbGhuKa7yPP9bckWflCTbLyV7Br5ppniOd8vlMC6+lD9\n1XKgbHJ8j1tomuNyP0leYSLxAdHXaSk8YJ8ylCgk7xCIV0cof/OTucqqNlxmcmSs\nL38wHBjLMlec/MlvjvY+rjXvXwUIKqqF6Vvxb/e/EgcO6qLTpoiQv4TxLZhmqayi\nRVaQ\n-----END CERTIFICATE-----\n")
+
+fn inter() -> bytes:
+    ret one("-----BEGIN CERTIFICATE-----\nMIICGDCCAb6gAwIBAgICA+swCgYIKoZIzj0EAwMwFzEVMBMGA1UEAwwMVGVzdCBS\nb290IEVDMB4XDTI1MDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFowIDEeMBwGA1UE\nAwwVVGVzdCBJbnRlcm1lZGlhdGUgUlNBMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\nMIIBCgKCAQEA9cNiJIdjZOcuyeA4MEyiJhyOB/khip9p4Eg5bSQEbfyK/FdOCteR\nIxE30fzRgEO0Iyu6ytQJl4vIuBMURm/Y7sPnyXChPy+ICkcrBWIRXaAiJPu/Tbyp\nLOSg+uIUAeQjjuW73ARnj5vLrWcU9GBcY59dPaMYeZt8v8iCWYHCRJbLlTTPX91H\nlz2ghP45xbVs9WAp2C6pJ+9bgUHWzCkZpEzpxIUIr34lXWtxiA308yrBuAp8SG92\nnVlUwW1wCl8L8gHe/tWMfV9kIyDVPIsgt0CU6YKDKP2snKGGMY5yzDJbwWEoE1wD\nwRTdFgdpKaXb3IErwbM6jpZ+L+TDjZs4cwIDAQABoyYwJDASBgNVHRMBAf8ECDAG\nAQH/AgEAMA4GA1UdDwEB/wQEAwIBhjAKBggqhkjOPQQDAwNIADBFAiBlc0wbU7e3\nzF+l0Z2ChxKWE6M1QO8IKdwLlfcrKbLfwQIhAIC4a31q1KLDeXBOQ6KUgvUyyT3w\n22p0EGTw7kcZt8gY\n-----END CERTIFICATE-----\n")
+
+fn leaf_ec() -> bytes:
+    ret one("-----BEGIN CERTIFICATE-----\nMIIC0DCCAYSgAwIBAgICA+wwQQYJKoZIhvcNAQEKMDSgDzANBglghkgBZQMEAgEF\nAKEcMBoGCSqGSIb3DQEBCDANBglghkgBZQMEAgEFAKIDAgEgMCAxHjAcBgNVBAMM\nFVRlc3QgSW50ZXJtZWRpYXRlIFJTQTAeFw0yNTAxMDEwMDAwMDBaFw0zNTAxMDEw\nMDAwMDBaMBYxFDASBgNVBAMMC2V4YW1wbGUuY29tMHYwEAYHKoZIzj0CAQYFK4EE\nACIDYgAE9wOIERfnMEp4jj20iC+dZND8kspx9E8Fz+02aZRMtaVbk/oBVSw1vefV\nm9+ed9oE6NfwvsIT6UXSQmiKeHfAefO2xKnuLWW95FKafnU8wqreHVQjIUWV8giu\nKCivpiifo2QwYjAMBgNVHRMBAf8EAjAAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMD0G\nA1UdEQQ2MDSCC2V4YW1wbGUuY29tgg0qLmV4YW1wbGUuY29thwR/AAABhxAAAAAA\nAAAAAAAAAAAAAAABMEEGCSqGSIb3DQEBCjA0oA8wDQYJYIZIAWUDBAIBBQChHDAa\nBgkqhkiG9w0BAQgwDQYJYIZIAWUDBAIBBQCiAwIBIAOCAQEAcIYRz0WGuzHFV1Vu\nb/VUXaztKGFaJ0SAtubei0qMYMcaITu8hLtqdRvaBGunlroBwZ101rrXvqVJt9Ot\nb4nsQl4SiLZgRjasVT10nAJobFg1yIoB5vLeJD/Q86pKqmMeUZGTgx1eBTE2BSPK\naVtXrgUQ3ed7CWJlPHqdcrIvz63Kjdu98j6EHWibxqL6CmYHUOmGUqsYnhVPM3OM\nN7oAJoglPpc4vL+PVSLNlntlRFo5vOiLR+wWpQoLYY9nTRq+mA22CqPSRknDu4XS\n/UAPWDAhbqpgn64Y8ZQheMBx9b5FHb0ScqdMKC8sJnoMc7IWLqwb0pxI/SUCt7N7\nA49qVQ==\n-----END CERTIFICATE-----\n")
+
+fn leaf_pkcs() -> bytes:
+    ret one("-----BEGIN CERTIFICATE-----\nMIICCjCB86ADAgECAgID7TANBgkqhkiG9w0BAQsFADAgMR4wHAYDVQQDDBVUZXN0\nIEludGVybWVkaWF0ZSBSU0EwHhcNMjUwMTAxMDAwMDAwWhcNMzUwMTAxMDAwMDAw\nWjAUMRIwEAYDVQQDDAlwa2NzLnRlc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAASKVfxJr0AS2dGDKV247YBAmCYZQvW5/Uc6qTEiaB474pOE9v95+TUlPe5bF18M\nN/qp9ac4teqPAw+Dbv68veXYoyYwJDAMBgNVHRMBAf8EAjAAMBQGA1UdEQQNMAuC\nCXBrY3MudGVzdDANBgkqhkiG9w0BAQsFAAOCAQEAk8l/AWp/68rBsr3LfnbofaMH\n5sJAtG03KWRGFUsRptJoUdAtBBTXCcx4wPHPOA3pD4m1Vr9Sk3ywOIYytPFQicMA\nEnmVrKmfe7HdHV1eVhb+sqhqL17LPytZirXt5SsjLK9Msx/wGFKmXJjUCZbvpzdt\nnQ7/bacTNVqt/Xtcu6hNENcy29Mm+kGLA3cn5+G15wUL/XoOmsILcshJ5Fxf1fPI\n/B6FBNSrK66R54bLx3K3oBtvWeB/86VfPjcHr1DczRUVoCtoRe9bvNKo3GLyiPE8\nYYGYVXbc8/Z6eSqluoBzsp7vXZBmbvRPOo5dqro/STr4v+HWncer2CHcLgJpGQ==\n-----END CERTIFICATE-----\n")
+
+fn leaf_direct() -> bytes:
+    ret one("-----BEGIN CERTIFICATE-----\nMIIBZDCCAQqgAwIBAgICA+4wCgYIKoZIzj0EAwIwFzEVMBMGA1UEAwwMVGVzdCBS\nb290IEVDMB4XDTI1MDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFowFjEUMBIGA1UE\nAwwLZGlyZWN0LnRlc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATQ12Rq9pUt\n/zkAWnqrYn2J7DocdvzMi5ysn2AN72rOgfLvs/ar/F/tRADom7eVwHnHPFohsvJq\nFmHCF7pzFudEo0cwRTAMBgNVHRMBAf8EAjAAMB0GA1UdJQQWMBQGCCsGAQUFBwMC\nBggrBgEFBQcDATAWBgNVHREEDzANggtkaXJlY3QudGVzdDAKBggqhkjOPQQDAgNI\nADBFAiEAhJdsKEOxJuyyGGjVRERVH+4mzukhsl4bPOY1ta6xN4ACIEtkxJ4utYgg\n1Trxk1I9veimr6n6ncyr7OTvM2bAV2Lo\n-----END CERTIFICATE-----\n")
+
+fn leaf_expired() -> bytes:
+    ret one("-----BEGIN CERTIFICATE-----\nMIIBRzCB7aADAgECAgID7zAKBggqhkjOPQQDAjAXMRUwEwYDVQQDDAxUZXN0IFJv\nb3QgRUMwHhcNMjQwMTAxMDAwMDAwWhcNMjUwMTAxMDAwMDAwWjAXMRUwEwYDVQQD\nDAxleHBpcmVkLnRlc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATNbTr96MkT\ngntPW1kMLar8zE2EU8a9ww0lA9mjiRlvyyH5bdDGvDR3IUqRRLftf0VEbPwTUvni\nmvLsiMqH1IbLoykwJzAMBgNVHRMBAf8EAjAAMBcGA1UdEQQQMA6CDGV4cGlyZWQu\ndGVzdDAKBggqhkjOPQQDAgNJADBGAiEAu7tYbejZumulOAXJmBpEYIVQpz0/tWO9\n8sE0KRNAXXkCIQDtmd/AuPkIO6Zks0DNWUEDsjexlOP55CS0hfwN9Mm51Q==\n-----END CERTIFICATE-----\n")
+
+fn noca() -> bytes:
+    ret one("-----BEGIN CERTIFICATE-----\nMIIBKTCB0KADAgECAgID8DAKBggqhkjOPQQDAjAXMRUwEwYDVQQDDAxUZXN0IFJv\nb3QgRUMwHhcNMjUwMTAxMDAwMDAwWhcNMzUwMTAxMDAwMDAwWjATMREwDwYDVQQD\nDAhOb3QgYSBDQTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABB9xJxV3AdPZbqJt\nVZdwWZIMlYlyCERse5BKdUzQFc9e22S8sTjudDNUzqeNDHzqmLNTDM42v1WHU+zT\nNOa7wBejEDAOMAwGA1UdEwEB/wQCMAAwCgYIKoZIzj0EAwIDSAAwRQIhANBrtVRL\nGkjjk+gNlaOAk7guwbZDl1EuLAwkBjBamaXhAiAdz/3C3cmMWT9he4reFkjVa9u4\nmUiFuiOLYpyISMVxMA==\n-----END CERTIFICATE-----\n")
+
+fn leaf_noca() -> bytes:
+    ret one("-----BEGIN CERTIFICATE-----\nMIIBPTCB46ADAgECAgID8TAKBggqhkjOPQQDAjATMREwDwYDVQQDDAhOb3QgYSBD\nQTAeFw0yNTAxMDEwMDAwMDBaFw0zNTAxMDEwMDAwMDBaMBQxEjAQBgNVBAMMCW5v\nY2EudGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABA/byGpiyKYN+L7KycnW\nrNpP0nOfjrJZg9zaX+eiz4AkQ37qXAmSNPQK/ceC1pNXmfBjHDGRc4AZf3c75AlH\nFv6jJjAkMAwGA1UdEwEB/wQCMAAwFAYDVR0RBA0wC4IJbm9jYS50ZXN0MAoGCCqG\nSM49BAMCA0kAMEYCIQCktGNP+JOfju+WRz7Qdd57DCXNhmtRXW7d6pbFMiR4lAIh\nAPraSnFK47Jd+ogeYYD1C4IMyd6gvDeTqIOTE2pWlOLZ\n-----END CERTIFICATE-----\n")
+
+fn sub() -> bytes:
+    ret one("-----BEGIN CERTIFICATE-----\nMIICDjCB96ADAgECAgID8jANBgkqhkiG9w0BAQsFADAgMR4wHAYDVQQDDBVUZXN0\nIEludGVybWVkaWF0ZSBSU0EwHhcNMjUwMTAxMDAwMDAwWhcNMzUwMTAxMDAwMDAw\nWjAbMRkwFwYDVQQDDBBTdWIgSW50ZXJtZWRpYXRlMFkwEwYHKoZIzj0CAQYIKoZI\nzj0DAQcDQgAEyrZDVkhRMjK+RSgtX5hrqKDkMMFq7i7Qo/uF9f3yi5Uu+7BGKGbm\n8XWlwxfRov+OTHOsKZ7Xy82Sy1ODn8yiOaMjMCEwDwYDVR0TAQH/BAUwAwEB/zAO\nBgNVHQ8BAf8EBAMCAYYwDQYJKoZIhvcNAQELBQADggEBACvV6H0PNnk6PgBjqci5\nx3fsSTF2qEo79ZMTmiAimcUtrST2E6PeIHsJDfL1pk1wKTpkRSTv54UkxAb1Yj+V\nxTr0M7eqVf4BTZFIcjs856nntGhPPetwPGPJLF1XcrDCfGdymULXR4sE9vS5BlZP\nyMYfpA49Y2CK6/sPgq1lP35cC4qBlzIAhciguHgdm/I3YM1VLQ4xBUZABB7eMsEX\nHP4AGc/Znd+sWkOvjJruopDzMiPVsgw140ziM1DV6/lW9QT/WUikaW/JI8WxL0UZ\nw6wYHASVO0h3vRPtdMBiuTzG1qC8/5tAR8gvi4aSt8WXTpEvnhU46Ewwd589fox4\niY4=\n-----END CERTIFICATE-----\n")
+
+fn leaf_deep() -> bytes:
+    ret one("-----BEGIN CERTIFICATE-----\nMIIBQzCB66ADAgECAgID8zAKBggqhkjOPQQDAjAbMRkwFwYDVQQDDBBTdWIgSW50\nZXJtZWRpYXRlMB4XDTI1MDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFowFDESMBAG\nA1UEAwwJZGVlcC50ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEUSEFEjb9\njnUkOaVW6MN22zXU0KQ9JWM3oLT9Aw6rZr63+KbZpVNg8eEPbLiZnnXY8sbhQii0\nKkJqAs2oe3xwM6MmMCQwDAYDVR0TAQH/BAIwADAUBgNVHREEDTALgglkZWVwLnRl\nc3QwCgYIKoZIzj0EAwIDRwAwRAIgWzWC4gm0gA6cenB8+3HyMd0PVZHS43yVZXAw\nDQOLqBMCIBq16fLBgSW9PSFfSXYvZPskKARn6BRjrZLIEivRk6IE\n-----END CERTIFICATE-----\n")
+
+fn leaf_client() -> bytes:
+    ret one("-----BEGIN CERTIFICATE-----\nMIIBWjCCAQCgAwIBAgICA/QwCgYIKoZIzj0EAwIwFzEVMBMGA1UEAwwMVGVzdCBS\nb290IEVDMB4XDTI1MDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFowFjEUMBIGA1UE\nAwwLY2xpZW50LnRlc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAS2otIODAeb\nrhGwc3+EnRZRG39fXF02dwS5bBRRJ8qp0yvgbGGlb/iwXufUvlnA0ddr+ezugNs5\n6b2LLMCwkJbtoz0wOzAMBgNVHRMBAf8EAjAAMBMGA1UdJQQMMAoGCCsGAQUFBwMC\nMBYGA1UdEQQPMA2CC2NsaWVudC50ZXN0MAoGCCqGSM49BAMCA0gAMEUCIG8+GFqy\n1L+Rpaj4pv4D86M2Sb2pzcOUuhZVhNos8MDFAiEAtFvZSN4WoDedqk8fsMXS8ZLS\nP0BfkIAru4ZYwrkT+T0=\n-----END CERTIFICATE-----\n")
+
+fn nc() -> bytes:
+    ret one("-----BEGIN CERTIFICATE-----\nMIIBcTCCARegAwIBAgICA/UwCgYIKoZIzj0EAwIwFzEVMBMGA1UEAwwMVGVzdCBS\nb290IEVDMB4XDTI1MDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFowGTEXMBUGA1UE\nAwwOQ29uc3RyYWluZWQgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQsK+x6\nKACSwA4F4kxHswIYjsGihmsuHls4DwtKJpP5Er3SyBfFNk6k16ICyKh4bgp3lgbT\n454f3qh+LqVVLHQjo1EwTzAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIB\nhjAsBgNVHR4BAf8EIjAgoBAwDoIMYWxsb3dlZC50ZXN0oQwwCocICgAAAP8AAAAw\nCgYIKoZIzj0EAwIDSAAwRQIhAIkj0/I88ztPTFCCyTMP9eVDSLyjRbPSxLlRAhTi\na7ZfAiBh5okBX7QejNB444MT3qt1I7E96iGWSG+pEl9tJYMV+w==\n-----END CERTIFICATE-----\n")
+
+fn leaf_nc_in() -> bytes:
+    ret one("-----BEGIN CERTIFICATE-----\nMIIBTDCB86ADAgECAgID9jAKBggqhkjOPQQDAjAZMRcwFQYDVQQDDA5Db25zdHJh\naW5lZCBDQTAeFw0yNTAxMDEwMDAwMDBaFw0zNTAxMDEwMDAwMDBaMBkxFzAVBgNV\nBAMMDmEuYWxsb3dlZC50ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEJXpf\nygeleQW+yKteIv/D748gSi7Fv0m8n8NEg+3I/vBnvesrwVcCq5ZNoZe2UFsAvNu4\npVzXubusFdA1cGjT0KMrMCkwDAYDVR0TAQH/BAIwADAZBgNVHREEEjAQgg5hLmFs\nbG93ZWQudGVzdDAKBggqhkjOPQQDAgNIADBFAiArK2x09X8vzY029dyvyW8FlNK1\nNrEB1XxAhVwc0S46ygIhAJg6vU6KvgHPMLkxRh+1P2ZjQdp5Vw9NiD0P1KMc03k7\n-----END CERTIFICATE-----\n")
+
+fn leaf_nc_out() -> bytes:
+    ret one("-----BEGIN CERTIFICATE-----\nMIIBQTCB6aADAgECAgID9zAKBggqhkjOPQQDAjAZMRcwFQYDVQQDDA5Db25zdHJh\naW5lZCBDQTAeFw0yNTAxMDEwMDAwMDBaFw0zNTAxMDEwMDAwMDBaMBQxEjAQBgNV\nBAMMCWV2aWwudGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABGtbQTid+g0P\n/7llUwIIRpG+SmpI0HX4ROgV+jTlJw79IZaOKXeThaxYqjxOukKn+CImtV1f/WHm\nc4E3ESmEsnCjJjAkMAwGA1UdEwEB/wQCMAAwFAYDVR0RBA0wC4IJZXZpbC50ZXN0\nMAoGCCqGSM49BAMCA0cAMEQCIHX/AL7A0KqsOXS5qsFyg6/EVx7TW6Ob/eDeDRP9\nAgaKAiAYTinjlXmv4+Ah/iJpiMV515L1nzRxwvnUCuP3iKAevQ==\n-----END CERTIFICATE-----\n")
+
+fn leaf_nc_ip() -> bytes:
+    ret one("-----BEGIN CERTIFICATE-----\nMIIBUzCB+6ADAgECAgID+DAKBggqhkjOPQQDAjAZMRcwFQYDVQQDDA5Db25zdHJh\naW5lZCBDQTAeFw0yNTAxMDEwMDAwMDBaFw0zNTAxMDEwMDAwMDBaMBoxGDAWBgNV\nBAMMD2lwLmFsbG93ZWQudGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABPEv\nhh/IxnwmoacbFaZKk0smytajz6nx9MKfh/5ng9cBOmX07TKGrW04V/2O5ao7eF3W\n6VradDHwuWXi682aNCGjMjAwMAwGA1UdEwEB/wQCMAAwIAYDVR0RBBkwF4IPaXAu\nYWxsb3dlZC50ZXN0hwQKAQIDMAoGCCqGSM49BAMCA0cAMEQCIDbKdqPC6fEsKbfR\nZ4a195sS0xJXBpV6LWGmWAG2NiNsAiAvORRzJzFN5KdJze4UF625MASQM1y5M0Ey\nihPPoo7PsQ==\n-----END CERTIFICATE-----\n")
+
+fn ku() -> bytes:
+    ret one("-----BEGIN CERTIFICATE-----\nMIIBQzCB6qADAgECAgID+TAKBggqhkjOPQQDAjAXMRUwEwYDVQQDDAxUZXN0IFJv\nb3QgRUMwHhcNMjUwMTAxMDAwMDAwWhcNMzUwMTAxMDAwMDAwWjAaMRgwFgYDVQQD\nDA9TaWduaW5nIE9ubHkgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQbbHrW\n3HiBHfzEO6Kg4fz32W4GO3612//K8wE1kPfWp7dxyQV9FkFhXQeTK5XmWU2bOVwK\nqZ61j+fg+3YZuef9oyMwITAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIH\ngDAKBggqhkjOPQQDAgNIADBFAiEA2AOUYseXzPRtn48KM7Fpuv8MByZHhvK/+g85\n9xxvf38CIEva3Ri6Z+KSVAFHdn+Ffw24StUeAooBqqSSZ9wHnPk3\n-----END CERTIFICATE-----\n")
+
+fn leaf_ku() -> bytes:
+    ret one("-----BEGIN CERTIFICATE-----\nMIIBPzCB5qADAgECAgID+jAKBggqhkjOPQQDAjAaMRgwFgYDVQQDDA9TaWduaW5n\nIE9ubHkgQ0EwHhcNMjUwMTAxMDAwMDAwWhcNMzUwMTAxMDAwMDAwWjASMRAwDgYD\nVQQDDAdrdS50ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEi/6/wigcuJUB\nrkgcmS1Dcv0uuoW8n6kwH0amuOlvU7Obe0k+l9jCMkjT7u/1Ky8IJKCuTKm2OxB2\nfLIpqrWXDaMkMCIwDAYDVR0TAQH/BAIwADASBgNVHREECzAJggdrdS50ZXN0MAoG\nCCqGSM49BAMCA0gAMEUCIEqM0F24K560ImsDFNkTPuzRhsIhBHrC+ogHwKmlRI0o\nAiEAjhKCKieubnEntwC/teN4TE1MpzUpkeSoL0U7awRW8Yg=\n-----END CERTIFICATE-----\n")
+
+fn leaf_critical() -> bytes:
+    ret one("-----BEGIN CERTIFICATE-----\nMIIBVjCB/aADAgECAgID+zAKBggqhkjOPQQDAjAXMRUwEwYDVQQDDAxUZXN0IFJv\nb3QgRUMwHhcNMjUwMTAxMDAwMDAwWhcNMzUwMTAxMDAwMDAwWjAYMRYwFAYDVQQD\nDA1jcml0aWNhbC50ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAExxlOKQ1n\nrv7opvnrILuMuod8i9QFteq92Ixbu/1l55I7XiIv1FDKgLc53ARHIV4iaYvalIHx\nt6cRanpdVrkND6M4MDYwDAYDVR0TAQH/BAIwADAYBgNVHREEETAPgg1jcml0aWNh\nbC50ZXN0MAwGAyoDBAEB/wQCBQAwCgYIKoZIzj0EAwIDSAAwRQIhAJKjFklmDrUE\nvxiLyWMPyS8NVqgUmxeQcZFVQ5pHTFO1AiBhfMjmlQwwwCxkrUafVNOdKW9BFvUJ\nwwIi3bpOU4xrtw==\n-----END CERTIFICATE-----\n")
+
+fn tampered() -> bytes:
+    ret crypto_hash.unhex("308201643082010aa003020102020203ee300a06082a8648ce3d04030230173115301306035504030c0c5465737420526f6f74204543301e170d3235303130313030303030305a170d3335303130313030303030305a30163114301206035504030c0b6469726563742e746573743059301306072a8648ce3d020106082a8648ce3d03010703420004d0d7646af6952dff39005a7aab627d89ec3a1c76fccc8b9cac9f600def6ace81f2efb3f6abfc5fed4400e89bb795c079c73c5a21b2f26a1661c217ba7316e744a3473045300c0603551d130101ff04023000301d0603551d250416301406082b0601050507030206082b0601050507030130160603551d11040f300d820b6469726563742e74657374300a06082a8648ce3d040302034800304502210084976c2843b126ecb21868d54444551fee26cee921b25e1b3ce635b5aeb1378002204b64c49e2eb58820d53af193523dbde8a6afa9fa9dccabece4ef3367c05762e8")
+
+fn real_isrg_root_x1() -> bytes:
+    ret one("-----BEGIN CERTIFICATE-----\nMIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAw\nTzELMAkGA1UEBhMCVVMxKTAnBgNVBAoTIEludGVybmV0IFNlY3VyaXR5IFJlc2Vh\ncmNoIEdyb3VwMRUwEwYDVQQDEwxJU1JHIFJvb3QgWDEwHhcNMTUwNjA0MTEwNDM4\nWhcNMzUwNjA0MTEwNDM4WjBPMQswCQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJu\nZXQgU2VjdXJpdHkgUmVzZWFyY2ggR3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBY\nMTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAK3oJHP0FDfzm54rVygc\nh77ct984kIxuPOZXoHj3dcKi/vVqbvYATyjb3miGbESTtrFj/RQSa78f0uoxmyF+\n0TM8ukj13Xnfs7j/EvEhmkvBioZxaUpmZmyPfjxwv60pIgbz5MDmgK7iS4+3mX6U\nA5/TR5d8mUgjU+g4rk8Kb4Mu0UlXjIB0ttov0DiNewNwIRt18jA8+o+u3dpjq+sW\nT8KOEUt+zwvo/7V3LvSye0rgTBIlDHCNAymg4VMk7BPZ7hm/ELNKjD+Jo2FR3qyH\nB5T0Y3HsLuJvW5iB4YlcNHlsdu87kGJ55tukmi8mxdAQ4Q7e2RCOFvu396j3x+UC\nB5iPNgiV5+I3lg02dZ77DnKxHZu8A/lJBdiB3QW0KtZB6awBdpUKD9jf1b0SHzUv\nKBds0pjBqAlkd25HN7rOrFleaJ1/ctaJxQZBKT5ZPt0m9STJEadao0xAH0ahmbWn\nOlFuhjuefXKnEgV4We0+UXgVCwOPjdAvBbI+e0ocS3MFEvzG6uBQE3xDk3SzynTn\njh8BCNAw1FtxNrQHusEwMFxIt4I7mKZ9YIqioymCzLq9gwQbooMDQaHWBfEbwrbw\nqHyGO0aoSCqI3Haadr8faqU9GY/rOPNk3sgrDQoo//fb4hVC1CLQJ13hef4Y53CI\nrU7m2Ys6xt0nUW7/vGT1M0NPAgMBAAGjQjBAMA4GA1UdDwEB/wQEAwIBBjAPBgNV\nHRMBAf8EBTADAQH/MB0GA1UdDgQWBBR5tFnme7bl5AFzgAiIyBpY9umbbjANBgkq\nhkiG9w0BAQsFAAOCAgEAVR9YqbyyqFDQDLHYGmkgJykIrGF1XIpu+ILlaS/V9lZL\nubhzEFnTIZd+50xx+7LSYK05qAvqFyFWhfFQDlnrzuBZ6brJFe+GnY+EgPbk6ZGQ\n3BebYhtF8GaV0nxvwuo77x/Py9auJ/GpsMiu/X1+mvoiBOv/2X/qkSsisRcOj/KK\nNFtY2PwByVS5uCbMiogziUwthDyC3+6WVwW6LLv3xLfHTjuCvjHIInNzktHCgKQ5\nORAzI4JMPJ+GslWYHb4phowim57iaztXOoJwTdwJx4nLCgdNbOhdjsnvzqvHu7Ur\nTkXWStAmzOVyyghqpZXjFaH3pO3JLF+l+/+sKAIuvtd7u+Nxe5AW0wdeRlN8NwdC\njNPElpzVmbUq4JUagEiuTDkHzsxHpFKVK7q4+63SM1N95R1NbdWhscdCb+ZAJzVc\noyi3B43njTOQ5yOf+1CceWxG1bQVs5ZufpsMljq4Ui0/1lvh+wjChP4kqKOJ2qxq\n4RgqsahDYVvTH9w7jXbyLeiNdd8XM2w9U/t7y0Ff/9yi0GE44Za4rF2LN9d11TPA\nmRGunUHBcnWEvgJBQl9nJEiU0Zsnvgc/ubhPgXRR4Xq37Z0j4r7g1SgEEzwxA57d\nemyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=\n-----END CERTIFICATE-----\n")
+
+fn real_isrg_root_x2() -> bytes:
+    ret one("-----BEGIN CERTIFICATE-----\nMIICGzCCAaGgAwIBAgIQQdKd0XLq7qeAwSxs6S+HUjAKBggqhkjOPQQDAzBPMQsw\nCQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJuZXQgU2VjdXJpdHkgUmVzZWFyY2gg\nR3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBYMjAeFw0yMDA5MDQwMDAwMDBaFw00\nMDA5MTcxNjAwMDBaME8xCzAJBgNVBAYTAlVTMSkwJwYDVQQKEyBJbnRlcm5ldCBT\nZWN1cml0eSBSZXNlYXJjaCBHcm91cDEVMBMGA1UEAxMMSVNSRyBSb290IFgyMHYw\nEAYHKoZIzj0CAQYFK4EEACIDYgAEzZvVn4CDCuwJSvMWSj5cz3es3mcFDR0HttwW\n+1qLFNvicWDEukWVEYmO6gbf9yoWHKS5xcUy4APgHoIYOIvXRdgKam7mAHf7AlF9\nItgKbppbd9/w+kHsOdx1ymgHDB/qo0IwQDAOBgNVHQ8BAf8EBAMCAQYwDwYDVR0T\nAQH/BAUwAwEB/zAdBgNVHQ4EFgQUfEKWrt5LSDv6kviejM9ti6lyN5UwCgYIKoZI\nzj0EAwMDaAAwZQIwe3lORlCEwkSHRhtFcP9Ymd70/aTSVaYgLXTWNLxBo1BfASdW\ntL4ndQavEi51mI38AjEAi/V3bNTIZargCyzuFJ0nN6T5U6VR5CmD1/iQMVtCnwr1\n/q4AaOeMSQ+2b1tbFfLn\n-----END CERTIFICATE-----\n")
+
+fn real_digicert_global_root_g2() -> bytes:
+    ret one("-----BEGIN CERTIFICATE-----\nMIIDjjCCAnagAwIBAgIQAzrx5qcRqaC7KGSxHQn65TANBgkqhkiG9w0BAQsFADBh\nMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3\nd3cuZGlnaWNlcnQuY29tMSAwHgYDVQQDExdEaWdpQ2VydCBHbG9iYWwgUm9vdCBH\nMjAeFw0xMzA4MDExMjAwMDBaFw0zODAxMTUxMjAwMDBaMGExCzAJBgNVBAYTAlVT\nMRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5j\nb20xIDAeBgNVBAMTF0RpZ2lDZXJ0IEdsb2JhbCBSb290IEcyMIIBIjANBgkqhkiG\n9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuzfNNNx7a8myaJCtSnX/RrohCgiN9RlUyfuI\n2/Ou8jqJkTx65qsGGmvPrC3oXgkkRLpimn7Wo6h+4FR1IAWsULecYxpsMNzaHxmx\n1x7e/dfgy5SDN67sH0NO3Xss0r0upS/kqbitOtSZpLYl6ZtrAGCSYP9PIUkY92eQ\nq2EGnI/yuum06ZIya7XzV+hdG82MHauVBJVJ8zUtluNJbd134/tJS7SsVQepj5Wz\ntCO7TG1F8PapspUwtP1MVYwnSlcUfIKdzXOS0xZKBgyMUNGPHgm+F6HmIcr9g+UQ\nvIOlCsRnKPZzFBQ9RnbDhxSJITRNrw9FDKZJobq7nMWxM4MphQIDAQABo0IwQDAP\nBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAdBgNVHQ4EFgQUTiJUIBiV\n5uNu5g/6+rkS7QYXjzkwDQYJKoZIhvcNAQELBQADggEBAGBnKJRvDkhj6zHd6mcY\n1Yl9PMWLSn/pvtsrF9+wX3N3KjITOYFnQoQj8kVnNeyIv/iPsGEMNKSuIEyExtv4\nNeF22d+mQrvHRAiGfzZ0JFrabA0UWTW98kndth/Jsw1HKj2ZL7tcu7XUIOGZX1NG\nFdtom/DzMNU+MeKNhJ7jitralj41E6Vf8PlwUHBHQRFXGU7Aj64GxJUTFy8bJZ91\n8rGOmaFvE7FBcf6IKshPECBV1/MUReXgRPTqh5Uykw7+U0b6LJ3/iyK5S9kJRaTe\npLiaWN0bfVKfjllDiIGknibVb63dDcY3fe0Dkhvld1927jyNxF1WW6LZZm6zNTfl\nMrY=\n-----END CERTIFICATE-----\n")
+
+fn real_amazon_root_ca_1() -> bytes:
+    ret one("-----BEGIN CERTIFICATE-----\nMIIDQTCCAimgAwIBAgITBmyfz5m/jAo54vB4ikPmljZbyjANBgkqhkiG9w0BAQsF\nADA5MQswCQYDVQQGEwJVUzEPMA0GA1UEChMGQW1hem9uMRkwFwYDVQQDExBBbWF6\nb24gUm9vdCBDQSAxMB4XDTE1MDUyNjAwMDAwMFoXDTM4MDExNzAwMDAwMFowOTEL\nMAkGA1UEBhMCVVMxDzANBgNVBAoTBkFtYXpvbjEZMBcGA1UEAxMQQW1hem9uIFJv\nb3QgQ0EgMTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBALJ4gHHKeNXj\nca9HgFB0fW7Y14h29Jlo91ghYPl0hAEvrAIthtOgQ3pOsqTQNroBvo3bSMgHFzZM\n9O6II8c+6zf1tRn4SWiw3te5djgdYZ6k/oI2peVKVuRF4fn9tBb6dNqcmzU5L/qw\nIFAGbHrQgLKm+a/sRxmPUDgH3KKHOVj4utWp+UhnMJbulHheb4mjUcAwhmahRWa6\nVOujw5H5SNz/0egwLX0tdHA114gk957EWW67c4cX8jJGKLhD+rcdqsq08p8kDi1L\n93FcXmn/6pUCyziKrlA4b9v7LWIbxcceVOF34GfID5yHI9Y/QCB/IIDEgEw+OyQm\njgSubJrIqg0CAwEAAaNCMEAwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMC\nAYYwHQYDVR0OBBYEFIQYzIU07LwMlJQuCFmcx7IQTgoIMA0GCSqGSIb3DQEBCwUA\nA4IBAQCY8jdaQZChGsV2USggNiMOruYou6r4lK5IpDB/G/wkjUu0yKGX9rbxenDI\nU5PMCCjjmCXPI6T53iHTfIUJrU6adTrCC2qJeHZERxhlbI1Bjjt/msv0tadQ1wUs\nN+gDS63pYaACbvXy8MWy7Vu33PqUXHeeE6V/Uq2V8viTO96LXFvKWlJbYK8U90vv\no/ufQJVtMVT8QtPHRh8jrdkPSHCa2XV4cdFyQzR1bldZwgJcJmApzyMZFo6IQ6XU\n5MsI+yMRQ+hDKXJioaldXgjUkK642M4UwtBV8ob2xJNDd2ZhwLnoQdeXeGADbkpy\nrqXRfboQnoZsG4q5WTP468SQvvG5\n-----END CERTIFICATE-----\n")
+
+// parsing
+describe("root_ec", root_ec())
+describe("root_rsa", root_rsa())
+describe("inter", inter())
+describe("leaf_ec", leaf_ec())
+describe("leaf_pkcs", leaf_pkcs())
+describe("leaf_direct", leaf_direct())
+describe("leaf_expired", leaf_expired())
+describe("noca", noca())
+describe("leaf_noca", leaf_noca())
+describe("sub", sub())
+describe("leaf_deep", leaf_deep())
+describe("leaf_client", leaf_client())
+describe("nc", nc())
+describe("leaf_nc_in", leaf_nc_in())
+describe("leaf_nc_out", leaf_nc_out())
+describe("leaf_nc_ip", leaf_nc_ip())
+describe("ku", ku())
+describe("leaf_ku", leaf_ku())
+describe("leaf_critical", leaf_critical())
+describe("ISRG_Root_X1", real_isrg_root_x1())
+describe("ISRG_Root_X2", real_isrg_root_x2())
+describe("DigiCert_Global_Root_G2", real_digicert_global_root_g2())
+describe("Amazon_Root_CA_1", real_amazon_root_ca_1())
+
+// signatures
+self_signed("root_ec", root_ec())
+self_signed("root_rsa", root_rsa())
+self_signed("ISRG_Root_X1", real_isrg_root_x1())
+self_signed("ISRG_Root_X2", real_isrg_root_x2())
+self_signed("DigiCert_Global_Root_G2", real_digicert_global_root_g2())
+self_signed("Amazon_Root_CA_1", real_amazon_root_ca_1())
+
+// chains
+now = 1780272000
+roots = tls_x509.new_store([root_ec(), crypto_hash.unhex("3000")])
+other = tls_x509.new_store([root_rsa()])
+check("good", [leaf_ec(), inter()], roots, "example.com", now)
+check("good wildcard", [leaf_ec(), inter()], roots, "www.Example.com.", now)
+check("good address", [leaf_ec(), inter()], roots, "::1", now)
+check("good pkcs", [leaf_pkcs(), leaf_direct(), inter()], roots, "pkcs.test", now)
+check("good direct", [leaf_direct()], roots, "direct.test", now)
+check("wrong host", [leaf_ec(), inter()], roots, "a.b.example.com", now)
+check("wrong address", [leaf_ec(), inter()], roots, "127.0.0.2", now)
+check("expired", [leaf_expired()], roots, "expired.test", now)
+check("not yet valid", [leaf_ec(), inter()], roots, "example.com", 1000)
+check("unknown root", [leaf_ec(), inter()], other, "example.com", now)
+check("missing intermediate", [leaf_ec()], roots, "example.com", now)
+check("not a CA", [leaf_noca(), noca()], roots, "noca.test", now)
+check("too deep", [leaf_deep(), sub(), inter()], roots, "deep.test", now)
+check("client only", [leaf_client()], roots, "client.test", now)
+check("constrained", [leaf_nc_in(), nc()], roots, "a.allowed.test", now)
+check("outside constraints", [leaf_nc_out(), nc()], roots, "evil.test", now)
+check("excluded address", [leaf_nc_ip(), nc()], roots, "ip.allowed.test", now)
+check("cannot sign", [leaf_ku(), ku()], roots, "ku.test", now)
+check("tampered", [tampered()], roots, "direct.test", now)
+check("critical", [leaf_critical()], roots, "critical.test", now)
+check("empty", [], roots, "example.com", now)
+
+// host names
+leaf = tls_x509.parse(leaf_ec()).unwrap()
+print("example.com: {tls_x509.names_host(leaf, "example.com")}")
+print("EXAMPLE.COM: {tls_x509.names_host(leaf, "EXAMPLE.COM")}")
+print("example.com.: {tls_x509.names_host(leaf, "example.com.")}")
+print("www.example.com: {tls_x509.names_host(leaf, "www.example.com")}")
+print("a.b.example.com: {tls_x509.names_host(leaf, "a.b.example.com")}")
+print(".example.com: {tls_x509.names_host(leaf, ".example.com")}")
+print("example.org: {tls_x509.names_host(leaf, "example.org")}")
+print("127.0.0.1: {tls_x509.names_host(leaf, "127.0.0.1")}")
+print("::1: {tls_x509.names_host(leaf, "::1")}")
+print("0:0::1: {tls_x509.names_host(leaf, "0:0::1")}")
+print("127.0.0.2: {tls_x509.names_host(leaf, "127.0.0.2")}")
+print("ample.com: {tls_x509.names_host(leaf, "ample.com")}")
+
+// dates and base64
+print(tls_x509.days_from_civil(1970, 1, 1))
+print(tls_x509.days_from_civil(2000, 2, 29))
+print(tls_x509.days_from_civil(1969, 12, 31))
+print(tls_x509.days_from_civil(2038, 1, 19))
+print(tls_x509.days_from_civil(1600, 3, 1))
+print(tls_x509.days_from_civil(2400, 12, 31))
+print(tls_x509.base64("TWFu"))
+print(tls_x509.base64("TWE="))
+print(tls_x509.base64("TQ=="))
+print(tls_x509.base64(""))
+print(tls_x509.base64("T"))
+print(tls_x509.base64("TQ$="))
+print(tls_x509.base64("TQ==="))
+
+// root stores
+match tls_x509.roots_from(some("src/stdlib/crypto/x509_roots.pem"), none):
+    case ok(s):
+        print("file: {s.roots.len()}")
+    case err(e):
+        print("file: {e}")
+match tls_x509.roots_from(none, some("src/stdlib/crypto/x509_roots")):
+    case ok(s):
+        print("directory: {s.roots.len()}")
+    case err(e):
+        print("directory: {e}")
+match tls_x509.roots_from(some("src/stdlib/crypto/x509_roots.pem"), some("src/stdlib/crypto/x509_roots")):
+    case ok(s):
+        print("both: {s.roots.len()}")
+    case err(e):
+        print("both: {e}")
+print("duplicates: {tls_x509.new_store([root_ec(), root_rsa(), root_ec()]).roots.len()}")
+ec = root_ec()
+rsa = root_rsa()
+blob = bytes([ec.len() & 255, ec.len() >> 8, 0, 0]).unwrap() + ec + bytes([rsa.len() & 255, rsa.len() >> 8, 0, 0]).unwrap() + rsa + bytes([200, 0, 0, 0, 1, 2]).unwrap()
+from_windows = tls_x509.read_windows_roots(blob)
+print("windows: {from_windows.len()} {from_windows[0] == ec} {from_windows[1] == rsa}")
+match tls_x509.roots_from(some("src/stdlib/crypto/missing.pem"), none):
+    case ok(s):
+        print("missing: {s.roots.len()}")
+    case err(e):
+        print("missing: {e}")

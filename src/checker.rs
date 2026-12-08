@@ -10259,6 +10259,7 @@ impl Inference {
             }
             "gui_sys.on_windows"
             | "net_sys.on_windows"
+            | "net_sys.windows_roots"
             | "gui_sys.window_open"
             | "gui_sys.window_events"
             | "gui_sys.window_frame"
@@ -10268,6 +10269,7 @@ impl Inference {
                 let window = Ty::Handle(Handle::Window);
                 let (params, ret) = match name {
                     "gui_sys.on_windows" | "net_sys.on_windows" => (vec![], Ty::Bool),
+                    "net_sys.windows_roots" => (vec![], Ty::Bytes),
                     "gui_sys.window_open" => (
                         vec![Ty::Str, Ty::Int, Ty::Int, Ty::Int],
                         Ty::Enum(RESULT.to_string(), vec![window, Ty::Str]),

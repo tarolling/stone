@@ -1,0 +1,815 @@
+// X.509 certificates for TLS, which only stone's own modules may use: reading DER and PEM,
+// parsing a certificate (RFC 5280), checking that a server's chain leads to a trusted root and
+// names the host, and finding the system's trusted roots.
+//
+// Names are compared as the DER bytes their certificates hold, as Go and most clients do, and
+// a certificate names a host only through its subject alternative names, never its common name.
+use crypto_ec
+use crypto_hash
+use crypto_hash.algorithm
+use crypto_rsa
+use fs
+use net_address
+use net_sys
+use os
+
+////////////////////////////////////////////////////////////////
+// DER
+////////////////////////////////////////////////////////////////
+
+// One DER element: its tag, where its header starts, and where its contents start and end.
+pub struct element:
+    tag: int
+    at: int
+    start: int
+    end: int
+
+// The element whose header starts at `at` of `data`, if one ends by `limit`.
+pub fn read(data: bytes, at: int, limit: int) -> option[element]:
+    if at + 2 > limit:
+        ret none
+    tag = data[at]
+    if tag & 0x1f == 0x1f:
+        // a tag number past 30 takes more bytes, which no certificate field uses
+        ret none
+    length = data[at + 1]
+    start = at + 2
+    if length >= 0x80:
+        count = length - 0x80
+        if count == 0 or count > 4 or start + count > limit:
+            ret none
+        length = 0
+        for i in range(count):
+            length = length * 256 + data[start + i]
+        start += count
+    if start + length > limit:
+        ret none
+    ret some(element(tag=tag, at=at, start=start, end=start + length))
+
+// The element at `at` of `data`, by `limit`, if it has the tag `tag`.
+fn expect(data: bytes, at: int, limit: int, tag: int) -> option[element]:
+    e = read(data, at, limit)?
+    if e.tag != tag:
+        ret none
+    ret some(e)
+
+// The whole of `e`, header included.
+fn whole(data: bytes, e: element) -> bytes:
+    ret data[e.at:e.end]
+
+// The contents of `e`.
+fn contents(data: bytes, e: element) -> bytes:
+    ret data[e.start:e.end]
+
+////////////////////////////////////////////////////////////////
+// PEM
+////////////////////////////////////////////////////////////////
+
+// The DER of every certificate in the PEM text `text`, in order, skipping any that is not valid
+// base64.
+pub fn decode_pem(text: str) -> list[bytes]:
+    found = []
+    inside = false
+    body = ""
+    for line in text.splitlines():
+        line = line.strip()
+        if line == "-----BEGIN CERTIFICATE-----" or line == "-----BEGIN TRUSTED CERTIFICATE-----":
+            inside = true
+            body = ""
+        elif line == "-----END CERTIFICATE-----" or line == "-----END TRUSTED CERTIFICATE-----":
+            der = certificate_der(body)
+            if inside and der.is_some():
+                found.append(der.unwrap())
+            inside = false
+        elif inside:
+            body += line
+    ret found
+
+// The certificate the base64 text `body` writes, without the trust settings that follow one
+// in a trusted certificate.
+fn certificate_der(body: str) -> option[bytes]:
+    der = base64(body)?
+    e = read(der, 0, der.len())?
+    ret some(der[0:e.end])
+
+// The bytes the base64 text `text` writes, padding included, if it writes any.
+pub fn base64(text: str) -> option[bytes]:
+    table = []
+    for _ in range(256):
+        table.append(-1)
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".bytes()
+    for i in range(64):
+        table[alphabet[i]] = i
+    data = text.bytes()
+    n = data.len()
+    while n > 0 and data[n - 1] == 61:
+        n -= 1
+    if n % 4 == 1 or data.len() - n > 2:
+        ret none
+    out = []
+    value = 0
+    bits = 0
+    for i in range(n):
+        v = table[data[i]]
+        if v < 0:
+            ret none
+        value = value * 64 + v
+        bits += 6
+        if bits >= 8:
+            bits -= 8
+            out.append(value >> bits & 255)
+            value = value & (1 << bits) - 1
+    ret some(bytes(out).unwrap())
+
+////////////////////////////////////////////////////////////////
+// certificates
+////////////////////////////////////////////////////////////////
+
+// A key a certificate holds.
+pub enum public_key:
+    // the modulus and the exponent
+    rsa(bytes, bytes)
+    // an uncompressed point
+    p256(bytes)
+    p384(bytes)
+    unsupported
+
+// How a signature was made: the padding or curve, and the hash.
+pub enum scheme:
+    rsa_pkcs1(algorithm)
+    rsa_pss(algorithm)
+    ecdsa(algorithm)
+    unknown
+
+// The names a CA may issue for: DNS names, each a domain whose names it covers, and IP address
+// ranges, each an address followed by its mask.
+pub struct constraints:
+    permitted_dns: list[str]
+    excluded_dns: list[str]
+    permitted_ip: list[bytes]
+    excluded_ip: list[bytes]
+
+// A certificate, with what checking a chain needs.
+pub struct certificate:
+    der: bytes
+    // the signed part, and how and with what it was signed
+    signed: bytes
+    signed_with: scheme
+    signature: bytes
+    // names as DER
+    issuer: bytes
+    subject: bytes
+    // seconds since 1970 between which it is valid
+    not_before: int
+    not_after: int
+    key: public_key
+    is_ca: bool
+    // how many CAs may follow it below, or -1 for any number
+    path_length: int
+    // the key usage bits, or -1 without the extension
+    key_usage: int
+    // whether it may serve TLS servers, so it lists none or names `serverAuth` or any purpose
+    server_auth: bool
+    dns_names: list[str]
+    ip_addresses: list[bytes]
+    names: constraints
+
+// Object identifiers, written as the hex of their DER contents.
+const rsa_encryption = "2a864886f70d010101"
+const rsa_pss = "2a864886f70d01010a"
+const ec_public_key = "2a8648ce3d0201"
+const prime256v1 = "2a8648ce3d030107"
+const secp384r1 = "2b81040022"
+const basic_constraints = "551d13"
+const key_usage = "551d0f"
+const extended_key_usage = "551d25"
+const subject_alt_name = "551d11"
+const name_constraints = "551d1e"
+const server_auth = "2b06010505070301"
+const any_purpose = "551d2500"
+
+// The key usage bit that lets a CA sign certificates, `keyCertSign`, as the bits are numbered
+// from the first byte's top.
+const key_cert_sign = 5
+
+// The certificate in the DER `der`, or why it cannot be read.
+pub fn parse(der: bytes) -> result[certificate, str]:
+    match parse_der(der):
+        case some(c):
+            ret ok(c)
+        case none:
+            ret err("malformed certificate")
+
+fn parse_der(der: bytes) -> option[certificate]:
+    outer = expect(der, 0, der.len(), 0x30)?
+    if outer.end != der.len():
+        ret none
+    tbs = expect(der, outer.start, outer.end, 0x30)?
+    algorithm_id = expect(der, tbs.end, outer.end, 0x30)?
+    value = expect(der, algorithm_id.end, outer.end, 0x03)?
+    if value.end != outer.end or value.start >= value.end or der[value.start] != 0:
+        ret none
+    signed_with = signature_scheme(der, algorithm_id)?
+    c = certificate(der=der, signed=whole(der, tbs), signed_with=signed_with, signature=der[value.start + 1:value.end], issuer=b"", subject=b"", not_before=0, not_after=0, key=public_key.unsupported, is_ca=false, path_length=-1, key_usage=-1, server_auth=true, dns_names=[], ip_addresses=[], names=constraints(permitted_dns=[], excluded_dns=[], permitted_ip=[], excluded_ip=[]))
+    at = tbs.start
+    first = read(der, at, tbs.end)?
+    if first.tag == 0xa0:
+        // the version, which only v3 certificates have extensions past
+        at = first.end
+    serial = expect(der, at, tbs.end, 0x02)?
+    inner_algorithm = expect(der, serial.end, tbs.end, 0x30)?
+    if whole(der, inner_algorithm) != whole(der, algorithm_id):
+        ret none
+    issuer = expect(der, inner_algorithm.end, tbs.end, 0x30)?
+    c.issuer = whole(der, issuer)
+    validity = expect(der, issuer.end, tbs.end, 0x30)?
+    start = read(der, validity.start, validity.end)?
+    finish = read(der, start.end, validity.end)?
+    c.not_before = time_of(der, start)?
+    c.not_after = time_of(der, finish)?
+    subject = expect(der, validity.end, tbs.end, 0x30)?
+    c.subject = whole(der, subject)
+    key_info = expect(der, subject.end, tbs.end, 0x30)?
+    c.key = key_of(der, key_info)?
+    at = key_info.end
+    while at < tbs.end:
+        e = read(der, at, tbs.end)?
+        if e.tag == 0xa3:
+            c = extensions(c, der, e)?
+        at = e.end
+    ret some(c)
+
+// The text of the object identifier element `e`, as the hex of its contents.
+fn oid(der: bytes, e: element) -> str:
+    ret crypto_hash.hex(contents(der, e))
+
+// The hash named by the object identifier `name`, written as the hex of its contents.
+fn hash_named(name: str) -> option[algorithm]:
+    if name == "608648016503040201":
+        ret some(algorithm.sha256)
+    if name == "608648016503040202":
+        ret some(algorithm.sha384)
+    if name == "608648016503040203":
+        ret some(algorithm.sha512)
+    ret none
+
+// The scheme the `AlgorithmIdentifier` `e` names, which is `unknown` for any this module cannot
+// verify.
+fn signature_scheme(der: bytes, e: element) -> option[scheme]:
+    name_element = expect(der, e.start, e.end, 0x06)?
+    name = oid(der, name_element)
+    if name == "2a864886f70d01010b":
+        ret some(scheme.rsa_pkcs1(algorithm.sha256))
+    if name == "2a864886f70d01010c":
+        ret some(scheme.rsa_pkcs1(algorithm.sha384))
+    if name == "2a864886f70d01010d":
+        ret some(scheme.rsa_pkcs1(algorithm.sha512))
+    if name == "2a8648ce3d040302":
+        ret some(scheme.ecdsa(algorithm.sha256))
+    if name == "2a8648ce3d040303":
+        ret some(scheme.ecdsa(algorithm.sha384))
+    if name == "2a8648ce3d040304":
+        ret some(scheme.ecdsa(algorithm.sha512))
+    if name == rsa_pss:
+        ret some(pss_scheme(der, name_element.end, e.end))
+    ret some(scheme.unknown)
+
+// The PSS scheme whose parameters start at `at`: a hash, MGF1 with the same hash, and a salt as
+// long as it, or `unknown` for any other.
+fn pss_scheme(der: bytes, at: int, limit: int) -> scheme:
+    match pss_hash(der, at, limit):
+        case some(hash):
+            ret scheme.rsa_pss(hash)
+        case none:
+            ret scheme.unknown
+
+fn pss_hash(der: bytes, at: int, limit: int) -> option[algorithm]:
+    params = expect(der, at, limit, 0x30)?
+    hash_field = expect(der, params.start, params.end, 0xa0)?
+    hash_id = expect(der, hash_field.start, hash_field.end, 0x30)?
+    hash = hash_named(oid(der, expect(der, hash_id.start, hash_id.end, 0x06)?))?
+    mask_field = expect(der, hash_field.end, params.end, 0xa1)?
+    mask_id = expect(der, mask_field.start, mask_field.end, 0x30)?
+    mgf = expect(der, mask_id.start, mask_id.end, 0x06)?
+    if oid(der, mgf) != "2a864886f70d010108":
+        ret none
+    mask_hash = expect(der, mgf.end, mask_id.end, 0x30)?
+    if hash_named(oid(der, expect(der, mask_hash.start, mask_hash.end, 0x06)?))? != hash:
+        ret none
+    salt_field = expect(der, mask_field.end, params.end, 0xa2)?
+    salt = expect(der, salt_field.start, salt_field.end, 0x02)?
+    if integer(der, salt) != crypto_hash.size(hash):
+        ret none
+    ret some(hash)
+
+// The small non-negative `INTEGER` `e`.
+fn integer(der: bytes, e: element) -> int:
+    n = 0
+    for i in range(e.start, e.end):
+        n = n * 256 + der[i]
+    ret n
+
+// The key the `SubjectPublicKeyInfo` `e` holds, which is `unsupported` for any this module
+// cannot use.
+fn key_of(der: bytes, e: element) -> option[public_key]:
+    algorithm_id = expect(der, e.start, e.end, 0x30)?
+    bits = expect(der, algorithm_id.end, e.end, 0x03)?
+    if bits.start >= bits.end or der[bits.start] != 0:
+        ret none
+    key = der[bits.start + 1:bits.end]
+    name_element = expect(der, algorithm_id.start, algorithm_id.end, 0x06)?
+    name = oid(der, name_element)
+    if name == rsa_encryption:
+        numbers = expect(key, 0, key.len(), 0x30)?
+        n = expect(key, numbers.start, numbers.end, 0x02)?
+        exponent = expect(key, n.end, numbers.end, 0x02)?
+        ret some(public_key.rsa(unsigned(contents(key, n)), unsigned(contents(key, exponent))))
+    if name == ec_public_key:
+        curve_name = expect(der, name_element.end, algorithm_id.end, 0x06)?
+        named = oid(der, curve_name)
+        if named == prime256v1:
+            ret some(public_key.p256(key))
+        if named == secp384r1:
+            ret some(public_key.p384(key))
+    ret some(public_key.unsupported)
+
+// `value`, the contents of a positive `INTEGER`, without the zero before a top bit.
+fn unsigned(value: bytes) -> bytes:
+    if value.len() > 1 and value[0] == 0:
+        ret value[1:value.len()]
+    ret value
+
+// The seconds since 1970 that the `UTCTime` or `GeneralizedTime` `e` writes, which must end in
+// `Z` and give seconds.
+fn time_of(der: bytes, e: element) -> option[int]:
+    text = contents(der, e)
+    at = 0
+    year = 0
+    if e.tag == 0x17 and text.len() == 13:
+        year = digits(text, 0, 2)?
+        if year < 50:
+            year += 2000
+        else:
+            year += 1900
+        at = 2
+    elif e.tag == 0x18 and text.len() == 15:
+        year = digits(text, 0, 4)?
+        at = 4
+    else:
+        ret none
+    if text[text.len() - 1] != 90:
+        ret none
+    month = digits(text, at, 2)?
+    day = digits(text, at + 2, 2)?
+    hour = digits(text, at + 4, 2)?
+    minute = digits(text, at + 6, 2)?
+    second = digits(text, at + 8, 2)?
+    if month < 1 or month > 12 or day < 1 or day > 31 or hour > 23 or minute > 59 or second > 60:
+        ret none
+    ret some(days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second)
+
+// The number the `count` decimal digits at `at` of `text` write.
+fn digits(text: bytes, at: int, count: int) -> option[int]:
+    n = 0
+    for i in range(at, at + count):
+        d = text[i] - 48
+        if d < 0 or d > 9:
+            ret none
+        n = n * 10 + d
+    ret some(n)
+
+// The days from 1970-01-01 to the date `year`-`month`-`day`, by Howard Hinnant's algorithm.
+pub fn days_from_civil(year: int, month: int, day: int) -> int:
+    if month <= 2:
+        year -= 1
+    era = year / 400
+    if year < 0 and year % 400 != 0:
+        era -= 1
+    of_era = year - era * 400
+    shifted = month + 9
+    if month > 2:
+        shifted = month - 3
+    of_year = (153 * shifted + 2) / 5 + day - 1
+    of_era_days = of_era * 365 + of_era / 4 - of_era / 100 + of_year
+    ret era * 146097 + of_era_days - 719468
+
+// `c` with the `[3]` extensions `e` read into it, if none is malformed or critical and unknown.
+fn extensions(c: certificate, der: bytes, e: element) -> option[certificate]:
+    list_element = expect(der, e.start, e.end, 0x30)?
+    at = list_element.start
+    while at < list_element.end:
+        extension = expect(der, at, list_element.end, 0x30)?
+        name_element = expect(der, extension.start, extension.end, 0x06)?
+        name = oid(der, name_element)
+        next = read(der, name_element.end, extension.end)?
+        critical = false
+        if next.tag == 0x01:
+            critical = next.end == next.start + 1 and der[next.start] != 0
+            next = read(der, next.end, extension.end)?
+        if next.tag != 0x04 or next.end != extension.end:
+            ret none
+        value = contents(der, next)
+        if name == basic_constraints:
+            c = basic(c, value)?
+        elif name == key_usage:
+            bits = expect(value, 0, value.len(), 0x03)?
+            usage = 0
+            for i in range(bits.start + 1, bits.end):
+                if i < bits.start + 3:
+                    usage = usage * 256 + value[i]
+            if bits.end - bits.start == 2:
+                usage = usage * 256
+            c.key_usage = usage
+        elif name == extended_key_usage:
+            purposes = expect(value, 0, value.len(), 0x30)?
+            c.server_auth = false
+            inner = purposes.start
+            while inner < purposes.end:
+                purpose = expect(value, inner, purposes.end, 0x06)?
+                named = oid(value, purpose)
+                if named == server_auth or named == any_purpose:
+                    c.server_auth = true
+                inner = purpose.end
+        elif name == subject_alt_name:
+            c = alternative_names(c, value)?
+        elif name == name_constraints:
+            c.names = constraints_of(value)?
+        elif critical and not known(name):
+            ret none
+        at = extension.end
+    ret some(c)
+
+// Whether the extension `name` is one a certificate may mark critical that this module may
+// ignore: certificate policies and their constraints, mappings, and inhibitors, which it does
+// not check, as Go's does not.
+fn known(name: str) -> bool:
+    ret name == "551d20" or name == "551d24" or name == "551d21" or name == "551d36"
+
+// `c` with the basic constraints `value`.
+fn basic(c: certificate, value: bytes) -> option[certificate]:
+    fields = expect(value, 0, value.len(), 0x30)?
+    at = fields.start
+    while at < fields.end:
+        e = read(value, at, fields.end)?
+        if e.tag == 0x01:
+            c.is_ca = e.end == e.start + 1 and value[e.start] != 0
+        elif e.tag == 0x02:
+            c.path_length = integer(value, e)
+        at = e.end
+    ret some(c)
+
+// `c` with the subject alternative names `value`: DNS names and IP addresses.
+fn alternative_names(c: certificate, value: bytes) -> option[certificate]:
+    names = expect(value, 0, value.len(), 0x30)?
+    at = names.start
+    while at < names.end:
+        e = read(value, at, names.end)?
+        if e.tag == 0x82:
+            c.dns_names.append(contents(value, e).text().ok()?)
+        elif e.tag == 0x87:
+            c.ip_addresses.append(contents(value, e))
+        at = e.end
+    ret some(c)
+
+// The name constraints `value`, as far as DNS names and IP addresses go.
+fn constraints_of(value: bytes) -> option[constraints]:
+    names = constraints(permitted_dns=[], excluded_dns=[], permitted_ip=[], excluded_ip=[])
+    fields = expect(value, 0, value.len(), 0x30)?
+    at = fields.start
+    while at < fields.end:
+        subtrees = read(value, at, fields.end)?
+        inner = subtrees.start
+        while inner < subtrees.end:
+            subtree = expect(value, inner, subtrees.end, 0x30)?
+            base = read(value, subtree.start, subtree.end)?
+            if base.tag == 0x82:
+                domain = contents(value, base).text().ok()?.lower()
+                if subtrees.tag == 0xa0:
+                    names.permitted_dns.append(domain)
+                else:
+                    names.excluded_dns.append(domain)
+            elif base.tag == 0x87:
+                if subtrees.tag == 0xa0:
+                    names.permitted_ip.append(contents(value, base))
+                else:
+                    names.excluded_ip.append(contents(value, base))
+            inner = subtree.end
+        at = subtrees.end
+    ret some(names)
+
+////////////////////////////////////////////////////////////////
+// signatures
+////////////////////////////////////////////////////////////////
+
+// Whether `signature` is one by `key` of `message` made by `how`.
+pub fn verify_signature(key: public_key, how: scheme, message: bytes, signature: bytes) -> bool:
+    match key:
+        case public_key.rsa(n, e):
+            if n.len() < 128:
+                // keys of fewer than 1024 bits are too weak to trust
+                ret false
+            match how:
+                case scheme.rsa_pkcs1(hash):
+                    ret crypto_rsa.verify_pkcs1(crypto_rsa.public_key(n=n, e=e), hash, message, signature)
+                case scheme.rsa_pss(hash):
+                    ret crypto_rsa.verify_pss(crypto_rsa.public_key(n=n, e=e), hash, message, signature)
+                case _:
+                    ret false
+        case public_key.p256(point):
+            match how:
+                case scheme.ecdsa(hash):
+                    ret crypto_ec.verify(crypto_ec.p256(), point, hash, message, signature)
+                case _:
+                    ret false
+        case public_key.p384(point):
+            match how:
+                case scheme.ecdsa(hash):
+                    ret crypto_ec.verify(crypto_ec.p384(), point, hash, message, signature)
+                case _:
+                    ret false
+        case public_key.unsupported:
+            ret false
+
+// Whether `issuer`'s key made `c`'s signature.
+fn signed_by(c: certificate, issuer: certificate) -> bool:
+    ret verify_signature(issuer.key, c.signed_with, c.signed, c.signature)
+
+////////////////////////////////////////////////////////////////
+// names
+////////////////////////////////////////////////////////////////
+
+// Whether `c` names `host`, a DNS name or an IP address, through its subject alternative
+// names, where `*.` matches one whole label on the left.
+pub fn names_host(c: certificate, host: str) -> bool:
+    address = net_address.parse_address(host)
+    if address.is_some():
+        wanted_ip = bytes(address.unwrap()).unwrap()
+        for ip in c.ip_addresses:
+            if ip == wanted_ip:
+                ret true
+        ret false
+    wanted = trimmed(host.lower())
+    for name in c.dns_names:
+        pattern = trimmed(name.lower())
+        if pattern == wanted:
+            ret true
+        if pattern.startswith("*.") and pattern.len() > 2:
+            dot = wanted.find(".").unwrap_or(0)
+            if dot > 0 and wanted[dot:wanted.len()] == pattern[1:pattern.len()]:
+                ret true
+    ret false
+
+// `name` without one trailing dot.
+fn trimmed(name: str) -> str:
+    if name.endswith("."):
+        ret name[0:name.len() - 1]
+    ret name
+
+// Whether the DNS name `name` lies within `domain`, a constraint that covers it and the names
+// below it, or, starting with a dot, only those below it.
+fn within(name: str, domain: str) -> bool:
+    name = trimmed(name.lower())
+    if domain.len() == 0:
+        ret true
+    if domain.startswith("."):
+        ret name.endswith(domain)
+    ret name == domain or name.endswith("." + domain)
+
+// Whether `address` lies within `block`, an address followed by its mask.
+fn in_block(address: bytes, block: bytes) -> bool:
+    n = address.len()
+    if block.len() != 2 * n:
+        ret false
+    for i in range(n):
+        if address[i] & block[n + i] != block[i] & block[n + i]:
+            ret false
+    ret true
+
+// Whether the names `leaf` holds, and `host`, are all ones the constraints `names` allow.
+fn allowed(names: constraints, leaf: certificate, host: str) -> bool:
+    dns = []
+    for name in leaf.dns_names:
+        dns.append(name)
+    ips = []
+    for ip in leaf.ip_addresses:
+        ips.append(ip)
+    address = net_address.parse_address(host)
+    if address.is_some():
+        ips.append(bytes(address.unwrap()).unwrap())
+    else:
+        dns.append(host)
+    for name in dns:
+        for domain in names.excluded_dns:
+            if within(name, domain):
+                ret false
+        if names.permitted_dns.len() > 0:
+            inside = false
+            for domain in names.permitted_dns:
+                if within(name, domain):
+                    inside = true
+            if not inside:
+                ret false
+    for ip in ips:
+        for block in names.excluded_ip:
+            if in_block(ip, block):
+                ret false
+        if names.permitted_ip.len() > 0:
+            inside = false
+            for block in names.permitted_ip:
+                if in_block(ip, block):
+                    inside = true
+            if not inside:
+                ret false
+    ret true
+
+////////////////////////////////////////////////////////////////
+// chains
+////////////////////////////////////////////////////////////////
+
+// Trusted roots, as DER, and the positions of those with each subject, by the subject's hex,
+// so finding an issuer parses only the roots it might be.
+pub struct store:
+    roots: list[bytes]
+    by_subject: map[str, list[int]]
+
+// A store of the certificates `ders`, once each, skipping any whose subject cannot be read.
+pub fn new_store(ders: list[bytes]) -> store:
+    s = store(roots=[], by_subject={})
+    for der in ders:
+        subject = subject_of(der)
+        if subject.is_some():
+            key = crypto_hash.hex(subject.unwrap())
+            same = s.by_subject.get(key).unwrap_or([])
+            seen = false
+            for i in same:
+                if s.roots[i] == der:
+                    seen = true
+            if not seen:
+                same.append(s.roots.len())
+                s.by_subject[key] = same
+                s.roots.append(der)
+    ret s
+
+// The subject of the certificate `der`, read without parsing the rest.
+fn subject_of(der: bytes) -> option[bytes]:
+    outer = expect(der, 0, der.len(), 0x30)?
+    tbs = expect(der, outer.start, outer.end, 0x30)?
+    at = tbs.start
+    first = read(der, at, tbs.end)?
+    if first.tag == 0xa0:
+        at = first.end
+    // the serial, the algorithm, the issuer, and the validity come first
+    for _ in range(4):
+        at = read(der, at, tbs.end)?.end
+    ret some(whole(der, expect(der, at, tbs.end, 0x30)?))
+
+// The deepest chain of intermediates allowed below a root.
+const max_depth = 8
+
+// Nothing if the chain `chain`, the server's certificate first and then any others it sent in
+// any order, leads to a root of `roots`, every certificate on the way valid at `now`, seconds
+// since 1970, and the first naming `host`; else why not.
+pub fn verify_chain(chain: list[bytes], roots: store, host: str, now: int) -> result[bool, str]:
+    if chain.len() == 0:
+        ret err("the server sent no certificate")
+    leaf = parse(chain[0])?
+    if not names_host(leaf, host):
+        ret err("the certificate is not valid for '{host}'")
+    if now < leaf.not_before or now > leaf.not_after:
+        ret err("the certificate has expired or is not yet valid")
+    if not leaf.server_auth:
+        ret err("the certificate is not for TLS servers")
+    others = []
+    for i in range(1, chain.len()):
+        parsed = parse(chain[i])
+        if parsed.is_ok():
+            others.append(parsed.unwrap())
+    ret issued(leaf, leaf, others, roots, host, now, 0)
+
+// Nothing if `c` was issued by a root of `roots` or by one of `others` that leads to one, with
+// `depth` CAs below it before `c`; else why not.
+fn issued(c: certificate, leaf: certificate, others: list[certificate], roots: store, host: str, now: int, depth: int) -> result[bool, str]:
+    reason = "the certificate was signed by an unknown authority"
+    for i in roots.by_subject.get(crypto_hash.hex(c.issuer)).unwrap_or([]):
+        parsed = parse(roots.roots[i])
+        if parsed.is_ok():
+            why = fits(parsed.unwrap(), c, leaf, host, now, depth)
+            if why.is_none():
+                ret ok(true)
+            reason = why.unwrap()
+    if depth >= max_depth:
+        ret err("the certificate chain is too long")
+    for other in others:
+        if other.subject == c.issuer and other.der != c.der:
+            why = fits(other, c, leaf, host, now, depth)
+            if why.is_some():
+                reason = why.unwrap()
+            else:
+                above = issued(other, leaf, others, roots, host, now, depth + 1)
+                if above.is_ok():
+                    ret ok(true)
+                reason = above.unwrap_err()
+    ret err(reason)
+
+// Nothing if `ca` may have issued `c`, with `depth` CAs below it, for a chain to `leaf` and
+// `host` at `now`; else why not.
+fn fits(ca: certificate, c: certificate, leaf: certificate, host: str, now: int, depth: int) -> option[str]:
+    if not ca.is_ca:
+        ret some("an issuing certificate is not a CA")
+    if ca.key_usage >= 0 and ca.key_usage >> 15 - key_cert_sign & 1 == 0:
+        ret some("an issuing certificate may not sign certificates")
+    if ca.path_length >= 0 and depth > ca.path_length:
+        ret some("the certificate chain is longer than an issuer allows")
+    if not ca.server_auth:
+        ret some("an issuing certificate is not for TLS servers")
+    if now < ca.not_before or now > ca.not_after:
+        ret some("an issuing certificate has expired or is not yet valid")
+    if not allowed(ca.names, leaf, host):
+        ret some("the certificate names a host its issuer may not")
+    if not signed_by(c, ca):
+        ret some("a certificate's signature does not verify")
+    ret none
+
+////////////////////////////////////////////////////////////////
+// the system's roots
+////////////////////////////////////////////////////////////////
+
+// The files that hold the system's roots, the first found winning: Debian's, Fedora's,
+// openSUSE's, and the BSDs' and macOS's.
+fn bundles() -> list[str]:
+    ret ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem"]
+
+// The system's trusted roots: those of the file `SSL_CERT_FILE` or the directory `SSL_CERT_DIR`
+// names if either is set, else Windows' `ROOT` store, or elsewhere those of the first bundle
+// found, else of the `.pem` files of `/etc/ssl/certs`; or an error if there are none.
+//
+// Windows fills its store as it needs roots, so a root no program on the machine has used yet
+// may be missing from it.
+pub fn system_roots() -> result[store, str]:
+    ret roots_from(os.env("SSL_CERT_FILE"), os.env("SSL_CERT_DIR"))
+
+// The trusted roots of the PEM file `file` and the directory `dir`, or of the system's places
+// when neither is given; or an error if there are none.
+pub fn roots_from(file: option[str], dir: option[str]) -> result[store, str]:
+    ders = []
+    if file.is_some() or dir.is_some():
+        if file.is_some():
+            ders.extend(read_bundle(file.unwrap()))
+        if dir.is_some():
+            ders.extend(read_dir(dir.unwrap()))
+    elif net_sys.on_windows():
+        ders = read_windows_roots(net_sys.windows_roots())
+    else:
+        for path in bundles():
+            if ders.len() == 0 and fs.exists(path):
+                ders.extend(read_bundle(path))
+        if ders.len() == 0:
+            ders.extend(read_dir("/etc/ssl/certs"))
+    if ders.len() == 0:
+        ret err("no trusted certificates: set SSL_CERT_FILE")
+    ret ok(new_store(ders))
+
+// The certificates `net_sys.windows_roots` gives, each its length as 4 little-endian bytes and
+// then its DER, stopping at one that is cut short.
+pub fn read_windows_roots(data: bytes) -> list[bytes]:
+    ders = []
+    at = 0
+    while at + 4 <= data.len():
+        size = data[at] + data[at + 1] * 256 + data[at + 2] * 65536 + data[at + 3] * 16777216
+        at += 4
+        if at + size > data.len():
+            ret ders
+        ders.append(data[at:at + size])
+        at += size
+    ret ders
+
+// The certificates of the PEM file `path`, none if it cannot be read.
+pub fn read_bundle(path: str) -> list[bytes]:
+    match fs.read(path):
+        case ok(text):
+            ret decode_pem(text)
+        case err(_):
+            ret []
+
+// The certificates of the `.pem` and `.crt` files of the directory `path`, and of the files
+// OpenSSL's `c_rehash` names by a subject's hash, as `5ad8a5d6.0`.
+fn read_dir(path: str) -> list[bytes]:
+    ders = []
+    for name in fs.list_dir(path).unwrap_or([]):
+        if name.endswith(".pem") or name.endswith(".crt") or hashed(name):
+            ders.extend(read_bundle("{path}/{name}"))
+    ret ders
+
+// Whether `name` is eight hex digits, a dot, and a number.
+fn hashed(name: str) -> bool:
+    b = name.bytes()
+    if b.len() < 10 or b[8] != 46:
+        ret false
+    for i in range(b.len()):
+        c = b[i]
+        digit = c >= 48 and c <= 57
+        if i < 8 and not digit and not (c >= 97 and c <= 102):
+            ret false
+        if i > 8 and not digit:
+            ret false
+    ret true

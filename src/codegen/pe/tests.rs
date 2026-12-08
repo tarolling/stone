@@ -293,6 +293,8 @@ use random
 use gui
 use net
 use thread
+use tls_x509
+print(tls_x509.system_roots().is_ok())
 print(args(), os.env(\"A\"), os.hostname(), os.cpu_count(), os.pid(), os.cwd())
 print(time.now(), time.clock(), random.randint(1, 6), input(\"\"))
 print(fs.read(\"a\"), fs.write(\"a\", \"b\"), fs.append(\"a\", \"b\"), fs.list_dir(\".\"))
@@ -323,12 +325,15 @@ match net.listen(\"127.0.0.1\", 0):
         print(e)
 ";
     // with the planner, which builds with GPU code link and which drives the GPU through nvcuda.dll
-    let (_, module) = crate::driver::load_with(
+    // linked as stone's own programs are, so it may use `tls_x509` for the system's roots
+    let sources = crate::project::MapSources::default();
+    let linked = crate::project::link_internal(
         std::path::Path::new("main.stn"),
         source,
-        &crate::project::MapSources::default(),
+        &sources,
         &[crate::stdlib::gpu::PLAN_MODULE],
     );
+    let (_, module) = crate::driver::check_linked(linked, &sources);
     let module = module.unwrap().module;
     // built as builds with GPU code are, so the runtime launches the arithmetic on lists on a GPU
     let mut generator = crate::codegen::Target::X64_WINDOWS.generator();

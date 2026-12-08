@@ -129,6 +129,9 @@ pub fn net_runtime(r#gen: &mut dyn AssemblyGenerator, used: &[&str]) {
     if uses("stone.net_lookup") {
         lookup(r#gen);
     }
+    if uses("stone.net_windows_roots") {
+        windows_roots(r#gen);
+    }
     if uses("stone.net_shm_create") {
         shm_create(r#gen);
     }
@@ -869,6 +872,90 @@ fn lookup(r#gen: &mut dyn AssemblyGenerator) {
     r#gen.emit("\tcall\t.Lfs_ok");
     r#gen.emit(&format!("\tjmp\t{label}_done"));
     routine_end(r#gen, label);
+}
+
+/// Emits `stone.net_windows_roots()`, `net_sys.windows_roots`: the certificates of Windows'
+/// `ROOT` store, each its length as 4 little-endian bytes and then its DER, in a new string, or
+/// an empty one if the store does not open.
+///
+/// It counts the bytes in one walk of the store and copies them in a second, dropping any
+/// certificate that no longer fits in case the store grew between them. Each Windows call
+/// changes only what a System V call may, and the routine follows the System V convention.
+fn windows_roots(r#gen: &mut dyn AssemblyGenerator) {
+    use super::gpu_windows::wide_quads;
+    use super::gui_windows::{enter, leave};
+    let saved = ["rbx", "r12", "r13", "r14", "r15"];
+    r#gen.emit("\t.section\t.rodata");
+    r#gen.emit("\t.p2align\t3");
+    r#gen.emit(".Lnet_root_store:");
+    for quad in wide_quads("ROOT") {
+        r#gen.emit(&format!("\t.quad\t{quad:#018x}"));
+    }
+    r#gen.emit("\t.text");
+    // rbx holds the store, r12 the size, r13 the certificate, r14 the string, r15 where to write
+    r#gen.emit("stone.net_windows_roots:");
+    enter(r#gen, &saved);
+    r#gen.emit("\tsub\trsp, 32");
+    r#gen.emit("\txor\tecx, ecx");
+    r#gen.emit("\tlea\trdx, [rip + .Lnet_root_store]");
+    r#gen.emit("\tcall\tCertOpenSystemStoreW");
+    r#gen.emit("\tmov\trbx, rax");
+    r#gen.emit("\txor\tr12d, r12d");
+    r#gen.emit("\ttest\trbx, rbx");
+    r#gen.emit("\tjz\t.Lnet_roots_sized");
+    r#gen.emit("\txor\tr13d, r13d");
+    r#gen.emit(".Lnet_roots_size:");
+    r#gen.emit("\tmov\trcx, rbx");
+    r#gen.emit("\tmov\trdx, r13");
+    r#gen.emit("\tcall\tCertEnumCertificatesInStore");
+    r#gen.emit("\tmov\tr13, rax");
+    r#gen.emit("\ttest\trax, rax");
+    r#gen.emit("\tjz\t.Lnet_roots_sized");
+    r#gen.emit("\tmov\teax, DWORD PTR [r13 + 16]"); // cbCertEncoded
+    r#gen.emit("\tadd\tr12, rax");
+    r#gen.emit("\tadd\tr12, 4");
+    r#gen.emit("\tjmp\t.Lnet_roots_size");
+    r#gen.emit(".Lnet_roots_sized:");
+    r#gen.emit("\tmov\trdi, r12");
+    r#gen.emit("\tcall\tstone.str_new");
+    r#gen.emit("\tmov\tr14, rax");
+    r#gen.emit("\tmov\tr15, rax");
+    r#gen.emit("\tadd\tr12, rax"); // the end of the room
+    r#gen.emit("\ttest\trbx, rbx");
+    r#gen.emit("\tjz\t.Lnet_roots_done");
+    r#gen.emit("\txor\tr13d, r13d");
+    r#gen.emit(".Lnet_roots_copy:");
+    r#gen.emit("\tmov\trcx, rbx");
+    r#gen.emit("\tmov\trdx, r13");
+    r#gen.emit("\tcall\tCertEnumCertificatesInStore");
+    r#gen.emit("\tmov\tr13, rax");
+    r#gen.emit("\ttest\trax, rax");
+    r#gen.emit("\tjz\t.Lnet_roots_close");
+    r#gen.emit("\tmov\tecx, DWORD PTR [r13 + 16]");
+    r#gen.emit("\tmov\trax, r12");
+    r#gen.emit("\tsub\trax, r15");
+    r#gen.emit("\tsub\trax, 4");
+    r#gen.emit("\tcmp\trcx, rax");
+    r#gen.emit("\tja\t.Lnet_roots_copy");
+    r#gen.emit("\tmov\tDWORD PTR [r15], ecx");
+    r#gen.emit("\tadd\tr15, 4");
+    r#gen.emit("\tmov\trsi, QWORD PTR [r13 + 8]"); // pbCertEncoded
+    r#gen.emit("\tmov\trdi, r15");
+    r#gen.emit("\trep movsb");
+    r#gen.emit("\tmov\tr15, rdi");
+    r#gen.emit("\tjmp\t.Lnet_roots_copy");
+    // the string is as long as what was written
+    r#gen.emit(".Lnet_roots_close:");
+    r#gen.emit("\tmov\trax, r15");
+    r#gen.emit("\tsub\trax, r14");
+    r#gen.emit("\tmov\tQWORD PTR [r14 - 16], rax");
+    r#gen.emit("\tmov\tbyte ptr [r15], 0");
+    r#gen.emit("\tmov\trcx, rbx");
+    r#gen.emit("\txor\tedx, edx");
+    r#gen.emit("\tcall\tCertCloseStore");
+    r#gen.emit(".Lnet_roots_done:");
+    r#gen.emit("\tmov\trax, r14");
+    leave(r#gen, &saved);
 }
 
 /// Emits a `close` of the socket or listener whose descriptor is in `reg`, whose result is

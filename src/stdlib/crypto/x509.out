@@ -1,0 +1,81 @@
+root_ec: p256 ca=true path=-1 usage=34304 server=true from=1735689600 to=2051222400 dns=[] ips=0 subject=25
+root_rsa: rsa 2048 010001 ca=true path=-1 usage=34304 server=true from=1735689600 to=2051222400 dns=[] ips=0 subject=26
+inter: rsa 2048 010001 ca=true path=0 usage=34304 server=true from=1735689600 to=2051222400 dns=[] ips=0 subject=34
+leaf_ec: p384 ca=false path=-1 usage=-1 server=true from=1735689600 to=2051222400 dns=['example.com', '*.example.com'] ips=2 subject=24
+leaf_pkcs: p256 ca=false path=-1 usage=-1 server=true from=1735689600 to=2051222400 dns=['pkcs.test'] ips=0 subject=22
+leaf_direct: p256 ca=false path=-1 usage=-1 server=true from=1735689600 to=2051222400 dns=['direct.test'] ips=0 subject=24
+leaf_expired: p256 ca=false path=-1 usage=-1 server=true from=1704067200 to=1735689600 dns=['expired.test'] ips=0 subject=25
+noca: p256 ca=false path=-1 usage=-1 server=true from=1735689600 to=2051222400 dns=[] ips=0 subject=21
+leaf_noca: p256 ca=false path=-1 usage=-1 server=true from=1735689600 to=2051222400 dns=['noca.test'] ips=0 subject=22
+sub: p256 ca=true path=-1 usage=34304 server=true from=1735689600 to=2051222400 dns=[] ips=0 subject=29
+leaf_deep: p256 ca=false path=-1 usage=-1 server=true from=1735689600 to=2051222400 dns=['deep.test'] ips=0 subject=22
+leaf_client: p256 ca=false path=-1 usage=-1 server=false from=1735689600 to=2051222400 dns=['client.test'] ips=0 subject=24
+nc: p256 ca=true path=-1 usage=34304 server=true from=1735689600 to=2051222400 dns=[] ips=0 subject=27
+leaf_nc_in: p256 ca=false path=-1 usage=-1 server=true from=1735689600 to=2051222400 dns=['a.allowed.test'] ips=0 subject=27
+leaf_nc_out: p256 ca=false path=-1 usage=-1 server=true from=1735689600 to=2051222400 dns=['evil.test'] ips=0 subject=22
+leaf_nc_ip: p256 ca=false path=-1 usage=-1 server=true from=1735689600 to=2051222400 dns=['ip.allowed.test'] ips=1 subject=28
+ku: p256 ca=true path=-1 usage=32768 server=true from=1735689600 to=2051222400 dns=[] ips=0 subject=28
+leaf_ku: p256 ca=false path=-1 usage=-1 server=true from=1735689600 to=2051222400 dns=['ku.test'] ips=0 subject=20
+leaf_critical: malformed certificate
+ISRG_Root_X1: rsa 4096 010001 ca=true path=-1 usage=1536 server=true from=1433415878 to=2064567878 dns=[] ips=0 subject=81
+ISRG_Root_X2: p384 ca=true path=-1 usage=1536 server=true from=1599177600 to=2231510400 dns=[] ips=0 subject=81
+DigiCert_Global_Root_G2: rsa 2048 010001 ca=true path=-1 usage=34304 server=true from=1375358400 to=2147169600 dns=[] ips=0 subject=99
+Amazon_Root_CA_1: rsa 2048 010001 ca=true path=-1 usage=34304 server=true from=1432598400 to=2147299200 dns=[] ips=0 subject=59
+root_ec signs itself: true
+root_rsa signs itself: true
+ISRG_Root_X1 signs itself: true
+ISRG_Root_X2 signs itself: true
+DigiCert_Global_Root_G2 signs itself: true
+Amazon_Root_CA_1 signs itself: true
+good: ok
+good wildcard: ok
+good address: ok
+good pkcs: ok
+good direct: ok
+wrong host: the certificate is not valid for 'a.b.example.com'
+wrong address: the certificate is not valid for '127.0.0.2'
+expired: the certificate has expired or is not yet valid
+not yet valid: the certificate has expired or is not yet valid
+unknown root: the certificate was signed by an unknown authority
+missing intermediate: the certificate was signed by an unknown authority
+not a CA: an issuing certificate is not a CA
+too deep: the certificate chain is longer than an issuer allows
+client only: the certificate is not for TLS servers
+constrained: ok
+outside constraints: the certificate names a host its issuer may not
+excluded address: the certificate names a host its issuer may not
+cannot sign: an issuing certificate may not sign certificates
+tampered: a certificate's signature does not verify
+critical: malformed certificate
+empty: the server sent no certificate
+example.com: true
+EXAMPLE.COM: true
+example.com.: true
+www.example.com: true
+a.b.example.com: false
+.example.com: false
+example.org: false
+127.0.0.1: true
+::1: true
+0:0::1: true
+127.0.0.2: false
+ample.com: false
+0
+11016
+-1
+24855
+-135080
+157419
+some(b'Man')
+some(b'Ma')
+some(b'M')
+some(b'')
+none
+none
+none
+file: 2
+directory: 2
+both: 2
+duplicates: 2
+windows: 2 true true
+missing: no trusted certificates: set SSL_CERT_FILE

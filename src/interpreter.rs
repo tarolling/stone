@@ -3618,6 +3618,9 @@ impl<'out> Interpreter<'out> {
             ("gui_sys.on_windows" | "net_sys.on_windows", []) => {
                 return Ok(Value::Bool(cfg!(windows)));
             }
+            ("net_sys.windows_roots", []) => {
+                return Ok(Value::Bytes(net::windows_roots().into()));
+            }
             ("net_sys.lookup", [Value::Str(host), Value::Str(name)]) => {
                 self.out.flush()?;
                 let found = net::lookup(name, host).map(|records| Value::Bytes(records.into()));

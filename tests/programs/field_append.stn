@@ -1,0 +1,56 @@
+// `+=` on a struct's string or bytes field grows it in place, and a copy taken before keeps what
+// it had: another variable, a list's element, or the same field read again
+struct buf:
+    data: bytes
+    text: str
+    count: int
+
+impl buf:
+    fn add(self, more: bytes):
+        self.data += more
+        self.text += "+"
+        self.count += 1
+
+    fn doubled(self):
+        self.text += self.text
+        self.data += self.data
+
+struct outer:
+    inner: buf
+
+impl outer:
+    fn add(self, more: bytes):
+        self.inner.add(more)
+
+fn filled(n: int) -> buf:
+    b = buf(data=b"", text="", count=0)
+    for i in range(n):
+        b.add(bytes([65 + i % 26]).unwrap())
+    ret b
+
+b = buf(data=b"ab", text="x", count=0)
+kept = b
+held = [b]
+b.data += b"cd"
+b.text += "yz"
+print(b, kept, held[0])
+
+b.add(b"!")
+b.doubled()
+print(b.data, b.text, b.count, kept.data, held[0].text)
+
+o = outer(inner=b)
+before = o
+o.add(b"?")
+o.inner.data += o.inner.data[0:2]
+print(o.inner.data, before.inner.data, b.data)
+
+// a global grows in place too
+g = buf(data=b"", text="", count=0)
+for i in range(1000):
+    g.data += b"0123456789"
+    g.text += "x"
+print(g.data.len(), g.text.len(), g.data[9990:10000])
+
+big = filled(3000)
+print(big.data.len(), big.text.len(), big.count, big.data[0:5], big.data[2995:3000])

@@ -30,9 +30,24 @@ struct Server {
 impl Server {
     /// Starts a server with the options `args`, whose files are in [`certificates`].
     fn start(args: &[&str]) -> Server {
+        Server::spawn(&["-rev", "-naccept", "2"], args)
+    }
+
+    /// Starts a server that answers each HTTP `GET` for two connections with a file of
+    /// [`certificates`], with the options `args`.
+    fn web(args: &[&str]) -> Server {
+        Server::spawn(&["-WWW", "-naccept", "2"], args)
+    }
+
+    /// Starts a server in [`certificates`] with the options `mode` and then `args`, whose files
+    /// are there.
+    fn spawn(mode: &[&str], args: &[&str]) -> Server {
         let dir = certificates();
         let mut command = Command::new("openssl");
-        command.args(["s_server", "-accept", "0", "-rev", "-naccept", "2"]);
+        command
+            .args(["s_server", "-accept", "0"])
+            .args(mode)
+            .current_dir(&dir);
         for arg in args {
             if arg.ends_with(".pem") || arg.ends_with(".key") {
                 command.arg(dir.join(arg));
@@ -357,4 +372,69 @@ fn tls_streams_follow_the_servers_key_updates() {
             "ok(some('first'))\nok(some('second'))\n"
         );
     }
+}
+
+/// Fetches a file over HTTPS, by the server's name and then by its address, printing what comes
+/// back.
+const FETCH: &str = r#"use http
+port = args()[0]
+match http.get("https://localhost:{port}/ca.pem"):
+    case ok(r):
+        print(r.status, r.reason, r.header("content-type"), r.text().unwrap().startswith("-----BEGIN"))
+    case err(e):
+        print(e)
+print(http.get("https://127.0.0.1:{port}/ca.pem").is_ok())
+"#;
+
+#[test]
+fn https_requests_work_alike_under_both_backends_against_openssl() {
+    if !has_openssl() {
+        eprintln!("skipping: OpenSSL 3's openssl is not on PATH");
+        return;
+    }
+    let dir = project("https_openssl", &[("main.stn", FETCH)]);
+    let build = Command::new(env!("CARGO_BIN_EXE_stone"))
+        .args(["build", "main.stn", "-o", "out"])
+        .current_dir(&dir)
+        .output()
+        .expect("stone should run");
+    assert!(build.status.success(), "{build:?}");
+    let roots = certificates().join("ca.pem");
+    let outputs = [true, false].map(|interpreted| {
+        // a server of its own per backend, as each takes one connection for each request
+        let server = Server::web(&["-cert", "ec.pem", "-key", "ec.key"]);
+        let mut command = if interpreted {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_stone"));
+            command.args(["run", "main.stn", "--"]);
+            command
+        } else {
+            Command::new(dir.join("out"))
+        };
+        command
+            .arg(server.port.to_string())
+            .current_dir(&dir)
+            .env("SSL_CERT_FILE", &roots)
+            .env_remove("SSL_CERT_DIR")
+            .env("STONE_LEAK_CHECK", "1")
+            .output()
+            .expect("the program should run")
+    });
+    assert_same_output(&outputs);
+    assert_eq!(
+        String::from_utf8_lossy(&outputs[0].stdout),
+        "200 ok some('text/plain') true\ntrue\n"
+    );
+}
+
+/// Fetches a page of a real site with the system's roots. Run it by hand with
+/// `cargo test https_requests_reach_real_sites -- --ignored`.
+#[test]
+#[ignore = "needs the internet"]
+fn https_requests_reach_real_sites() {
+    let source = "use http\n\
+                  r = http.get(\"https://example.com/\").unwrap()\n\
+                  print(r.status, \"Example Domain\" in r.text().unwrap())\n";
+    let (_, outputs) = run_and_build_env("https_live", source, |_| {}, &[]);
+    assert_same_output(&outputs);
+    assert_eq!(String::from_utf8_lossy(&outputs[0].stdout), "200 true\n");
 }

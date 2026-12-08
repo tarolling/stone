@@ -1,0 +1,86 @@
+// a server reads the requests net's sockets send and answers them, answering a malformed one
+// with an error of its own and dropping a connection that sends nothing
+use http
+use net
+
+// the raw response `raw` on one line, its line ends shown as `|`, and whether its date is
+// written as HTTP writes dates instead of the date itself
+fn shown(raw: str) -> str:
+    lines = []
+    for line in raw.split("\r\n"):
+        if line.startswith("Date: "):
+            lines.append("Date: <{line.len() == 35 and line.endswith(" GMT")}>")
+        else:
+            lines.append(line)
+    ret "|".join(lines)
+
+fn talk() -> result[int, str]:
+    srv = http.listen("127.0.0.1", 0)?
+    port = srv.port()
+
+    // a request with a query and headers, the value of one with spaces around it
+    c = net.connect("127.0.0.1", port)?
+    c.send("GET /hello/world?name=ann&x=1 HTTP/1.1\r\nHost: localhost\r\nX-Token:  abc \r\n\r\n")?
+    ex = srv.next()?
+    req = ex.request
+    print(req.method, req.url, req.path(), req.query()?, req.header("x-token"), req.body)
+    answer = http.response.new(200, "hi {req.query()?[0][1]}\n".bytes())
+    answer.set_header("Content-Type", "text/plain")
+    print(ex.respond(answer)?)
+    print(shown(c.read_all()?))
+
+    // a body of a known length, after a request to go on, which the server grants
+    c = net.connect("127.0.0.1", port)?
+    c.send("POST /submit HTTP/1.1\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\nab=cd")?
+    ex = srv.next()?
+    print(ex.request.method, ex.request.url, ex.request.text())
+    ex.respond(http.response.new(201, b""))?
+    print(shown(c.read_all()?))
+
+    // a body in chunks, with an extension and a trailer
+    c = net.connect("127.0.0.1", port)?
+    chunks = "4\r\nWiki\r\n5;ext=1\r\npedia\r\n0\r\nTrailer: x\r\n\r\n"
+    c.send("PUT /c HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n" + chunks)?
+    ex = srv.next()?
+    print(ex.request.method, ex.request.body, ex.request.header("trailer"))
+    echo = http.response.new(200, ex.request.body)
+    echo.set_header("Connection", "close")
+    echo.set_header("X-Count", "2")
+    ex.respond(echo)?
+    print(shown(c.read_all()?))
+
+    // HEAD gets the headers of the body it would get, but not the body
+    c = net.connect("127.0.0.1", port)?
+    c.send("HEAD / HTTP/1.0\r\n\r\n")?
+    ex = srv.next()?
+    ex.respond(http.response.new(200, b"twelve bytes"))?
+    print(shown(c.read_all()?))
+
+    // malformed requests get 400, a connection with no request gets nothing, and the server
+    // goes on to the next
+    bad = ["BLAH\r\n\r\n", "GET / HTTP/1.1\r\nContent-Length: ten\r\n\r\n", "GET / HTTP/1.1\r\nNoColon\r\n\r\n", "GET / HTTP/2\r\n\r\n", "POST / HTTP/1.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n", "PUT / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nxyz\r\n"]
+    clients = []
+    for raw in bad:
+        b = net.connect("127.0.0.1", port)?
+        b.send(raw)?
+        clients.append(b)
+    empty = net.connect("127.0.0.1", port)?
+    empty.close()
+    c = net.connect("127.0.0.1", port)?
+    c.send("DELETE /after HTTP/1.1\r\n\r\n")?
+    ex = srv.next()?
+    print(ex.request.method, ex.request.url)
+    ex.respond(http.response.new(204, b""))?
+    for b in clients:
+        print(shown(b.read_all()?))
+    print(shown(c.read_all()?))
+
+    srv.close()
+    print(srv.next().is_err())
+    ret ok(0)
+
+match talk():
+    case ok(_):
+        print("done")
+    case err(e):
+        print("failed:", e)

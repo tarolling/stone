@@ -1,0 +1,5 @@
+buf(data=b'abcd', text='xyz', count=0) buf(data=b'ab', text='x', count=0) buf(data=b'ab', text='x', count=0)
+b'abcd!abcd!' xyz+xyz+ 1 b'ab' x
+b'abcd!abcd!?ab' b'abcd!abcd!' b'abcd!abcd!'
+10000 1000 b'0123456789'
+3000 3000 3000 b'ABCDE' b'FGHIJ'

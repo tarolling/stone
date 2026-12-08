@@ -596,6 +596,7 @@ it and assign the result where 'add' is called
 | `socket.create_connection((host, port), timeout)`, `sock.sendall(b)`, `sock.recv(n)` | `net.connect(host, port)` or `net.connect_timeout(host, port, seconds)`, `c.send(text)` or `c.send_bytes(data)`, `c.read_line()`/`c.read()`/`c.read_all()` for text and `c.read_bytes(n)`/`c.read_exact(n)`/`c.read_all_bytes()` for bytes, each a `result`; `c.set_timeout(seconds)` |
 | `open(path, "rb").read()`, `open(path, "wb").write(b)` | `fs.read_bytes(path)`, `fs.write_bytes(path, data)`, `fs.append_bytes(path, data)` |
 | `socketserver`, `s.bind(...); s.listen(); s.accept()` | `l = net.listen(host, port)?` then `c = l.accept()?`, one connection at a time |
+| `requests.get(url)`, `requests.post(url, data=b, headers=h)`, `urllib.parse.quote` | `http.get(url)`, `http.post(url, body, content_type)` or `http.send(req)` after `req = http.request.new("POST", url)`, `http.quote`; `r.status`, `r.text()?`, `r.header("content-type")` |
 | `json.loads(s)`, `json.dumps(v)`, `json.dumps(v, indent=2)` | `json.parse(s)` (a `result[json.value, str]`), `json.write(v)` (compact), `json.pretty(v, 2)`; `v["k"]` is `json.get(v, "k")` and `v[0]` is `json.at(v, 0)`, both options |
 
 ## Builtins
@@ -651,6 +652,15 @@ Builtin modules, imported with `use math` (or `use math.sqrt`):
   `tls.stream` has a socket's methods plus `cipher_suite()`; they change the stream, so it is a
   value to keep in one variable (`s = tls.connect(h, 443)?` then `s.send(...)`). Errors start
   with `tls: `, such as `tls: the certificate is not valid for 'example.com'`
+- `http`: `get(url)`, `post(url, body, content_type)`, and `send(req)` give a
+  `result[http.response, str]` (fields `status`, `reason`, `headers`, `body: bytes`; methods
+  `header(name)`, `text()`, `ok()`), for `http://` and `https://` URLs, following redirects.
+  `http.request.new(method, url)` makes a request whose fields (`headers`, `body`, `timeout`,
+  `redirects`) and `set_header(name, value)` change it. A server: `srv = http.listen(host,
+  port)?`, then `ex = srv.next()?` gives `ex.request` and `ex.respond(http.response.new(200,
+  body))?` answers it, one request at a time, or `http.serve(host, port, handler)` with a
+  `fn(http.request) -> http.response`. `parse_url`, `quote`, `unquote`, `encode_query`, and
+  `parse_query` handle URLs. Errors of its own start with `http: `
 
 - `json`: `parse(text)` (a `result[json.value, str]`, strict RFC 8259, with errors such as
   `expected ',' or ']' at line 3, column 7`), `write(v)` (compact) and `pretty(v, indent)`, as

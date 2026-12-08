@@ -4,6 +4,7 @@ pub mod crypto;
 pub mod fs;
 pub mod gpu;
 pub mod gui;
+pub mod http;
 pub mod json;
 pub mod math;
 pub mod net;
@@ -85,12 +86,13 @@ pub static INTERNAL_MODULES: [BuiltinModule; 4] = [
 
 /// The modules that are part of stone but written in stone, by name with their source, which a
 /// program that uses one is linked with like a module file of its own.
-pub static SOURCE_MODULES: [(&str, &str); 5] = [
+pub static SOURCE_MODULES: [(&str, &str); 6] = [
     (net::MODULE, net::SOURCE),
     (gui::MODULE, gui::SOURCE),
     (json::MODULE, json::SOURCE),
     (thread::MODULE, thread::SOURCE),
     (tls::MODULE, tls::SOURCE),
+    (http::MODULE, http::SOURCE),
 ];
 
 /// The modules written in stone that only stone's own modules may use, as they may use

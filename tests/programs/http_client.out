@@ -1,0 +1,44 @@
+> GET /plain?x=1 HTTP/1.1 | Host: 127.0.0.1:<port> | User-Agent: stone | Accept-Encoding: identity | Connection: close | b''
+> POST /post HTTP/1.1 | Host: 127.0.0.1:<port> | User-Agent: stone | Accept-Encoding: identity | Connection: close | Content-Type: application/json | Content-Length: 7 | b'{"a":1}'
+> PUT /put HTTP/1.1 | Host: 127.0.0.1:<port> | Accept-Encoding: identity | Connection: close | User-Agent: tester | X-A: 1 | Content-Length: 3 | b'xyz'
+> GET /close HTTP/1.1 | Host: 127.0.0.1:<port> | User-Agent: stone | Accept-Encoding: identity | Connection: close | b''
+> HEAD /head HTTP/1.1 | Host: 127.0.0.1:<port> | User-Agent: stone | Accept-Encoding: identity | Connection: close | b''
+> GET /informational HTTP/1.1 | Host: 127.0.0.1:<port> | User-Agent: stone | Accept-Encoding: identity | Connection: close | b''
+> GET /r1 HTTP/1.1 | Host: 127.0.0.1:<port> | User-Agent: stone | Accept-Encoding: identity | Connection: close | b''
+> GET /r2 HTTP/1.1 | Host: 127.0.0.1:<port> | User-Agent: stone | Accept-Encoding: identity | Connection: close | b''
+> GET /r3?q=1 HTTP/1.1 | Host: 127.0.0.1:<port> | User-Agent: stone | Accept-Encoding: identity | Connection: close | b''
+> POST /form HTTP/1.1 | Host: 127.0.0.1:<port> | User-Agent: stone | Accept-Encoding: identity | Connection: close | Content-Type: application/x-www-form-urlencoded | Content-Length: 3 | b'a=1'
+> GET /after HTTP/1.1 | Host: 127.0.0.1:<port> | User-Agent: stone | Accept-Encoding: identity | Connection: close | b''
+> PUT /keep HTTP/1.1 | Host: 127.0.0.1:<port> | User-Agent: stone | Accept-Encoding: identity | Connection: close | Content-Length: 1 | b'b'
+> PUT /kept HTTP/1.1 | Host: 127.0.0.1:<port> | User-Agent: stone | Accept-Encoding: identity | Connection: close | Content-Length: 1 | b'b'
+> GET /stay HTTP/1.1 | Host: 127.0.0.1:<port> | User-Agent: stone | Accept-Encoding: identity | Connection: close | b''
+> GET /loop HTTP/1.1 | Host: 127.0.0.1:<port> | User-Agent: stone | Accept-Encoding: identity | Connection: close | b''
+> GET /loop HTTP/1.1 | Host: 127.0.0.1:<port> | User-Agent: stone | Accept-Encoding: identity | Connection: close | b''
+> GET /status HTTP/1.1 | Host: 127.0.0.1:<port> | User-Agent: stone | Accept-Encoding: identity | Connection: close | b''
+> GET /chunks HTTP/1.1 | Host: 127.0.0.1:<port> | User-Agent: stone | Accept-Encoding: identity | Connection: close | b''
+> GET /short HTTP/1.1 | Host: 127.0.0.1:<port> | User-Agent: stone | Accept-Encoding: identity | Connection: close | b''
+> GET /header HTTP/1.1 | Host: 127.0.0.1:<port> | User-Agent: stone | Accept-Encoding: identity | Connection: close | b''
+> GET /auth HTTP/1.1 | Host: 127.0.0.1:<port> | User-Agent: stone | Accept-Encoding: identity | Connection: close | Authorization: secret | b''
+> GET /moved HTTP/1.1 | Host: localhost:<port> | User-Agent: stone | Accept-Encoding: identity | Connection: close | b''
+200 OK 2 b'hello'
+201 Created 1 b''
+200 OK 1 b'abc0123456789'
+200 OK 0 b'until the end'
+200 OK 1 b''
+204 No Content 1 b''
+200 OK 1 b'done'
+200 OK 1 b'ok'
+200 OK 1 b''
+302 some('/x')
+http: too many redirects
+http: malformed status line
+http: malformed chunk size
+http: the connection closed before the whole message arrived
+http: malformed header
+200 OK 1 b''
+http: invalid URL 'nope'
+http: invalid URL 'https://'
+http: invalid header 'X'
+http: invalid method 'GET LOST'
+true
+done

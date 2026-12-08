@@ -1,0 +1,25 @@
+GET /hello/world?name=ann&x=1 /hello/world [('name', 'ann'), ('x', '1')] some('abc') b''
+127
+HTTP/1.1 200 OK|Date: <true>|Content-Type: text/plain|Content-Length: 7|Connection: close||hi ann
+
+POST /submit ok('ab=cd')
+HTTP/1.1 100 Continue||HTTP/1.1 201 Created|Date: <true>|Content-Length: 0|Connection: close||
+PUT b'Wikipedia' none
+HTTP/1.1 200 OK|Date: <true>|Connection: close|X-Count: 2|Content-Length: 9||Wikipedia
+HTTP/1.1 200 OK|Date: <true>|Content-Length: 12|Connection: close||
+DELETE /after
+HTTP/1.1 400 Bad Request|Date: <true>|Content-Type: text/plain; charset=utf-8|Content-Length: 29|Connection: close||http: malformed request line
+
+HTTP/1.1 400 Bad Request|Date: <true>|Content-Type: text/plain; charset=utf-8|Content-Length: 31|Connection: close||http: malformed Content-Length
+
+HTTP/1.1 400 Bad Request|Date: <true>|Content-Type: text/plain; charset=utf-8|Content-Length: 23|Connection: close||http: malformed header
+
+HTTP/1.1 505 HTTP Version Not Supported|Date: <true>|Content-Type: text/plain; charset=utf-8|Content-Length: 31|Connection: close||http: unsupported HTTP version
+
+HTTP/1.1 400 Bad Request|Date: <true>|Content-Type: text/plain; charset=utf-8|Content-Length: 48|Connection: close||http: both Content-Length and Transfer-Encoding
+
+HTTP/1.1 400 Bad Request|Date: <true>|Content-Type: text/plain; charset=utf-8|Content-Length: 27|Connection: close||http: malformed chunk size
+
+HTTP/1.1 204 No Content|Date: <true>|Connection: close||
+true
+done

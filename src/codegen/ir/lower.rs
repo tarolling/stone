@@ -4245,9 +4245,36 @@ impl<'a> Lowerer<'a> {
             self.store_location(location, &new, &kinds);
             return Ok(());
         }
+        let kind = RcKind::of(&ty);
+        if op == Operator::Add
+            && matches!(ty, Type::Str | Type::Bytes)
+            && let Location::Leaves(names) = &location
+            && let [name] = &names[..]
+            && self.is_counted_variable(name)
+        {
+            // the statement overwrites the field, so its reference goes to `stone.str_append`,
+            // which writes onto it when nothing else refers to it, after the value is read
+            let rhs = self.expr(value)?;
+            let old = self.location_values(&location)[0];
+            let name = name.clone();
+            if self.mark_moved(&name) {
+                let new = self.fresh();
+                self.push(Inst::Call {
+                    dsts: vec![new],
+                    callee: Callee::Runtime("stone.str_append"),
+                    args: vec![old, rhs],
+                });
+                self.release_temp(rhs);
+                self.store_location(location, &[Operand::Reg(new)], &[kind]);
+                return Ok(());
+            }
+            let new = self.binary(op, &ty, old, rhs, None);
+            self.take(new, kind);
+            self.store_location(location, &[new], &[kind]);
+            return Ok(());
+        }
         // borrowed, since nothing the value runs can change the variable holding it
         let old = self.location_values(&location)[0];
-        let kind = RcKind::of(&ty);
         let new = match &ty {
             Type::List(elem) => {
                 let float = **elem == Type::Float;

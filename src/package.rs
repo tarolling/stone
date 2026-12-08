@@ -553,7 +553,7 @@ mod tests {
             "[package]\nname = \"app\"\nversion = \"0.1\"\n\n[dependencies]\n\
              geo = { path = \"../geo\" }\n\
              mime = { github = \"alice/stone-mime\", version = \"1.2.0\" }\n\
-             http = { gitlab = \"group/sub/http\", version = \"0.4\", host = \"git.corp.com\" }\n",
+             smtp = { gitlab = \"group/sub/smtp\", version = \"0.4\", host = \"git.corp.com\" }\n",
         );
         assert_eq!(manifest.name.unwrap().0, "app");
         assert_eq!(manifest.version.unwrap().0, Version::new(0, 1, 0));
@@ -578,8 +578,8 @@ mod tests {
                     Some("1.2.0".into())
                 ),
                 (
-                    "http".into(),
-                    "gitlab:git.corp.com/group/sub/http".into(),
+                    "smtp".into(),
+                    "gitlab:git.corp.com/group/sub/smtp".into(),
                     Some("0.4.0".into())
                 ),
             ]

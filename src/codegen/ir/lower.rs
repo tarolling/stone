@@ -4254,6 +4254,29 @@ impl<'a> Lowerer<'a> {
         {
             // the statement overwrites the field, so its reference goes to `stone.str_append`,
             // which writes onto it when nothing else refers to it, after the value is read
+            if ty == Type::Bytes
+                && let Some(arg) = self.byte_piece(value)
+            {
+                let outer = std::mem::replace(&mut self.span, value.span);
+                let byte = self.expr(arg);
+                let byte = byte.inspect(|&byte| self.check_byte(byte));
+                self.span = outer;
+                let byte = byte?;
+                let old = self.location_values(&location)[0];
+                let name = name.clone();
+                // a field this code cannot move is retained, so the routine copies it
+                if !self.mark_moved(&name) {
+                    self.push(Inst::Retain { src: old });
+                }
+                let new = self.fresh();
+                self.push(Inst::Call {
+                    dsts: vec![new],
+                    callee: Callee::Runtime("stone.bytes_push"),
+                    args: vec![old, byte],
+                });
+                self.store_location(location, &[Operand::Reg(new)], &[kind]);
+                return Ok(());
+            }
             let rhs = self.expr(value)?;
             let old = self.location_values(&location)[0];
             let name = name.clone();
@@ -5936,9 +5959,24 @@ impl<'a> Lowerer<'a> {
         {
             return self.append_slice(sum, first, &movable, value, [lower, upper], into);
         }
+        // a piece `byte(e)` is its checked value alone, which `stone.bytes_push` appends
         let mut values = Vec::with_capacity(pieces.len());
+        let mut pushed = Vec::with_capacity(pieces.len());
         for piece in &pieces {
-            values.push(self.expr(piece)?);
+            match self.byte_piece(piece) {
+                Some(arg) => {
+                    let outer = std::mem::replace(&mut self.span, piece.span);
+                    let value = self.expr(arg);
+                    let value = value.inspect(|&value| self.check_byte(value));
+                    self.span = outer;
+                    values.push(value?);
+                    pushed.push(true);
+                }
+                None => {
+                    values.push(self.expr(piece)?);
+                    pushed.push(false);
+                }
+            }
         }
         let mut owned = match sum {
             Operand::Reg(reg) => self.owned.remove(&reg).is_some(),
@@ -5952,12 +5990,27 @@ impl<'a> Lowerer<'a> {
             owned = self.mark_moved(id);
         }
         let last = values.len() - 1;
-        for (i, value) in values.into_iter().enumerate() {
+        for (i, (value, pushed)) in values.into_iter().zip(pushed).enumerate() {
             let dst = if i == last {
                 self.dst(into)
             } else {
                 self.fresh()
             };
+            if pushed {
+                // the routine takes the sum's reference, so one this code does not own is
+                // retained first, and the routine copies it
+                if !owned {
+                    self.push(Inst::Retain { src: sum });
+                }
+                self.push(Inst::Call {
+                    dsts: vec![dst],
+                    callee: Callee::Runtime("stone.bytes_push"),
+                    args: vec![sum, value],
+                });
+                sum = Operand::Reg(dst);
+                owned = true;
+                continue;
+            }
             let routine = if owned {
                 "stone.str_append"
             } else {
@@ -5974,6 +6027,39 @@ impl<'a> Lowerer<'a> {
         }
         self.own(sum, RcKind::of(&ty));
         Ok(sum)
+    }
+
+    /// Returns the argument of `piece` when it is a call of the builtin `byte`, such as `e` in
+    /// `out + byte(e)`, which [`Lowerer::string_sum`] appends with `stone.bytes_push` rather than
+    /// making a one-byte value first.
+    fn byte_piece<'e>(&self, piece: &'e Expr) -> Option<&'e Expr> {
+        let ExprKind::Call {
+            func,
+            args,
+            keywords,
+        } = &piece.kind
+        else {
+            return None;
+        };
+        let ExprKind::Name { id, .. } = &func.kind else {
+            return None;
+        };
+        let builtin = id == "byte"
+            && keywords.is_empty()
+            && !self.context.conversions.contains_key(&piece.span)
+            && !self.context.indirect_calls.contains(&piece.span);
+        match &args[..] {
+            [arg] if builtin => Some(arg),
+            _ => None,
+        }
+    }
+
+    /// Fails with `stdlib::BYTE_RANGE` at the current span unless `value` is from 0 to 255, as
+    /// `byte` checks its argument.
+    fn check_byte(&mut self, value: Operand) {
+        let values = vec![value];
+        self.fail_unless_with(Cond::Ge, value, Operand::Imm(0), BYTE_RANGE, values.clone());
+        self.fail_unless_with(Cond::Le, value, Operand::Imm(255), BYTE_RANGE, values);
     }
 
     /// Lowers `first + source[lower:upper]` on bytes, whose `first` is already `sum`, through
@@ -8004,9 +8090,7 @@ impl<'a> Lowerer<'a> {
             "eof" => Ok(self.runtime_call("stone.eof", vec![], into)),
             "byte" => {
                 let value = self.expr(&args[0])?;
-                let values = vec![value];
-                self.fail_unless_with(Cond::Ge, value, Operand::Imm(0), BYTE_RANGE, values.clone());
-                self.fail_unless_with(Cond::Le, value, Operand::Imm(255), BYTE_RANGE, values);
+                self.check_byte(value);
                 // an entry of a table of immortal bytes, which releasing never frees
                 let result = self.runtime_call("stone.byte_value", vec![value], into);
                 self.own(result, kind);

@@ -74,6 +74,7 @@ pub const BYTES_ROUTINES: &[&str] = &[
     "stone.bytes_find",
     "stone.bytes_slice_of",
     "stone.bytes_append_slice",
+    "stone.bytes_push",
     "stone.bytes_check",
     "stone.bytes_from_list",
     "stone.gui_pack",

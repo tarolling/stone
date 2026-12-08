@@ -17,6 +17,8 @@ use crate::stdlib::gui::MAX_SCALED;
 /// - `stone.bytes_slice_of` returns the bytes the slice from `rsi` to `rdx` by `rcx` picks from
 ///   `rdi`, with the missing bounds in `r8`, as `stone.str_slice_of` takes them: `rdi` itself,
 ///   retained, if that is all of them, and otherwise new bytes
+/// - `stone.bytes_push` returns the bytes in `rdi`, which it owns, with the byte in `rsi` after
+///   them, written in place when nothing else refers to them
 /// - `stone.bytes_check` returns where the first value of the list of ints `rdi` that is not a
 ///   byte is, or -1
 /// - `stone.bytes_from_list` returns new bytes of the values of the list `rdi`, which
@@ -117,6 +119,9 @@ pub fn bytes_runtime(r#gen: &mut dyn AssemblyGenerator, used: &[&str]) {
     }
     if uses("stone.bytes_append_slice") {
         append_slice(r#gen);
+    }
+    if uses("stone.bytes_push") {
+        push(r#gen);
     }
     if uses("stone.bytes_check") {
         // rcx holds the count, rsi the values, and rax the position
@@ -525,6 +530,85 @@ fn append_slice(r#gen: &mut dyn AssemblyGenerator) {
         r#gen.emit(&format!("\tpop\t{reg}"));
     }
     r#gen.emit("\tpop\trbp");
+    r#gen.emit("\tret");
+}
+
+/// Emits `stone.bytes_push`, which appends the byte in `rsi` to the bytes in `rdi`, which it
+/// owns, and returns them: in place when nothing else refers to them and their block has room
+/// (growing it to at least twice its size otherwise, as `stone.str_append` does), else as new
+/// bytes, releasing `rdi`.
+///
+/// For example, `b"ab"` with a count of 1 in a 64-byte block and `rsi` 99 becomes `b"abc"` in the
+/// same block.
+fn push(r#gen: &mut dyn AssemblyGenerator) {
+    // r8 holds the length, and rdx the bytes the block holds past its header
+    r#gen.emit("stone.bytes_push:");
+    r#gen.emit("\tcmp\tQWORD PTR [rdi - 8], 1");
+    r#gen.emit("\tjne\t.Lbytes_push_copy");
+    r#gen.emit("\tmov\tr8, QWORD PTR [rdi - 16]");
+    r#gen.emit("\tmov\trcx, QWORD PTR [rdi - 24]");
+    r#gen.emit("\tmov\trdx, rcx");
+    r#gen.emit(&format!(
+        "\tcmp\trcx, {}",
+        crate::codegen::context::LARGEST_CLASS
+    ));
+    r#gen.emit("\tja\t.Lbytes_push_room");
+    r#gen.emit("\tmov\tedx, 1");
+    super::builtins::shift_by_cl(r#gen, "shl", "rdx");
+    r#gen.emit(".Lbytes_push_room:");
+    r#gen.emit("\tsub\trdx, 8");
+    // the length, the count, the bytes, the new one, and a terminator
+    r#gen.emit("\tlea\trax, [r8 + 18]");
+    r#gen.emit("\tcmp\trax, rdx");
+    r#gen.emit("\tja\t.Lbytes_push_grow");
+    r#gen.emit(".Lbytes_push_write:");
+    r#gen.emit("\tmov\tbyte ptr [rdi + r8], sil");
+    r#gen.emit("\tmov\tbyte ptr [rdi + r8 + 1], 0");
+    r#gen.emit("\tinc\tr8");
+    r#gen.emit("\tmov\tQWORD PTR [rdi - 16], r8");
+    r#gen.emit("\tmov\trax, rdi");
+    r#gen.emit("\tret");
+    r#gen.emit(".Lbytes_push_grow:");
+    r#gen.emit("\tpush\trbx");
+    r#gen.emit("\tpush\tr12");
+    r#gen.emit("\tmov\trbx, r8");
+    r#gen.emit("\tmov\tr12, rsi");
+    r#gen.emit("\tadd\trdx, rdx");
+    r#gen.emit("\tmov\trsi, rax");
+    r#gen.emit("\tcmp\trsi, rdx");
+    r#gen.emit("\tcmovb\trsi, rdx");
+    r#gen.emit("\tsub\trdi, 16");
+    r#gen.emit("\tcall\tstone.mem_realloc");
+    r#gen.emit("\tlea\trdi, [rax + 16]");
+    r#gen.emit("\tmov\tr8, rbx");
+    r#gen.emit("\tmov\trsi, r12");
+    r#gen.emit("\tpop\tr12");
+    r#gen.emit("\tpop\trbx");
+    r#gen.emit("\tjmp\t.Lbytes_push_write");
+    // something else refers to the bytes, so they and the new one go into new bytes
+    r#gen.emit(".Lbytes_push_copy:");
+    r#gen.emit("\tpush\trbx");
+    r#gen.emit("\tpush\tr12");
+    r#gen.emit("\tmov\trbx, rdi");
+    r#gen.emit("\tmov\tr12, rsi");
+    r#gen.emit("\tmov\trdi, QWORD PTR [rbx - 16]");
+    r#gen.emit("\tinc\trdi");
+    r#gen.emit("\tcall\tstone.str_new");
+    r#gen.emit("\tmov\trdi, rax");
+    r#gen.emit("\tmov\trsi, rbx");
+    r#gen.emit("\tmov\trcx, QWORD PTR [rbx - 16]");
+    super::builtins::copy_bytes(r#gen, ".Lbytes_push_old");
+    r#gen.emit("\tmov\trdx, r12");
+    r#gen.emit("\tmov\tbyte ptr [rdi], dl");
+    r#gen.emit("\tdec\tQWORD PTR [rbx - 8]");
+    r#gen.emit("\tjnz\t.Lbytes_push_kept");
+    r#gen.emit("\tpush\trax");
+    r#gen.emit("\tmov\trax, rbx");
+    r#gen.emit("\tcall\tstone.free_str");
+    r#gen.emit("\tpop\trax");
+    r#gen.emit(".Lbytes_push_kept:");
+    r#gen.emit("\tpop\tr12");
+    r#gen.emit("\tpop\trbx");
     r#gen.emit("\tret");
 }
 

@@ -33,6 +33,7 @@ exclude_patterns = [
     "_build",
     "agents",
     "grammar",
+    "internals",
     "examples",
     "ARCHITECTURE.md",
     "requirements.txt",

@@ -48,8 +48,9 @@ __pycache__/
 # Graphify
 graphify-out
 
-# claude
-.claude/
+# claude: local settings stay private, but the skills are recipes for every contributor
+.claude/*
+!.claude/skills/
 
 # tests
 stone-tests/

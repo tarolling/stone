@@ -49,6 +49,12 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
   `gpu/measured` under stone's home directory for that GPU and driver, so every later program
   knows which lists are worth a launch from its start. `STONE_GPU_CACHE_DIR` moves the file,
   `STONE_GPU_CACHE=off` keeps none, and `stone clean --cache` removes it.
+- A built program no longer passes the fields a method leaves alone in and back out of every
+  call that changes `self` (or of any function that returns a parameter unchanged), so methods
+  on wide structs cost what their work costs. deflate-stone's compressor got 1.1x to 1.9x faster.
+- `out += byte(x)` appends one byte in place through a single runtime call, and
+  `out += out[a:b]` with `0 <= a <= b <= out.len()` skips normalizing its bounds, in built
+  programs. deflate-stone's decompressor got up to 2.6x faster.
 
 ### Removed
 

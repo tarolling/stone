@@ -201,7 +201,9 @@ the variable being assigned and nothing else refers to its list, so it allocates
 Adding to a string or bytes the same way, as in `s += t` in a loop or `s = s + a + b`, writes
 onto the string in place when nothing else refers to it, growing its block to at least twice
 its size when it is full, so building text a piece at a time takes time in proportion to its
-length in both backends, with no builder type to ask for. A map of at most eight entries
+length in both backends, with no builder type to ask for. Appending one byte, `b += byte(x)`, is
+one runtime call that writes the byte in place, and appending a slice of bytes, `out += out[a:b]`,
+copies the slice straight onto the end. A map of at most eight entries
 keeps no hash table until it grows past that, and a lookup compares its keys in turn, so the
 many small maps a program such as a JSON reader makes cost neither the table's memory nor its
 hashing.
@@ -212,7 +214,10 @@ field's variable, and a field holding a list follows the rules for lists, includ
 a call that replaces it (`p.items = f(p.items)`). A method that changes `self` takes the
 receiver's values moved in, as from a variable at its last use, and returns them after its result
 for the caller to store back where they came from, a variable, an element, or a field, so
-`stack.push(x)` changes the stack in place; a method that only reads `self` borrows it. Enum
+`stack.push(x)` changes the stack in place; a method that only reads `self` borrows it. The
+values such a method never changes are not passed at all in built programs: the caller keeps
+them where they were, so a method that touches one field of a wide struct moves only that field.
+Enum
 values never change
 either, so they are shared freely: each is stored once, with a count of the variables that hold
 it, and a `match` hands out its values with a reference each.

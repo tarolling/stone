@@ -2524,3 +2524,70 @@ use thread
 
 print(thread.map([1, 2, 3, 4], |x| x * x))   // [1, 4, 9, 16]
 ```
+
+## The `tls` module
+
+`tls` makes TLS 1.3 connections, the encryption behind `https://`. Import it like a builtin
+module, with `use tls` to call `tls.connect(host, port)`. Like `net`, it is written in stone,
+over `net`'s sockets, so it behaves alike under `stone run` and in a built program. A file named
+`tls.stn` next to the entry file cannot be imported.
+
+A connection checks that the server's certificate names the host and leads to a certificate the
+system trusts: those of the file `SSL_CERT_FILE` names and the directory `SSL_CERT_DIR` names
+(its `.pem` and `.crt` files), if either is set; else, on Windows, the system's `ROOT` store,
+and elsewhere the first of `/etc/ssl/certs/ca-certificates.crt`,
+`/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/ca-bundle.pem`, and `/etc/ssl/cert.pem` that
+exists, else the files of `/etc/ssl/certs`. With none, connecting fails with
+`tls: no trusted certificates: set SSL_CERT_FILE`. Windows adds roots to its store as programs
+need them, so a root nothing on the machine has used yet may be missing.
+
+The client offers the cipher suites `TLS_CHACHA20_POLY1305_SHA256`, `TLS_AES_128_GCM_SHA256`,
+and `TLS_AES_256_GCM_SHA384`, key exchange over X25519 or P-256, and accepts certificates signed
+with ECDSA (P-256 and P-384) or RSA. It does not resume sessions, send a certificate of its own,
+or speak TLS 1.2 or earlier. Errors start with `tls: `, as `tls: the certificate is not valid
+for 'example.com'`, and an alert the server sends names it and the host, as
+`tls: handshake_failure from 'example.com'`. Public-key arithmetic is slow under `stone run`,
+where checking a certificate chain can take seconds; a built program connects in milliseconds.
+
+A connection is a `tls.stream`, whose methods are a socket's: `send`, `send_bytes`,
+`read_line`, `read`, `read_all`, `read_bytes`, `read_exact`, `read_all_bytes`, `set_timeout`,
+and `close`, which tells the server no more data comes before closing. They keep the
+connection's state in the stream, so each changes it as `append` changes a list, and a stream,
+unlike a socket, is a value: a copy does not share the connection's state. `s.cipher_suite()`
+gives the suite in use.
+
+```stone
+use tls
+
+match tls.connect("example.com", 443):
+    case ok(s):
+        s.send("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n").unwrap()
+        print(s.read_line())   // ok(some('HTTP/1.1 200 OK'))
+        s.close()
+    case err(e):
+        print(e)
+```
+
+### `tls.connect`
+
+```text
+tls.connect(host: str, port: int) -> result[stream, str]
+```
+
+Connects to port `port` of `host`, as `net.connect` does, and makes the connection secure.
+
+### `tls.connect_timeout`
+
+```text
+tls.connect_timeout(host: str, port: int, seconds: float) -> result[stream, str]
+```
+
+Connects as `tls.connect` does, giving up connecting, and each wait after it, after `seconds`.
+
+### `tls.wrap`
+
+```text
+tls.wrap(s: socket, host: str) -> result[stream, str]
+```
+
+Makes the open connection `s` to `host` secure, as a protocol does after its `STARTTLS`.

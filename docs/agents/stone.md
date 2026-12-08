@@ -644,7 +644,13 @@ Builtin modules, imported with `use math` (or `use math.sqrt`):
   `set_timeout(seconds)`, and `close()`.
   Both are types for signatures (`fn serve(l: listener)`), copies share the connection, and each
   closes by itself right after the last statement that uses it. `connect_unix(path)` connects
-  to a Unix socket, and `ready(s, seconds)` (a bool) says whether a read would not wait. No TLS
+  to a Unix socket, and `ready(s, seconds)` (a bool) says whether a read would not wait
+- `tls`: `connect(host, port)` (a `result[tls.stream, str]`), `connect_timeout(host, port,
+  seconds)`, and `wrap(s, host)` over an open socket make TLS 1.3 connections, checking the
+  certificate against the system's trusted roots (or `SSL_CERT_FILE`) and the host. A
+  `tls.stream` has a socket's methods plus `cipher_suite()`; they change the stream, so it is a
+  value to keep in one variable (`s = tls.connect(h, 443)?` then `s.send(...)`). Errors start
+  with `tls: `, such as `tls: the certificate is not valid for 'example.com'`
 
 - `json`: `parse(text)` (a `result[json.value, str]`, strict RFC 8259, with errors such as
   `expected ',' or ']' at line 3, column 7`), `write(v)` (compact) and `pretty(v, indent)`, as

@@ -15,6 +15,11 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
 - `os.random_bytes(n)` returns `n` random bytes from the operating system (`getrandom`,
   `getentropy`, or `BCryptGenRandom`), fit for keys and tokens, which `random.seed` never makes
   repeat.
+- The `tls` module makes TLS 1.3 connections (`tls.connect`, `tls.connect_timeout`, and
+  `tls.wrap` for a socket already open), checking the server's certificate against the system's
+  trusted certificates (`SSL_CERT_FILE` and `SSL_CERT_DIR`, the usual bundle files, or Windows'
+  root store) and the host name. A `tls.stream` sends and reads as a socket does. It is written in
+  stone, cryptography included, so both backends speak it alike and programs still need no libc.
 
 ### Changed
 

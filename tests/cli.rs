@@ -2554,6 +2554,10 @@ fn file_errors_are_worded_the_same_in_both_backends() {
 #[path = "cli/unix.rs"]
 mod unix;
 
+/// Tests of the `tls` module against `openssl s_server`.
+#[path = "cli/tls.rs"]
+mod tls;
+
 /// Tests of the optimizer's cache.
 #[path = "cli/cache.rs"]
 mod cache;

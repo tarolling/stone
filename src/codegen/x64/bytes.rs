@@ -457,8 +457,24 @@ fn append_slice(r#gen: &mut dyn AssemblyGenerator) {
     r#gen.emit("\tmov\tr9, QWORD PTR [rsi - 16]");
     r#gen.emit("\tmov\trsi, rdx");
     r#gen.emit("\tmov\trdx, rcx");
+    // both bounds given with 0 <= start <= stop <= len, as inflate's copies are, need no
+    // normalizing
+    r#gen.emit("\ttest\tr8, 3");
+    r#gen.emit("\tjnz\t.Lbytes_append_slice_general");
+    r#gen.emit("\ttest\trsi, rsi");
+    r#gen.emit("\tjs\t.Lbytes_append_slice_general");
+    r#gen.emit("\tcmp\trsi, rdx");
+    r#gen.emit("\tjg\t.Lbytes_append_slice_general");
+    r#gen.emit("\tcmp\trdx, r9");
+    r#gen.emit("\tjg\t.Lbytes_append_slice_general");
+    r#gen.emit("\tmov\tr12, rsi");
+    r#gen.emit("\tmov\tr14, rdx");
+    r#gen.emit("\tsub\tr14, rsi");
+    r#gen.emit("\tjmp\t.Lbytes_append_slice_picked");
+    r#gen.emit(".Lbytes_append_slice_general:");
     r#gen.emit("\tor\tr8, 4");
     super::builtins::slice_bounds(r#gen, "bytes_append_slice");
+    r#gen.emit(".Lbytes_append_slice_picked:");
     r#gen.emit("\tmov\trax, r15");
     r#gen.emit("\ttest\tr14, r14");
     r#gen.emit("\tjz\t.Lbytes_append_slice_end");

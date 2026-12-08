@@ -474,8 +474,22 @@ fn append_slice(r#gen: &mut dyn AssemblyGenerator) {
     r#gen.emit("\tldur\tx9, [x1, #-16]");
     r#gen.emit("\tmov\tx1, x2");
     r#gen.emit("\tmov\tx2, x3");
+    // both bounds given with 0 <= start <= stop <= len, as inflate's copies are, need no
+    // normalizing
+    r#gen.emit("\ttst\tx4, #3");
+    r#gen.emit("\tb.ne\t.Lbytes_append_slice_general");
+    r#gen.emit("\ttbnz\tx1, #63, .Lbytes_append_slice_general");
+    r#gen.emit("\tcmp\tx1, x2");
+    r#gen.emit("\tb.gt\t.Lbytes_append_slice_general");
+    r#gen.emit("\tcmp\tx2, x9");
+    r#gen.emit("\tb.gt\t.Lbytes_append_slice_general");
+    r#gen.emit("\tmov\tx20, x1");
+    r#gen.emit("\tsub\tx22, x2, x1");
+    r#gen.emit("\tb\t.Lbytes_append_slice_picked");
+    r#gen.emit(".Lbytes_append_slice_general:");
     r#gen.emit("\torr\tx4, x4, #4");
     super::builtins::slice_bounds(r#gen, "bytes_append_slice");
+    r#gen.emit(".Lbytes_append_slice_picked:");
     r#gen.emit("\tmov\tx0, x23");
     r#gen.emit("\tcbz\tx22, .Lbytes_append_slice_end");
     r#gen.emit("\tldur\tx24, [x23, #-16]");

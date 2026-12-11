@@ -8,7 +8,6 @@
 // shown.
 
 use fs
-use gui.canvas
 use gui.event
 use gui_keys
 use gui_sys
@@ -302,14 +301,15 @@ impl link:
                 self.step()
         ret self.events()
 
-    // Shows `c` in the window, its top left pixel at the window's. What the window has outside
-    // `c` stays as it was. With Present, `c` goes into a pixmap that the server puts on the
-    // window at its next vblank.
-    fn show(self, c: canvas):
+    // Shows the canvas `canvas_width` by `canvas_height` whose colors are `pixels` in the
+    // window, its top left pixel at the window's. What the window has outside it stays as it
+    // was. With Present, the image goes into a pixmap that the server puts on the window at its
+    // next vblank.
+    fn show(self, pixels: list[int], canvas_width: int, canvas_height: int):
         // the image in the screen's pixels, as far as the canvas reaches into the window, which
         // is the canvas itself at 100%
-        width = reach(c.width, self.extent[0], self.screen[0])
-        height = reach(c.height, self.extent[1], self.screen[1])
+        width = reach(canvas_width, self.extent[0], self.screen[0])
+        height = reach(canvas_height, self.extent[1], self.screen[1])
         if not self.open or width <= 0 or width > 32767 or height <= 0:
             ret
         rows = height.min(32767)
@@ -317,10 +317,10 @@ impl link:
         if self.setup.msb:
             format = 1
         image = b""
-        if width == c.width and height == c.height:
-            image = gui_sys.pack(c.pixels, 0, width * rows, format)
+        if width == canvas_width and height == canvas_height:
+            image = gui_sys.pack(pixels, 0, width * rows, format)
         else:
-            image = gui_sys.pack_scaled(c.pixels, c.width, c.height, width, height, format)
+            image = gui_sys.pack_scaled(pixels, canvas_width, canvas_height, width, height, format)
             image = image[:width * rows * 4]
         drawable = self.setup.id
         pixmap = -1
@@ -347,8 +347,8 @@ impl link:
             head = put16(head, 0)
             head = put16(head, y)
             head.extend([0, self.setup.depth, 0, 0])
-            pixels = image[y * width * 4:(y + n) * width * 4]
-            match self.conn.send_bytes(bytes(head).unwrap() + pixels):
+            strip = image[y * width * 4:(y + n) * width * 4]
+            match self.conn.send_bytes(bytes(head).unwrap() + strip):
                 case ok(_):
                     y += n
                 case err(e):

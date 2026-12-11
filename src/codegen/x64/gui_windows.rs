@@ -21,6 +21,7 @@
 //! - `[p + 120]`: the title in UTF-16, from `stone.mem_alloc`, while the thread opens the window
 //! - `[p + 128]` and `[p + 136]`: the width and height asked for, in logical pixels
 //! - `[p + 144]`: why opening the window failed, a Win32 error code
+//! - `[p + 152]`: 1 while the GPU presents to the window (`gui_vk`), so it is never painted, or 0
 //!
 //! The window's thread calls nothing of the runtime's, whose allocator is not safe to call from
 //! two threads: its blocks come from the process heap. The window's `GWLP_USERDATA` points to
@@ -35,7 +36,7 @@ use crate::codegen::AssemblyGenerator;
 pub const WINDOW_TAG: i64 = -3;
 
 /// The slots of a window after its tag and kinds.
-const WINDOW_SLOTS: i64 = 17;
+const WINDOW_SLOTS: i64 = 18;
 
 /// UTF-8's code page, which `MultiByteToWideChar` takes.
 const CP_UTF8: i64 = 65001;
@@ -88,6 +89,9 @@ const THREAD_STACK: i64 = 0x40000;
 ///   it in the window `rdi`
 /// - `stone.win_set_title` sets the title of `rdi` to `rsi`
 /// - `stone.win_close` closes the window `rdi`
+/// - `stone.win_handle` returns the Win32 window of `rdi`, or 0 if it is closed
+/// - `stone.win_presenting` marks whether the GPU presents to the window `rdi` (`rsi` is 1 if
+///   it does), which is then never painted
 ///
 /// They need the fs routines' `.Lfs_ok` and `.Lfs_err`, the shims' `.Lwin_map` and
 /// `.Lwin_errno`, the string and enum runtimes, and the allocator. The window's thread, its
@@ -141,6 +145,23 @@ pub fn window_runtime(r#gen: &mut dyn AssemblyGenerator, used: &[&str]) {
         r#gen.emit("\tmov\trbx, rdi");
         destroy(r#gen, "rbx", ".Lwin_close");
         leave(r#gen, &["rbx"]);
+    }
+    if uses("stone.win_handle") {
+        r#gen.emit("stone.win_handle:");
+        r#gen.emit("\tmov\trax, QWORD PTR [rdi + 16]");
+        r#gen.emit("\tret");
+    }
+    if uses("stone.win_presenting") {
+        // the lock keeps the flag from changing while the window's thread paints
+        r#gen.emit("stone.win_presenting:");
+        enter(r#gen, &["rbx", "r12"]);
+        r#gen.emit("\tsub\trsp, 32");
+        r#gen.emit("\tmov\trbx, rdi");
+        r#gen.emit("\tmov\tr12, rsi");
+        lock(r#gen, "rbx", "AcquireSRWLockExclusive");
+        r#gen.emit("\tmov\tQWORD PTR [rbx + 152], r12");
+        lock(r#gen, "rbx", "ReleaseSRWLockExclusive");
+        leave(r#gen, &["rbx", "r12"]);
     }
 }
 
@@ -552,6 +573,9 @@ fn paint(r#gen: &mut dyn AssemblyGenerator) {
     r#gen.emit("\tmov\trbx, rdx");
     r#gen.emit("\tmov\trsi, rcx");
     r#gen.emit("\tmov\trdi, r8");
+    // the GPU puts the inside on the screen while it presents, so nothing paints over it
+    r#gen.emit("\tcmp\tQWORD PTR [rbx + 152], 0");
+    r#gen.emit("\tjne\t.Lwin_paint_done");
     r#gen.emit("\tmov\trcx, rdi");
     r#gen.emit("\tlea\trdx, [rsp + 160]");
     r#gen.emit("\tcall\tGetClientRect");
@@ -1003,4 +1027,34 @@ pub fn free_handle(r#gen: &mut dyn AssemblyGenerator, label: &str) {
         ));
     }
     leave(r#gen, &saved);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codegen::Target;
+    use crate::codegen::x64::X64Generator;
+
+    #[test]
+    fn a_window_the_gpu_presents_to_is_never_painted() {
+        let mut generator = X64Generator::for_target(Target::X64_WINDOWS);
+        window_runtime(
+            &mut generator,
+            &["stone.win_open", "stone.win_handle", "stone.win_presenting"],
+        );
+        let text = &generator.output;
+        for piece in [
+            // the handle gives the window itself
+            "stone.win_handle:\n\tmov\trax, QWORD PTR [rdi + 16]\n\tret\n",
+            // the flag changes under the lock the painting holds
+            "\tcall\tAcquireSRWLockExclusive\n\tmov\tQWORD PTR [rbx + 152], r12\n",
+            // painting stops at once while the flag is set
+            "\tcmp\tQWORD PTR [rbx + 152], 0\n\tjne\t.Lwin_paint_done\n",
+            // a new window's slots, the flag's among them, start at 0
+            &format!("\tmov\tedx, {WINDOW_SLOTS}\n"),
+        ] {
+            assert!(text.contains(piece), "{piece:?} in {text}");
+        }
+        assert_eq!(16 + 8 * (WINDOW_SLOTS - 1), 152);
+    }
 }

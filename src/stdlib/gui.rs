@@ -45,7 +45,7 @@ pub const SYS_MODULE: &str = "gui_sys";
 /// What the internal module is for.
 pub const SYS_MODULE_DOC: &str = "The native routines behind the builtin `gui` module.";
 
-pub static SYS_DOCS: [BuiltinDoc; 13] = [
+pub static SYS_DOCS: [BuiltinDoc; 16] = [
     BuiltinDoc {
         name: "gui_sys.pack",
         signature: "gui_sys.pack(pixels: list[int], start: int, count: int, format: int) -> \
@@ -92,6 +92,13 @@ pub static SYS_DOCS: [BuiltinDoc; 13] = [
                       as it is built, so an `if` on it keeps only the code for its system.",
     },
     BuiltinDoc {
+        name: "gui_sys.gpu",
+        signature: "gui_sys.gpu() -> bool",
+        description: "Returns whether `gui` may draw on a GPU: a constant, false under `stone \
+                      run`, for macOS, with `--no-gpu`, and in a program that starts tasks, so \
+                      an `if` on it keeps the GPU's code only where it can run.",
+    },
+    BuiltinDoc {
         name: "gui_sys.window_open",
         signature: "gui_sys.window_open(title: str, width: int, height: int, dpi: int) -> \
                     result[native_window, str]",
@@ -129,6 +136,19 @@ pub static SYS_DOCS: [BuiltinDoc; 13] = [
         name: "gui_sys.window_close",
         signature: "gui_sys.window_close(w: native_window)",
         description: "Closes `w`.",
+    },
+    BuiltinDoc {
+        name: "gui_sys.window_handle",
+        signature: "gui_sys.window_handle(w: native_window) -> int",
+        description: "Returns the Win32 window (`HWND`) of `w`, or 0 once it is closed, for a \
+                      GPU to present to.",
+    },
+    BuiltinDoc {
+        name: "gui_sys.window_presenting",
+        signature: "gui_sys.window_presenting(w: native_window, on: bool)",
+        description: "Marks whether a GPU presents to `w`: while it does, `w` paints nothing, \
+                      so it never covers what the GPU shows; `window_show` paints again once \
+                      `on` is false.",
     },
 ];
 

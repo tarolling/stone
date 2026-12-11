@@ -782,8 +782,9 @@ print(json.parse("[1,]"))         // err('expected a value at line 1, column 4')
 ```
 
 `gui` draws on canvases (`gui.blank(w, h, color)`, colors from `gui.rgb(r, g, b)`) and shows
-them in windows over Wayland or X11, or as Win32 windows on Windows. A canvas is a value with `width`, `height`, and `pixels`, and its
-methods draw on it in place:
+them in windows over Wayland or X11, or as Win32 windows on Windows. A canvas is a value with
+`width` and `height`; its pixels are private (`c.pixels()` returns them as a list,
+`gui.from_pixels(w, h, pixels)` makes a canvas of them), and its methods draw on it in place:
 
 ```stone
 use gui
@@ -813,7 +814,9 @@ A program is an entry file plus the `.stn` files it uses, named by path from the
 directory: `geometry/shapes.stn` is `use geometry.shapes`, called as `shapes.area(r)`, or
 `use geometry.shapes.area` to call `area(r)`. Only `pub fn`, `pub const`, `pub struct`,
 `pub enum`, and `pub trait` are visible to other files, a constant read as `shapes.unit` or,
-after `use geometry.shapes.unit`, `unit`. A module other than the entry file holds only `use`,
+after `use geometry.shapes.unit`, `unit`. A struct's fields and methods are visible wherever the
+struct is, except those whose names start with `_`, which only the struct's own file uses (and
+only it then makes a value of the struct). A module other than the entry file holds only `use`,
 `fn`, `const`, `struct`, `enum`, `trait`, and `impl`, never top-level statements. A program of several
 files conventionally starts at `main.stn`.
 

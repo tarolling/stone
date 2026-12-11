@@ -248,6 +248,8 @@ struct State {
     image: Image,
     /// The DPI the window is drawn at.
     dpi: u32,
+    /// Whether a GPU presents to the window, which is then never painted.
+    presenting: bool,
 }
 
 #[derive(Default)]
@@ -478,6 +480,16 @@ impl NativeWindow {
         }
     }
 
+    /// Returns the Win32 window, or 0 once it is closed.
+    pub fn handle(&self) -> i64 {
+        self.window as i64
+    }
+
+    /// Marks whether a GPU presents to the window, which is then never painted.
+    pub fn set_presenting(&mut self, on: bool) {
+        lock(&self.shared).presenting = on;
+    }
+
     /// Sets the window's title.
     pub fn set_title(&mut self, title: &str) {
         if self.window != 0 {
@@ -510,6 +522,10 @@ impl Drop for NativeWindow {
 /// A canvas as big as the window's inside, in logical pixels, covers all of it, so at a scale
 /// such as 150% its pixels are one or two screen pixels across, the nearest one to each.
 unsafe fn paint(window: Handle, dc: Handle, state: &State) {
+    if state.presenting {
+        // the GPU puts the inside on the screen, so nothing paints over it
+        return;
+    }
     let mut client = Rect::default();
     unsafe { GetClientRect(window, &mut client) };
     let (width, height) = (client.right as i64, client.bottom as i64);

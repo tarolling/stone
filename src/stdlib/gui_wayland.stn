@@ -11,7 +11,6 @@
 // and our cursor are scaled up pixel by pixel, to the nearest of the screen's pixels.
 
 use gui
-use gui.canvas
 use gui.event
 use gui_keys
 use gui_sys
@@ -208,9 +207,10 @@ impl link:
         found = self.events()
         ret found
 
-    // Shows `c` as the window's content, its top left pixel at the content's. Where `c` does
-    // not reach, the content is black.
-    fn show(self, c: canvas):
+    // Shows the canvas `canvas_width` by `canvas_height` whose colors are `pixels` as the
+    // window's content, its top left pixel at the content's. Where it does not reach, the
+    // content is black.
+    fn show(self, pixels: list[int], canvas_width: int, canvas_height: int):
         if not self.open or not self.configured():
             ret
         i = self.free(0)
@@ -220,15 +220,15 @@ impl link:
         size = self.pixels(self.extent)
         width = size[0]
         height = size[1]
-        across = reach(c.width, self.extent[0], width)
-        down = reach(c.height, self.extent[1], height)
+        across = reach(canvas_width, self.extent[0], width)
+        down = reach(canvas_height, self.extent[1], height)
         offset = i * width * height * 4
         rows = down.min(height)
         image = b""
-        if across == c.width and down == c.height:
-            image = gui_sys.pack(c.pixels, 0, c.width * rows, 0)
+        if across == canvas_width and down == canvas_height:
+            image = gui_sys.pack(pixels, 0, canvas_width * rows, 0)
         elif across > 0 and down > 0:
-            image = gui_sys.pack_scaled(c.pixels, c.width, c.height, across, down, 0)
+            image = gui_sys.pack_scaled(pixels, canvas_width, canvas_height, across, down, 0)
         if across == width:
             self.write(offset, image[:width * rows * 4])
         else:
@@ -750,9 +750,9 @@ impl link:
         rows = physical(b + bar, self.store.scale) - top
         data = b""
         if size[0] == whole[0] and rows == bar:
-            data = gui_sys.pack(strip.pixels, 0, whole[0] * bar, 3)
+            data = gui_sys.pack(strip.pixels(), 0, whole[0] * bar, 3)
         else:
-            data = gui_sys.pack_scaled(strip.pixels, whole[0], bar, size[0], rows, 3)
+            data = gui_sys.pack_scaled(strip.pixels(), whole[0], bar, size[0], rows, 3)
         extent = self.pixels(self.extent)
         content = extent[0] * extent[1] * 4
         start = 2 * content + (i - 2) * size[0] * size[1] * 4 + top * size[0] * 4

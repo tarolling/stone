@@ -6,7 +6,6 @@
 // `decode` turns into events here. Sizes and points are the screen's pixels there, and logical
 // ones here, 96 DPI being 100%.
 
-use gui.canvas
 use gui.event
 use gui_keys
 use gui_sys
@@ -94,13 +93,13 @@ impl link:
             self.take(int(left * 1000.0 + 0.999).unwrap_or(0))
         ret self.events()
 
-    // Shows `c` in the window, its top left pixel at the window's. What the window has outside
-    // `c` is black.
-    fn show(self, c: canvas):
-        if not self.open or c.width <= 0 or c.height <= 0:
+    // Shows the canvas `canvas_width` by `canvas_height` whose colors are `pixels` in the
+    // window, its top left pixel at the window's. What the window has outside it is black.
+    fn show(self, pixels: list[int], canvas_width: int, canvas_height: int):
+        if not self.open or canvas_width <= 0 or canvas_height <= 0:
             ret
-        pixels = gui_sys.pack(c.pixels, 0, c.width * c.height, 0)
-        gui_sys.window_show(self.win, c.width, c.height, pixels)
+        image = gui_sys.pack(pixels, 0, canvas_width * canvas_height, 0)
+        gui_sys.window_show(self.win, canvas_width, canvas_height, image)
         self.shown = true
 
     // Sets the title the window's frame shows.

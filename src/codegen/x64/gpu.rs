@@ -26,6 +26,14 @@ pub fn gpu_sys_runtime(r#gen: &mut dyn AssemblyGenerator, labels: &[&str], recor
         r#gen.emit("\t.zero\t8");
         r#gen.emit("\t.text");
     }
+    if uses("stone.gpu_get_gui_slot") || uses("stone.gpu_set_gui_slot") {
+        // the state of `gui_vk`, apart from the CUDA driver's, since a program may use both
+        r#gen.emit("\t.bss");
+        r#gen.emit("\t.p2align\t3");
+        r#gen.emit("stone.gpu_gui_slot:");
+        r#gen.emit("\t.zero\t8");
+        r#gen.emit("\t.text");
+    }
     if uses("stone.gpu_plan_address") {
         r#gen.emit("\t.bss");
         r#gen.emit("\t.p2align\t3");
@@ -57,8 +65,8 @@ pub fn gpu_sys_runtime(r#gen: &mut dyn AssemblyGenerator, labels: &[&str], recor
             r#gen.emit("\tret");
             continue;
         }
-        if label == "stone.gpu_nvcuda" && !windows {
-            // only Windows has nvcuda.dll
+        if label == "stone.gpu_library" && !windows {
+            // only Windows loads a library this way; Linux loads through gpu_load
             r#gen.emit(&format!("{label}:"));
             r#gen.emit("\txor\teax, eax");
             r#gen.emit("\tret");
@@ -93,6 +101,28 @@ pub fn gpu_sys_runtime(r#gen: &mut dyn AssemblyGenerator, labels: &[&str], recor
             "stone.gpu_copy" => &["\tmov\trcx, rdx", "\trep\tmovsb"],
             "stone.gpu_get_slot" => &["\tmov\trax, QWORD PTR [rip + stone.gpu_slot]"],
             "stone.gpu_set_slot" => &["\tmov\tQWORD PTR [rip + stone.gpu_slot], rdi"],
+            "stone.gpu_get_gui_slot" => &["\tmov\trax, QWORD PTR [rip + stone.gpu_gui_slot]"],
+            "stone.gpu_set_gui_slot" => &["\tmov\tQWORD PTR [rip + stone.gpu_gui_slot], rdi"],
+            // rdi is the address, rsi the list, rdx the first value, rcx how many, r8 the width
+            "stone.gpu_store_ints" => &[
+                "\tmov\tr9, QWORD PTR [rsi + 16]",
+                "\tlea\tr9, [r9 + rdx * 8]",
+                "\txor\teax, eax",
+                ".Lgpu_store_ints:",
+                "\tcmp\trax, rcx",
+                "\tjae\t.Lgpu_store_ints_done",
+                "\tmov\tr10, QWORD PTR [r9 + rax * 8]",
+                "\tcmp\tr8, 4",
+                "\tjne\t.Lgpu_store_ints_wide",
+                "\tmov\tDWORD PTR [rdi + rax * 4], r10d",
+                "\tjmp\t.Lgpu_store_ints_next",
+                ".Lgpu_store_ints_wide:",
+                "\tmov\tQWORD PTR [rdi + rax * 8], r10",
+                ".Lgpu_store_ints_next:",
+                "\tinc\trax",
+                "\tjmp\t.Lgpu_store_ints",
+                ".Lgpu_store_ints_done:",
+            ],
             "stone.gpu_image_address" => &["\tlea\trax, [rip + stone.gpu_image]"],
             "stone.gpu_plan_address" => &["\tlea\trax, [rip + stone.gpu_plan]"],
             "stone.gpu_min_lengths_address" => &["\tlea\trax, [rip + stone.gpu_min_len]"],
@@ -285,7 +315,7 @@ mod tests {
             .map(|(_, label)| *label)
             .filter(|label| label.starts_with("stone.gpu_"))
             .collect::<Vec<_>>();
-        assert_eq!(labels.len(), 25);
+        assert_eq!(labels.len(), 28);
         gpu_sys_runtime(&mut generator, &labels, 2);
         let text = &generator.output;
         for piece in [
@@ -297,6 +327,11 @@ mod tests {
             "stone.gpu_poke64:\n\tmov\tQWORD PTR [rdi], rsi\n\tret\n",
             "stone.gpu_copy:\n\tmov\trcx, rdx\n\trep\tmovsb\n\tret\n",
             "stone.gpu_get_slot:\n\tmov\trax, QWORD PTR [rip + stone.gpu_slot]\n",
+            "stone.gpu_get_gui_slot:\n\tmov\trax, QWORD PTR [rip + stone.gpu_gui_slot]\n",
+            "stone.gpu_gui_slot:\n\t.zero\t8\n",
+            // each value goes out as its low 4 bytes or all 8
+            "\tmov\tDWORD PTR [rdi + rax * 4], r10d\n",
+            "\tmov\tQWORD PTR [rdi + rax * 8], r10\n",
             "stone.gpu_image_address:\n\tlea\trax, [rip + stone.gpu_image]\n",
             "stone.gpu_slot:\n\t.zero\t8\n",
         ] {

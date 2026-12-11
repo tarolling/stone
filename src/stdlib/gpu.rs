@@ -44,7 +44,7 @@ pub const SYS_MODULE: &str = "gpu_sys";
 /// What the internal module is for.
 pub const SYS_MODULE_DOC: &str = "The system calls and raw memory behind GPU kernels.";
 
-pub static SYS_DOCS: [BuiltinDoc; 27] = [
+pub static SYS_DOCS: [BuiltinDoc; 30] = [
     BuiltinDoc {
         name: "gpu_sys.close",
         signature: "gpu_sys.close(fd: int)",
@@ -140,10 +140,29 @@ pub static SYS_DOCS: [BuiltinDoc; 27] = [
                       `libcuda.so.1` through `gpu_load` elsewhere.",
     },
     BuiltinDoc {
-        name: "gpu_sys.nvcuda",
-        signature: "gpu_sys.nvcuda() -> int",
-        description: "Loads `nvcuda.dll` from the system directory alone and returns its \
-                      handle, or 0 if it is missing (Windows only).",
+        name: "gpu_sys.library",
+        signature: "gpu_sys.library(name: str) -> int",
+        description: "Loads the DLL `name`, in ASCII and at most 259 characters, from the \
+                      system directory alone and returns its handle, or 0 if it is missing \
+                      (Windows only, as `nvcuda.dll` or `vulkan-1.dll`).",
+    },
+    BuiltinDoc {
+        name: "gpu_sys.gui_state",
+        signature: "gpu_sys.gui_state() -> int",
+        description: "Returns the word `gui_vk` keeps its state's address in, zero at first, \
+                      apart from the CUDA driver's `state`.",
+    },
+    BuiltinDoc {
+        name: "gpu_sys.set_gui_state",
+        signature: "gpu_sys.set_gui_state(value: int)",
+        description: "Sets the word `gui_state` returns.",
+    },
+    BuiltinDoc {
+        name: "gpu_sys.store_ints",
+        signature: "gpu_sys.store_ints(address: int, values: list[int], start: int, count: \
+                    int, width: int)",
+        description: "Writes the `count` values of `values` from `start`, which must be within \
+                      it, from `address` on: each its low 4 bytes if `width` is 4, or all 8.",
     },
     BuiltinDoc {
         name: "gpu_sys.symbol",

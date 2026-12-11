@@ -4895,10 +4895,16 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
+    /// Returns whether `gui` may draw on a GPU, which `gui_sys.gpu()` tells: whenever the program
+    /// could launch kernels, so not for macOS, with `--no-gpu`, or in a program that starts tasks,
+    /// whose other threads could not call into the system's libraries on Linux.
+    fn gui_gpu(&self) -> bool {
+        self.context.gpu_launch != Launch::Never
+    }
+
     /// Returns whether `test` is true, if it is `gui_sys.on_windows()`, `net_sys.on_windows()`,
     /// or `gpu_sys.on_windows()`, which are constants for the system the program is lowered for,
-    /// or `gpu_sys.simulated()`,
-    /// a constant for the build, or `not` of one.
+    /// or `gpu_sys.simulated()` or `gui_sys.gpu()`, constants for the build, or `not` of one.
     ///
     /// For example, `not gui_sys.on_windows()` is `Some(false)` for Windows.
     fn on_windows(&self, test: &Expr) -> Option<bool> {
@@ -4915,6 +4921,7 @@ impl<'a> Lowerer<'a> {
                 ExprKind::Name { id, .. } if id == "gpu_sys.simulated" => {
                     Some(self.context.gpu_launch == Launch::Simulated)
                 }
+                ExprKind::Name { id, .. } if id == "gui_sys.gpu" => Some(self.gui_gpu()),
                 _ => None,
             },
             ExprKind::UnaryOp {
@@ -8241,6 +8248,10 @@ impl<'a> Lowerer<'a> {
             "gpu_sys.simulated" => {
                 let simulated = self.context.gpu_launch == Launch::Simulated;
                 Ok(self.finish(Operand::Imm(simulated as i64), into))
+            }
+            "gui_sys.gpu" => {
+                let gpu = self.gui_gpu();
+                Ok(self.finish(Operand::Imm(gpu as i64), into))
             }
             "thread_sys.spawn" => self.task_spawn(&args[0], into),
             "thread_sys.join" => {

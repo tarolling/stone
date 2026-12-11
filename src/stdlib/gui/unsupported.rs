@@ -34,4 +34,12 @@ impl NativeWindow {
     pub fn close(&mut self) {
         match *self {}
     }
+
+    pub fn handle(&self) -> i64 {
+        match *self {}
+    }
+
+    pub fn set_presenting(&mut self, _: bool) {
+        match *self {}
+    }
 }

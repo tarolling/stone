@@ -32,15 +32,16 @@ pub const MODULE: &str = "gui";
 pub const SOURCE: &str = include_str!("gui.stn");
 
 /// The modules written in stone that `gui.stn` uses and only stone's own modules may: X11,
-/// Wayland, and Win32 windows, keymaps and the keysym table, and the byte helpers the display
-/// protocols share.
-pub const INTERNAL_SOURCES: [(&str, &str); 6] = [
+/// Wayland, and Win32 windows, keymaps and the keysym table, the byte helpers the display
+/// protocols share, and drawing on a GPU through Vulkan.
+pub const INTERNAL_SOURCES: [(&str, &str); 7] = [
     ("gui_x11", include_str!("gui_x11.stn")),
     ("gui_wayland", include_str!("gui_wayland.stn")),
     ("gui_win32", include_str!("gui_win32.stn")),
     ("gui_keys", include_str!("gui_keys.stn")),
     ("gui_keysyms", include_str!("gui_keysyms.stn")),
     ("gui_wire", include_str!("gui_wire.stn")),
+    ("gui_vk", include_str!("gui_vk.stn")),
 ];
 
 /// The name of the internal module through which `gui.stn` reaches the system.

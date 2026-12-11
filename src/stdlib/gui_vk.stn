@@ -1,0 +1,1178 @@
+// The internal `gui_vk` module, through which a compiled program draws canvases on a GPU with
+// Vulkan: `vulkan-1.dll` on Windows, and `libvulkan.so.1` on Linux, which `gpu_load` loads
+// through the system's dynamic loader.
+//
+// The first draw loads the library, makes an instance, picks a GPU, and makes everything a draw
+// reuses: a device and its queue, a command buffer and a fence, the shader modules of
+// `gui_sys.shaders()`, a render pass of one `R32_UINT` image, and the drawing and scaling
+// pipelines (`codegen::gui::shaders` documents both). Each draw then turns a canvas's
+// operations into instances, uploads them with the pixels blits read, draws them into the image,
+// copies it to a buffer, scales that to the size asked for, and reads the result back as
+// `0xRRGGBB` colors. Anything unexpected makes it give up for good, and the canvas is drawn on
+// the processor instead.
+//
+// `STONE_GUI_GPU` says which GPUs it may use: unset, a hardware GPU, the most capable first;
+// `off`, none; `require`, any device, a software one (Mesa's lavapipe) included.
+// `STONE_GUI_GPU_DEVICE=n` picks the `n`th device Vulkan lists, for tests.
+//
+// Every Vulkan struct is written into raw memory by one function, which lists the struct's
+// fields at their offsets for 64-bit systems. It reaches the library and raw memory through
+// `gpu_sys` and `gui_sys`, which only stone's own modules use.
+
+use os
+use gpu_sys
+use gpu_load
+use gui_sys
+
+////////////////////////////////////////////////////////////////
+// layout
+////////////////////////////////////////////////////////////////
+
+// The bytes of the state block: the function table from 0, the fields below, and scratch memory
+// for the structs of each call from `scratch`.
+const block_size = 0x10000
+const scratch = 0x1000
+
+// The slots of the function table, in the order of `functions()`.
+const vk_create_instance = 0
+const vk_enumerate_physical_devices = 1
+const vk_get_physical_device_properties = 2
+const vk_get_queue_family_properties = 3
+const vk_get_memory_properties = 4
+const vk_create_device = 5
+const vk_get_device_queue = 6
+const vk_create_command_pool = 7
+const vk_allocate_command_buffers = 8
+const vk_create_fence = 9
+const vk_reset_fences = 10
+const vk_wait_for_fences = 11
+const vk_create_buffer = 12
+const vk_destroy_buffer = 13
+const vk_get_buffer_memory_requirements = 14
+const vk_allocate_memory = 15
+const vk_free_memory = 16
+const vk_bind_buffer_memory = 17
+const vk_map_memory = 18
+const vk_create_image = 19
+const vk_destroy_image = 20
+const vk_get_image_memory_requirements = 21
+const vk_bind_image_memory = 22
+const vk_create_image_view = 23
+const vk_destroy_image_view = 24
+const vk_create_render_pass = 25
+const vk_create_framebuffer = 26
+const vk_destroy_framebuffer = 27
+const vk_create_shader_module = 28
+const vk_create_descriptor_set_layout = 29
+const vk_create_pipeline_layout = 30
+const vk_create_graphics_pipelines = 31
+const vk_create_compute_pipelines = 32
+const vk_create_descriptor_pool = 33
+const vk_allocate_descriptor_sets = 34
+const vk_update_descriptor_sets = 35
+const vk_begin_command_buffer = 36
+const vk_end_command_buffer = 37
+const vk_cmd_begin_render_pass = 38
+const vk_cmd_end_render_pass = 39
+const vk_cmd_bind_pipeline = 40
+const vk_cmd_bind_descriptor_sets = 41
+const vk_cmd_bind_vertex_buffers = 42
+const vk_cmd_push_constants = 43
+const vk_cmd_set_viewport = 44
+const vk_cmd_set_scissor = 45
+const vk_cmd_draw = 46
+const vk_cmd_copy_image_to_buffer = 47
+const vk_cmd_pipeline_barrier = 48
+const vk_cmd_dispatch = 49
+const vk_queue_submit = 50
+
+// The fields of the state block.
+const at_instance = 0x400
+const at_physical = 0x408
+const at_device = 0x410
+const at_queue = 0x418
+const at_family = 0x420
+const at_pool = 0x428
+const at_command = 0x430
+const at_fence = 0x438
+const at_pass = 0x440
+const at_draw_set_layout = 0x448
+const at_scale_set_layout = 0x450
+const at_draw_layout = 0x458
+const at_scale_layout = 0x460
+const at_draw_pipeline = 0x468
+const at_scale_pipeline = 0x470
+// the three shader modules, in the order of the table
+const at_modules = 0x478
+const at_descriptor_pool = 0x490
+const at_draw_set = 0x498
+const at_scale_set = 0x4A0
+// the largest image side and storage buffer the GPU takes
+const at_max_image = 0x4A8
+const at_max_storage = 0x4B0
+// the image drawn into, its memory, view, framebuffer, and size
+const at_image = 0x4B8
+const at_image_memory = 0x4C0
+const at_view = 0x4C8
+const at_framebuffer = 0x4D0
+const at_image_width = 0x4D8
+const at_image_height = 0x4E0
+// the buffers, `buffer_size` bytes each from `at_buffers`: the buffer, its memory, where it is
+// mapped, and how many bytes it holds
+const at_buffers = 0x500
+const buffer_size = 32
+const instance_buffer = 0
+const source_buffer = 1
+const canvas_buffer = 2
+const out_buffer = 3
+// words a call gives its results in
+const at_out = 0x580
+// the text `main`, the shaders' entry point
+const at_main = 0x5F8
+// the name of the GPU, ended by a 0
+const at_name = 0x600
+// the memory properties, 520 bytes
+const at_memory = 0x700
+
+// The table of shaders, as `codegen::gui::shaders` lays it out.
+const table_version = 1
+const shader_count = 3
+const draw_vertex = 0
+const draw_fragment = 1
+const scale_compute = 2
+
+// What the shaders take.
+const instance_ints = 8
+const instance_bytes = 32
+const draw_push = 8
+const scale_push = 16
+const local_size = 8
+const limit = 0x100000
+const disc_limit = 0x4000
+const max_size = 0x4000
+
+// The operations of a canvas, as `gui.stn` records them.
+const op_size = 8
+const op_rect = 0
+const op_disc = 1
+const op_glyph = 2
+const op_blit = 3
+
+// Vulkan's values.
+const format_r32_uint = 98
+const format_r32g32b32a32_sint = 108
+const device_type_integrated = 1
+const device_type_discrete = 2
+const device_type_virtual = 3
+const device_type_cpu = 4
+const queue_graphics = 1
+const queue_compute = 2
+const memory_device_local = 1
+const memory_host_visible = 2
+const memory_host_coherent = 4
+const usage_transfer_src = 1
+const usage_transfer_dst = 2
+const usage_storage = 0x20
+const usage_vertex = 0x80
+const image_usage_color_attachment = 0x10
+const layout_color_attachment = 2
+const layout_transfer_src = 6
+const descriptor_storage_buffer = 7
+const stage_vertex = 1
+const stage_fragment = 0x10
+const stage_compute = 0x20
+const pipeline_stage_color_output = 0x400
+const pipeline_stage_compute = 0x800
+const pipeline_stage_transfer = 0x1000
+const pipeline_stage_host = 0x4000
+const access_shader_read = 0x20
+const access_shader_write = 0x40
+const access_color_write = 0x100
+const access_transfer_read = 0x800
+const access_transfer_write = 0x1000
+const access_host_read = 0x2000
+const bind_graphics = 0
+const bind_compute = 1
+const whole_size = -1
+const subpass_external = 0xFFFFFFFF
+const one_float = 0x3F800000
+
+////////////////////////////////////////////////////////////////
+// helpers
+////////////////////////////////////////////////////////////////
+
+// The names of the Vulkan functions this module calls, in the order of their slots.
+fn functions() -> list[str]:
+    ret ["vkCreateInstance", "vkEnumeratePhysicalDevices", "vkGetPhysicalDeviceProperties", "vkGetPhysicalDeviceQueueFamilyProperties", "vkGetPhysicalDeviceMemoryProperties", "vkCreateDevice", "vkGetDeviceQueue", "vkCreateCommandPool", "vkAllocateCommandBuffers", "vkCreateFence", "vkResetFences", "vkWaitForFences", "vkCreateBuffer", "vkDestroyBuffer", "vkGetBufferMemoryRequirements", "vkAllocateMemory", "vkFreeMemory", "vkBindBufferMemory", "vkMapMemory", "vkCreateImage", "vkDestroyImage", "vkGetImageMemoryRequirements", "vkBindImageMemory", "vkCreateImageView", "vkDestroyImageView", "vkCreateRenderPass", "vkCreateFramebuffer", "vkDestroyFramebuffer", "vkCreateShaderModule", "vkCreateDescriptorSetLayout", "vkCreatePipelineLayout", "vkCreateGraphicsPipelines", "vkCreateComputePipelines", "vkCreateDescriptorPool", "vkAllocateDescriptorSets", "vkUpdateDescriptorSets", "vkBeginCommandBuffer", "vkEndCommandBuffer", "vkCmdBeginRenderPass", "vkCmdEndRenderPass", "vkCmdBindPipeline", "vkCmdBindDescriptorSets", "vkCmdBindVertexBuffers", "vkCmdPushConstants", "vkCmdSetViewport", "vkCmdSetScissor", "vkCmdDraw", "vkCmdCopyImageToBuffer", "vkCmdPipelineBarrier", "vkCmdDispatch", "vkQueueSubmit"]
+
+// Returns the field at offset `at` of the state block `s`.
+fn field(s: int, at: int) -> int:
+    ret gpu_sys.peek64(s + at)
+
+// Sets the field at offset `at` of the state block `s` to `v`.
+fn keep(s: int, at: int, v: int):
+    gpu_sys.poke64(s + at, v)
+
+// Writes the low 32 bits of `v` at `at`.
+fn put32(at: int, v: int):
+    gpu_sys.poke32(at, v)
+
+// Writes `v` at `at`.
+fn put64(at: int, v: int):
+    gpu_sys.poke64(at, v)
+
+// Writes `bytes` zero bytes from `at`, a multiple of 8.
+fn zero(at: int, bytes: int):
+    i = 0
+    while i < bytes:
+        gpu_sys.poke64(at + i, 0)
+        i += 8
+
+// Writes the ASCII `text` and a 0 after it at `at`, as C reads a name.
+fn put_text(at: int, text: str):
+    word = 0
+    i = 0
+    for b in text.bytes():
+        word = word | (b << (8 * (i % 8)))
+        i += 1
+        if i % 8 == 0:
+            gpu_sys.poke64(at + i - 8, word)
+            word = 0
+    gpu_sys.poke64(at + i - i % 8, word)
+
+// Reads the text ended by a 0 at `at`, of at most `most` bytes.
+fn text_at(at: int, most: int) -> str:
+    out = []
+    for i in range(most):
+        b = gpu_sys.peek32(at + i) & 0xFF
+        if b == 0:
+            break
+        out.append(b)
+    match bytes(out):
+        case ok(name):
+            ret name.text().unwrap_or("")
+        case err(_):
+            ret ""
+
+// Returns the bits of the 32-bit float equal to `n`, an int from 0 to 2^24, which it holds
+// exactly.
+pub fn f32_bits(n: int) -> int:
+    if n == 0:
+        ret 0
+    top = 63 - n.leading_zeros()
+    mantissa = (n << (23 - top)) & 0x7FFFFF
+    ret ((127 + top) << 23) | mantissa
+
+// Returns the largest `r` with `r * r <= n`, for `n` at least 0.
+pub fn isqrt(n: int) -> int:
+    if n < 2:
+        ret n
+    x = n
+    y = (x + 1) / 2
+    while y < x:
+        x = y
+        y = (x + n / x) / 2
+    ret x
+
+// Calls the Vulkan function of slot `slot` of the state block `s` with `args`, giving an error
+// that names it unless its `VkResult` is a success, which it gives.
+fn vk(s: int, slot: int, args: list[int]) -> result[int, str]:
+    code = gpu_sys.call(field(s, 8 * slot), args) & 0xFFFFFFFF
+    if code >= 0x80000000:
+        ret err("{functions()[slot]} failed with VkResult {code - 0x100000000}")
+    ret ok(code)
+
+// Calls the Vulkan function of slot `slot`, which gives nothing, with `args`.
+fn call(s: int, slot: int, args: list[int]):
+    gpu_sys.call(field(s, 8 * slot), args)
+
+// Calls the Vulkan function of slot `slot` that makes one object, with `args` followed by no
+// allocator and the address it writes the object to, and gives the object.
+fn make(s: int, slot: int, args: list[int]) -> result[int, str]:
+    full = args
+    full.append(0)
+    full.append(s + at_out)
+    vk(s, slot, full)?
+    ret ok(gpu_sys.peek64(s + at_out))
+
+////////////////////////////////////////////////////////////////
+// starting
+////////////////////////////////////////////////////////////////
+
+// Loads the Vulkan loader: `vulkan-1.dll` from the system directory on Windows, and
+// `libvulkan.so.1` through the system's dynamic loader elsewhere. Gives its handle, or 0.
+fn vulkan_library() -> int:
+    if gpu_sys.on_windows():
+        ret gpu_sys.library("vulkan-1.dll")
+    else:
+        ret gpu_load.load("libvulkan.so.1")
+
+// Returns what `STONE_GUI_GPU` says: "off", "require", or "" for the default.
+fn setting() -> str:
+    ret os.env("STONE_GUI_GPU").unwrap_or("")
+
+// Makes the instance and finds every function this module calls through it.
+fn make_instance(s: int) -> result[int, str]:
+    library = vulkan_library()
+    if library <= 0:
+        ret err("there is no Vulkan loader")
+    get = gpu_sys.symbol(library, "vkGetInstanceProcAddr")
+    if get == 0:
+        ret err("the Vulkan loader has no vkGetInstanceProcAddr")
+    name = s + scratch
+    put_text(name, "vkCreateInstance")
+    create = gpu_sys.call(get, [0, name])
+    if create == 0:
+        ret err("the Vulkan loader has no vkCreateInstance")
+    keep(s, 8 * vk_create_instance, create)
+    // VkInstanceCreateInfo: sType 0, pNext 8, flags 16, pApplicationInfo 24 (none, so Vulkan
+    // 1.0), enabledLayerCount 32, ppEnabledLayerNames 40, enabledExtensionCount 48,
+    // ppEnabledExtensionNames 56
+    info = s + scratch + 0x100
+    zero(info, 64)
+    put32(info, 1)
+    keep(s, at_instance, make(s, vk_create_instance, [info])?)
+    instance = field(s, at_instance)
+    names = functions()
+    for slot in range(1, names.len()):
+        put_text(name, names[slot])
+        f = gpu_sys.call(get, [instance, name])
+        if f == 0:
+            ret err("Vulkan has no {names[slot]}")
+        keep(s, 8 * slot, f)
+    ret ok(0)
+
+// Returns how much `STONE_GUI_GPU` lets a device of `kind` (a `VkPhysicalDeviceType`) be
+// picked, the most first, or 0 if it may not be.
+fn rank(kind: int, require: bool) -> int:
+    if kind == device_type_discrete:
+        ret 4
+    if kind == device_type_integrated:
+        ret 3
+    if kind == device_type_virtual:
+        ret 2
+    if kind == device_type_cpu:
+        if require:
+            ret 1
+        ret 0
+    ret 1
+
+// Picks the physical device to draw with and the queue family that draws and computes, and
+// keeps the limits that matter.
+fn pick_device(s: int) -> result[int, str]:
+    instance = field(s, at_instance)
+    count_at = s + at_out
+    put32(count_at, 0)
+    vk(s, vk_enumerate_physical_devices, [instance, count_at, 0])?
+    count = gpu_sys.peek32(count_at).min(64)
+    devices = s + scratch + 0x200
+    put32(count_at, count)
+    vk(s, vk_enumerate_physical_devices, [instance, count_at, devices])?
+    count = gpu_sys.peek32(count_at)
+    // VkPhysicalDeviceProperties: apiVersion 0, ..., deviceType 16, deviceName 20 (256 bytes),
+    // pipelineCacheUUID 276, limits 296 (maxImageDimension2D at 4 of it, maxStorageBufferRange
+    // at 28)
+    properties = s + scratch + 0x800
+    require = setting() == "require"
+    chosen = -1
+    best = 0
+    forced = int(os.env("STONE_GUI_GPU_DEVICE").unwrap_or("-1")).unwrap_or(-1)
+    for i in range(count):
+        call(s, vk_get_physical_device_properties, [gpu_sys.peek64(devices + 8 * i), properties])
+        score = rank(gpu_sys.peek32(properties + 16), require)
+        if i == forced:
+            score = 100
+        if score > best:
+            best = score
+            chosen = i
+    if chosen < 0:
+        if count == 0:
+            ret err("Vulkan finds no device")
+        ret err("Vulkan finds no GPU, only software devices (STONE_GUI_GPU=require allows them)")
+    physical = gpu_sys.peek64(devices + 8 * chosen)
+    keep(s, at_physical, physical)
+    call(s, vk_get_physical_device_properties, [physical, properties])
+    keep(s, at_max_image, gpu_sys.peek32(properties + 300))
+    keep(s, at_max_storage, gpu_sys.peek32(properties + 324))
+    gpu_sys.copy(s + at_name, properties + 20, 256)
+    // VkQueueFamilyProperties, 24 bytes each: queueFlags 0, queueCount 4, ...
+    families = s + scratch + 0x200
+    put32(count_at, 0)
+    call(s, vk_get_queue_family_properties, [physical, count_at, 0])
+    put32(count_at, gpu_sys.peek32(count_at).min(64))
+    call(s, vk_get_queue_family_properties, [physical, count_at, families])
+    family = -1
+    for i in range(gpu_sys.peek32(count_at)):
+        flags = gpu_sys.peek32(families + 24 * i)
+        both = queue_graphics | queue_compute
+        if family < 0 and flags & both == both:
+            family = i
+    if family < 0:
+        ret err("the GPU has no queue that both draws and computes")
+    keep(s, at_family, family)
+    // VkPhysicalDeviceMemoryProperties: memoryTypeCount 0, memoryTypes 4 (propertyFlags and
+    // heapIndex, 8 bytes each), ...
+    call(s, vk_get_memory_properties, [physical, s + at_memory])
+    ret ok(0)
+
+// Makes the device, its queue, a command pool and buffer, and a fence.
+fn make_device(s: int) -> result[int, str]:
+    priority = s + scratch
+    put32(priority, one_float)
+    // VkDeviceQueueCreateInfo: sType 0, pNext 8, flags 16, queueFamilyIndex 20, queueCount 24,
+    // pQueuePriorities 32
+    queue_info = s + scratch + 0x40
+    zero(queue_info, 40)
+    put32(queue_info, 2)
+    put32(queue_info + 20, field(s, at_family))
+    put32(queue_info + 24, 1)
+    put64(queue_info + 32, priority)
+    // VkDeviceCreateInfo: sType 0, pNext 8, flags 16, queueCreateInfoCount 20,
+    // pQueueCreateInfos 24, enabledLayerCount 32, ppEnabledLayerNames 40,
+    // enabledExtensionCount 48, ppEnabledExtensionNames 56, pEnabledFeatures 64
+    info = s + scratch + 0x80
+    zero(info, 72)
+    put32(info, 3)
+    put32(info + 20, 1)
+    put64(info + 24, queue_info)
+    keep(s, at_device, make(s, vk_create_device, [field(s, at_physical), info])?)
+    device = field(s, at_device)
+    call(s, vk_get_device_queue, [device, field(s, at_family), 0, s + at_out])
+    keep(s, at_queue, gpu_sys.peek64(s + at_out))
+    // VkCommandPoolCreateInfo: sType 0, pNext 8, flags 16 (RESET_COMMAND_BUFFER), family 20
+    pool_info = s + scratch + 0x100
+    zero(pool_info, 24)
+    put32(pool_info, 39)
+    put32(pool_info + 16, 2)
+    put32(pool_info + 20, field(s, at_family))
+    keep(s, at_pool, make(s, vk_create_command_pool, [device, pool_info])?)
+    // VkCommandBufferAllocateInfo: sType 0, pNext 8, commandPool 16, level 24 (primary),
+    // commandBufferCount 28
+    allocate = s + scratch + 0x140
+    zero(allocate, 32)
+    put32(allocate, 40)
+    put64(allocate + 16, field(s, at_pool))
+    put32(allocate + 28, 1)
+    vk(s, vk_allocate_command_buffers, [device, allocate, s + at_out])?
+    keep(s, at_command, gpu_sys.peek64(s + at_out))
+    // VkFenceCreateInfo: sType 0, pNext 8, flags 16
+    fence_info = s + scratch + 0x180
+    zero(fence_info, 24)
+    put32(fence_info, 8)
+    keep(s, at_fence, make(s, vk_create_fence, [device, fence_info])?)
+    ret ok(0)
+
+// Makes the shader modules of the table of shaders the program carries.
+fn make_modules(s: int) -> result[int, str]:
+    table = gui_sys.shaders()
+    if gpu_sys.peek64(table) != 0x495547454E4F5453 or gpu_sys.peek32(table + 8) != table_version:
+        ret err("the program's table of shaders is not version {table_version}")
+    if gpu_sys.peek32(table + 12) != shader_count:
+        ret err("the program's table does not hold {shader_count} shaders")
+    // VkShaderModuleCreateInfo: sType 0, pNext 8, flags 16, codeSize 24, pCode 32
+    info = s + scratch
+    for i in range(shader_count):
+        zero(info, 40)
+        put32(info, 16)
+        put64(info + 24, gpu_sys.peek32(table + 20 + 8 * i))
+        put64(info + 32, table + gpu_sys.peek32(table + 16 + 8 * i))
+        keep(s, at_modules + 8 * i, make(s, vk_create_shader_module, [field(s, at_device), info])?)
+    ret ok(0)
+
+// Makes the render pass that clears the image, draws into it, and leaves it to be copied.
+fn make_render_pass(s: int) -> result[int, str]:
+    // VkAttachmentDescription: flags 0, format 4, samples 8, loadOp 12 (clear), storeOp 16
+    // (store), stencilLoadOp 20, stencilStoreOp 24, initialLayout 28, finalLayout 32
+    attachment = s + scratch
+    zero(attachment, 40)
+    put32(attachment + 4, format_r32_uint)
+    put32(attachment + 8, 1)
+    put32(attachment + 12, 1)
+    put32(attachment + 20, 2)
+    put32(attachment + 24, 1)
+    put32(attachment + 32, layout_transfer_src)
+    // VkAttachmentReference: attachment 0, layout 4
+    reference = s + scratch + 0x40
+    put32(reference, 0)
+    put32(reference + 4, layout_color_attachment)
+    // VkSubpassDescription: flags 0, pipelineBindPoint 4, inputAttachmentCount 8,
+    // pInputAttachments 16, colorAttachmentCount 24, pColorAttachments 32, pResolveAttachments
+    // 40, pDepthStencilAttachment 48, preserveAttachmentCount 56, pPreserveAttachments 64
+    subpass = s + scratch + 0x80
+    zero(subpass, 72)
+    put32(subpass + 24, 1)
+    put64(subpass + 32, reference)
+    // VkSubpassDependency, 28 bytes: srcSubpass 0, dstSubpass 4, srcStageMask 8, dstStageMask
+    // 12, srcAccessMask 16, dstAccessMask 20, dependencyFlags 24. Drawing waits for the last
+    // copy out of the image, and the next copy waits for drawing.
+    dependencies = s + scratch + 0x100
+    zero(dependencies, 56)
+    put32(dependencies, subpass_external)
+    put32(dependencies + 4, 0)
+    put32(dependencies + 8, pipeline_stage_transfer)
+    put32(dependencies + 12, pipeline_stage_color_output)
+    put32(dependencies + 16, access_transfer_read)
+    put32(dependencies + 20, access_color_write)
+    after = dependencies + 28
+    put32(after, 0)
+    put32(after + 4, subpass_external)
+    put32(after + 8, pipeline_stage_color_output)
+    put32(after + 12, pipeline_stage_transfer)
+    put32(after + 16, access_color_write)
+    put32(after + 20, access_transfer_read)
+    // VkRenderPassCreateInfo: sType 0, pNext 8, flags 16, attachmentCount 20, pAttachments 24,
+    // subpassCount 32, pSubpasses 40, dependencyCount 48, pDependencies 56
+    info = s + scratch + 0x180
+    zero(info, 64)
+    put32(info, 38)
+    put32(info + 20, 1)
+    put64(info + 24, attachment)
+    put32(info + 32, 1)
+    put64(info + 40, subpass)
+    put32(info + 48, 2)
+    put64(info + 56, dependencies)
+    keep(s, at_pass, make(s, vk_create_render_pass, [field(s, at_device), info])?)
+    ret ok(0)
+
+// Makes a descriptor set layout of `count` storage buffers from binding 0, read in `stages`.
+fn make_set_layout(s: int, count: int, stages: int) -> result[int, str]:
+    // VkDescriptorSetLayoutBinding, 24 bytes: binding 0, descriptorType 4, descriptorCount 8,
+    // stageFlags 12, pImmutableSamplers 16
+    bindings = s + scratch
+    zero(bindings, 24 * count)
+    for i in range(count):
+        put32(bindings + 24 * i, i)
+        put32(bindings + 24 * i + 4, descriptor_storage_buffer)
+        put32(bindings + 24 * i + 8, 1)
+        put32(bindings + 24 * i + 12, stages)
+    // VkDescriptorSetLayoutCreateInfo: sType 0, pNext 8, flags 16, bindingCount 20, pBindings
+    // 24
+    info = s + scratch + 0x100
+    zero(info, 32)
+    put32(info, 32)
+    put32(info + 20, count)
+    put64(info + 24, bindings)
+    ret make(s, vk_create_descriptor_set_layout, [field(s, at_device), info])
+
+// Makes a pipeline layout of the descriptor set layout `set_layout` and `push` bytes of push
+// constants read in `stages`.
+fn make_pipeline_layout(s: int, set_layout: int, push: int, stages: int) -> result[int, str]:
+    layouts = s + scratch
+    put64(layouts, set_layout)
+    // VkPushConstantRange: stageFlags 0, offset 4, size 8
+    range_at = s + scratch + 0x10
+    put32(range_at, stages)
+    put32(range_at + 4, 0)
+    put32(range_at + 8, push)
+    // VkPipelineLayoutCreateInfo: sType 0, pNext 8, flags 16, setLayoutCount 20, pSetLayouts
+    // 24, pushConstantRangeCount 32, pPushConstantRanges 40
+    info = s + scratch + 0x40
+    zero(info, 48)
+    put32(info, 30)
+    put32(info + 20, 1)
+    put64(info + 24, layouts)
+    put32(info + 32, 1)
+    put64(info + 40, range_at)
+    ret make(s, vk_create_pipeline_layout, [field(s, at_device), info])
+
+// Writes the VkPipelineShaderStageCreateInfo of `module` for `stage` at `at`: sType 0, pNext 8,
+// flags 16, stage 20, module 24, pName 32, pSpecializationInfo 40.
+fn put_stage(s: int, at: int, stage: int, module: int):
+    zero(at, 48)
+    put32(at, 18)
+    put32(at + 20, stage)
+    put64(at + 24, module)
+    put64(at + 32, s + at_main)
+
+// Makes the pipeline that draws instances into the image.
+fn make_draw_pipeline(s: int) -> result[int, str]:
+    base = s + scratch
+    stages = base
+    put_stage(s, stages, stage_vertex, field(s, at_modules + 8 * draw_vertex))
+    put_stage(s, stages + 48, stage_fragment, field(s, at_modules + 8 * draw_fragment))
+    // VkVertexInputBindingDescription: binding 0, stride 4, inputRate 8 (per instance)
+    binding = base + 0x100
+    put32(binding, 0)
+    put32(binding + 4, instance_bytes)
+    put32(binding + 8, 1)
+    // VkVertexInputAttributeDescription, 16 bytes: location 0, binding 4, format 8, offset 12
+    attributes = base + 0x120
+    for i in range(2):
+        put32(attributes + 16 * i, i)
+        put32(attributes + 16 * i + 4, 0)
+        put32(attributes + 16 * i + 8, format_r32g32b32a32_sint)
+        put32(attributes + 16 * i + 12, 16 * i)
+    // VkPipelineVertexInputStateCreateInfo: sType 0, pNext 8, flags 16,
+    // vertexBindingDescriptionCount 20, pVertexBindingDescriptions 24,
+    // vertexAttributeDescriptionCount 32, pVertexAttributeDescriptions 40
+    vertex_input = base + 0x180
+    zero(vertex_input, 48)
+    put32(vertex_input, 19)
+    put32(vertex_input + 20, 1)
+    put64(vertex_input + 24, binding)
+    put32(vertex_input + 32, 2)
+    put64(vertex_input + 40, attributes)
+    // VkPipelineInputAssemblyStateCreateInfo: sType 0, pNext 8, flags 16, topology 20 (triangle
+    // list), primitiveRestartEnable 24
+    assembly = base + 0x200
+    zero(assembly, 32)
+    put32(assembly, 20)
+    put32(assembly + 20, 3)
+    // VkPipelineViewportStateCreateInfo: sType 0, pNext 8, flags 16, viewportCount 20,
+    // pViewports 24, scissorCount 32, pScissors 40, both set when drawing
+    viewport = base + 0x240
+    zero(viewport, 48)
+    put32(viewport, 22)
+    put32(viewport + 20, 1)
+    put32(viewport + 32, 1)
+    // VkPipelineRasterizationStateCreateInfo: sType 0, pNext 8, flags 16, depthClampEnable 20,
+    // rasterizerDiscardEnable 24, polygonMode 28 (fill), cullMode 32 (none), frontFace 36,
+    // depthBiasEnable 40, depthBiasConstantFactor 44, depthBiasClamp 48, depthBiasSlopeFactor
+    // 52, lineWidth 56
+    raster = base + 0x280
+    zero(raster, 64)
+    put32(raster, 23)
+    put32(raster + 56, one_float)
+    // VkPipelineMultisampleStateCreateInfo: sType 0, pNext 8, flags 16, rasterizationSamples 20,
+    // sampleShadingEnable 24, minSampleShading 28, pSampleMask 32, alphaToCoverageEnable 40,
+    // alphaToOneEnable 44
+    multisample = base + 0x300
+    zero(multisample, 48)
+    put32(multisample, 24)
+    put32(multisample + 20, 1)
+    // VkPipelineColorBlendAttachmentState: blendEnable 0, ..., colorWriteMask 28
+    blend_attachment = base + 0x340
+    zero(blend_attachment, 32)
+    put32(blend_attachment + 28, 0xF)
+    // VkPipelineColorBlendStateCreateInfo: sType 0, pNext 8, flags 16, logicOpEnable 20, logicOp
+    // 24, attachmentCount 28, pAttachments 32, blendConstants 40
+    blend = base + 0x380
+    zero(blend, 56)
+    put32(blend, 26)
+    put32(blend + 28, 1)
+    put64(blend + 32, blend_attachment)
+    // VkPipelineDynamicStateCreateInfo: sType 0, pNext 8, flags 16, dynamicStateCount 20,
+    // pDynamicStates 24, of the viewport (0) and the scissor (1)
+    dynamic_states = base + 0x3C0
+    put32(dynamic_states, 0)
+    put32(dynamic_states + 4, 1)
+    dynamic = base + 0x3D0
+    zero(dynamic, 32)
+    put32(dynamic, 27)
+    put32(dynamic + 20, 2)
+    put64(dynamic + 24, dynamic_states)
+    // VkGraphicsPipelineCreateInfo: sType 0, pNext 8, flags 16, stageCount 20, pStages 24,
+    // pVertexInputState 32, pInputAssemblyState 40, pTessellationState 48, pViewportState 56,
+    // pRasterizationState 64, pMultisampleState 72, pDepthStencilState 80, pColorBlendState 88,
+    // pDynamicState 96, layout 104, renderPass 112, subpass 120, basePipelineHandle 128,
+    // basePipelineIndex 136
+    info = base + 0x400
+    zero(info, 144)
+    put32(info, 28)
+    put32(info + 20, 2)
+    put64(info + 24, stages)
+    put64(info + 32, vertex_input)
+    put64(info + 40, assembly)
+    put64(info + 56, viewport)
+    put64(info + 64, raster)
+    put64(info + 72, multisample)
+    put64(info + 88, blend)
+    put64(info + 96, dynamic)
+    put64(info + 104, field(s, at_draw_layout))
+    put64(info + 112, field(s, at_pass))
+    put32(info + 136, -1)
+    keep(s, at_draw_pipeline, make(s, vk_create_graphics_pipelines, [field(s, at_device), 0, 1, info])?)
+    ret ok(0)
+
+// Makes the pipeline that scales the drawn canvas.
+fn make_scale_pipeline(s: int) -> result[int, str]:
+    // VkComputePipelineCreateInfo: sType 0, pNext 8, flags 16, stage 24 (48 bytes), layout 72,
+    // basePipelineHandle 80, basePipelineIndex 88
+    info = s + scratch
+    zero(info, 96)
+    put32(info, 29)
+    put_stage(s, info + 24, stage_compute, field(s, at_modules + 8 * scale_compute))
+    put64(info + 72, field(s, at_scale_layout))
+    put32(info + 88, -1)
+    keep(s, at_scale_pipeline, make(s, vk_create_compute_pipelines, [field(s, at_device), 0, 1, info])?)
+    ret ok(0)
+
+// Makes the descriptor pool and the two sets, which each draw points at its buffers.
+fn make_sets(s: int) -> result[int, str]:
+    // VkDescriptorPoolSize: type 0, descriptorCount 4
+    size = s + scratch
+    put32(size, descriptor_storage_buffer)
+    put32(size + 4, 3)
+    // VkDescriptorPoolCreateInfo: sType 0, pNext 8, flags 16, maxSets 20, poolSizeCount 24,
+    // pPoolSizes 32
+    info = s + scratch + 0x40
+    zero(info, 40)
+    put32(info, 33)
+    put32(info + 20, 2)
+    put32(info + 24, 1)
+    put64(info + 32, size)
+    device = field(s, at_device)
+    keep(s, at_descriptor_pool, make(s, vk_create_descriptor_pool, [device, info])?)
+    // VkDescriptorSetAllocateInfo: sType 0, pNext 8, descriptorPool 16, descriptorSetCount 24,
+    // pSetLayouts 32
+    layouts = s + scratch + 0x80
+    put64(layouts, field(s, at_draw_set_layout))
+    put64(layouts + 8, field(s, at_scale_set_layout))
+    allocate = s + scratch + 0xC0
+    zero(allocate, 40)
+    put32(allocate, 34)
+    put64(allocate + 16, field(s, at_descriptor_pool))
+    put32(allocate + 24, 2)
+    put64(allocate + 32, layouts)
+    sets = s + scratch + 0x100
+    vk(s, vk_allocate_descriptor_sets, [device, allocate, sets])?
+    keep(s, at_draw_set, gpu_sys.peek64(sets))
+    keep(s, at_scale_set, gpu_sys.peek64(sets + 8))
+    ret ok(0)
+
+// Starts Vulkan in the state block `s`.
+fn start_all(s: int) -> result[int, str]:
+    if setting() == "off":
+        ret err("STONE_GUI_GPU=off")
+    put_text(s + at_main, "main")
+    make_instance(s)?
+    pick_device(s)?
+    make_device(s)?
+    make_modules(s)?
+    make_render_pass(s)?
+    keep(s, at_draw_set_layout, make_set_layout(s, 1, stage_fragment)?)
+    keep(s, at_scale_set_layout, make_set_layout(s, 2, stage_compute)?)
+    keep(s, at_draw_layout, make_pipeline_layout(s, field(s, at_draw_set_layout), draw_push, stage_vertex)?)
+    keep(s, at_scale_layout, make_pipeline_layout(s, field(s, at_scale_set_layout), scale_push, stage_compute)?)
+    make_draw_pipeline(s)?
+    make_scale_pipeline(s)?
+    make_sets(s)?
+    ret ok(0)
+
+// Starts Vulkan the first time it is called and gives the state block, or the error that made
+// it give up then or since.
+pub fn start() -> result[int, str]:
+    state = gpu_sys.gui_state()
+    if state > 0:
+        ret ok(state)
+    if state < 0:
+        ret err("the GPU was given up")
+    s = gpu_sys.mmap(0, block_size, 3, 0x22, -1, 0)
+    if s < 0:
+        gpu_sys.set_gui_state(-1)
+        ret err("no memory for the GPU's state")
+    match start_all(s):
+        case ok(_):
+            gpu_sys.set_gui_state(s)
+            ret ok(s)
+        case err(message):
+            gpu_sys.set_gui_state(-1)
+            ret err(message)
+
+// Gives the GPU up for good, so every canvas is drawn on the processor.
+pub fn give_up():
+    gpu_sys.set_gui_state(-1)
+
+// Returns the name of the GPU drawing, or "" before one started.
+pub fn device_name() -> str:
+    s = gpu_sys.gui_state()
+    if s <= 0:
+        ret ""
+    ret text_at(s + at_name, 256)
+
+////////////////////////////////////////////////////////////////
+// memory
+////////////////////////////////////////////////////////////////
+
+// Returns the first memory type of `allowed` (a bit for each) with every flag of `flags`, or
+// -1.
+fn memory_type(s: int, allowed: int, flags: int) -> int:
+    count = gpu_sys.peek32(s + at_memory)
+    for i in range(count):
+        type_flags = gpu_sys.peek32(s + at_memory + 4 + 8 * i)
+        if (allowed >> i) & 1 == 1 and type_flags & flags == flags:
+            ret i
+    ret -1
+
+// Allocates memory for `requirements` (a VkMemoryRequirements: size 0, alignment 8,
+// memoryTypeBits 16) of a type with `flags`, or else, if `fallback`, of any type allowed.
+fn allocate(s: int, requirements: int, flags: int, fallback: bool) -> result[int, str]:
+    allowed = gpu_sys.peek32(requirements + 16)
+    kind = memory_type(s, allowed, flags)
+    if kind < 0 and fallback:
+        kind = memory_type(s, allowed, 0)
+    if kind < 0:
+        ret err("the GPU has no memory of the type a buffer needs")
+    // VkMemoryAllocateInfo: sType 0, pNext 8, allocationSize 16, memoryTypeIndex 24
+    info = s + scratch + 0x80
+    zero(info, 32)
+    put32(info, 5)
+    put64(info + 16, gpu_sys.peek64(requirements))
+    put32(info + 24, kind)
+    ret make(s, vk_allocate_memory, [field(s, at_device), info])
+
+// Makes sure buffer `which` holds at least `bytes` bytes, making a bigger one, mapped, for
+// `usage` if not.
+fn ensure_buffer(s: int, which: int, bytes: int, usage: int) -> result[int, str]:
+    at = s + at_buffers + buffer_size * which
+    if gpu_sys.peek64(at + 24) >= bytes:
+        ret ok(0)
+    device = field(s, at_device)
+    if gpu_sys.peek64(at) != 0:
+        call(s, vk_destroy_buffer, [device, gpu_sys.peek64(at), 0])
+        call(s, vk_free_memory, [device, gpu_sys.peek64(at + 8), 0])
+        zero(at, buffer_size)
+    size = bytes.max(2 * gpu_sys.peek64(at + 24)).max(4096)
+    // VkBufferCreateInfo: sType 0, pNext 8, flags 16, size 24, usage 32, sharingMode 36,
+    // queueFamilyIndexCount 40, pQueueFamilyIndices 48
+    info = s + scratch
+    zero(info, 56)
+    put32(info, 12)
+    put64(info + 24, size)
+    put32(info + 32, usage)
+    buffer = make(s, vk_create_buffer, [device, info])?
+    put64(at, buffer)
+    requirements = s + scratch + 0x40
+    call(s, vk_get_buffer_memory_requirements, [device, buffer, requirements])
+    memory = allocate(s, requirements, memory_host_visible | memory_host_coherent, false)?
+    put64(at + 8, memory)
+    vk(s, vk_bind_buffer_memory, [device, buffer, memory, 0])?
+    vk(s, vk_map_memory, [device, memory, 0, whole_size, 0, s + at_out])?
+    put64(at + 16, gpu_sys.peek64(s + at_out))
+    put64(at + 24, size)
+    ret ok(0)
+
+// Returns buffer `which`.
+fn buffer_of(s: int, which: int) -> int:
+    ret field(s, at_buffers + buffer_size * which)
+
+// Returns where buffer `which` is mapped.
+fn mapped(s: int, which: int) -> int:
+    ret field(s, at_buffers + buffer_size * which + 16)
+
+// Makes sure the image drawn into is `width` by `height`, making it, its view, and its
+// framebuffer again if not.
+fn ensure_image(s: int, width: int, height: int) -> result[int, str]:
+    if field(s, at_image_width) == width and field(s, at_image_height) == height:
+        ret ok(0)
+    device = field(s, at_device)
+    if field(s, at_image) != 0:
+        call(s, vk_destroy_framebuffer, [device, field(s, at_framebuffer), 0])
+        call(s, vk_destroy_image_view, [device, field(s, at_view), 0])
+        call(s, vk_destroy_image, [device, field(s, at_image), 0])
+        call(s, vk_free_memory, [device, field(s, at_image_memory), 0])
+        keep(s, at_image, 0)
+        keep(s, at_image_width, 0)
+        keep(s, at_image_height, 0)
+    // VkImageCreateInfo: sType 0, pNext 8, flags 16, imageType 20 (2D), format 24, extent 28
+    // (width, height, depth), mipLevels 40, arrayLayers 44, samples 48, tiling 52 (optimal),
+    // usage 56, sharingMode 60, queueFamilyIndexCount 64, pQueueFamilyIndices 72,
+    // initialLayout 80
+    info = s + scratch
+    zero(info, 88)
+    put32(info, 14)
+    put32(info + 20, 1)
+    put32(info + 24, format_r32_uint)
+    put32(info + 28, width)
+    put32(info + 32, height)
+    put32(info + 36, 1)
+    put32(info + 40, 1)
+    put32(info + 44, 1)
+    put32(info + 48, 1)
+    put32(info + 56, image_usage_color_attachment | usage_transfer_src)
+    image = make(s, vk_create_image, [device, info])?
+    keep(s, at_image, image)
+    requirements = s + scratch + 0x40
+    call(s, vk_get_image_memory_requirements, [device, image, requirements])
+    memory = allocate(s, requirements, memory_device_local, true)?
+    keep(s, at_image_memory, memory)
+    vk(s, vk_bind_image_memory, [device, image, memory, 0])?
+    // VkImageViewCreateInfo: sType 0, pNext 8, flags 16, image 24, viewType 32 (2D), format 36,
+    // components 40 (identity), subresourceRange 56 (aspectMask, baseMipLevel, levelCount,
+    // baseArrayLayer, layerCount)
+    view_info = s + scratch + 0x100
+    zero(view_info, 80)
+    put32(view_info, 15)
+    put64(view_info + 24, image)
+    put32(view_info + 32, 1)
+    put32(view_info + 36, format_r32_uint)
+    put32(view_info + 56, 1)
+    put32(view_info + 64, 1)
+    put32(view_info + 72, 1)
+    view = make(s, vk_create_image_view, [device, view_info])?
+    keep(s, at_view, view)
+    // VkFramebufferCreateInfo: sType 0, pNext 8, flags 16, renderPass 24, attachmentCount 32,
+    // pAttachments 40, width 48, height 52, layers 56
+    attachments = s + scratch + 0x180
+    put64(attachments, view)
+    frame_info = s + scratch + 0x1C0
+    zero(frame_info, 64)
+    put32(frame_info, 37)
+    put64(frame_info + 24, field(s, at_pass))
+    put32(frame_info + 32, 1)
+    put64(frame_info + 40, attachments)
+    put32(frame_info + 48, width)
+    put32(frame_info + 52, height)
+    put32(frame_info + 56, 1)
+    keep(s, at_framebuffer, make(s, vk_create_framebuffer, [device, frame_info])?)
+    keep(s, at_image_width, width)
+    keep(s, at_image_height, height)
+    ret ok(0)
+
+// Points the descriptor sets at the buffers, which may have been made again.
+fn point_sets(s: int):
+    // VkDescriptorBufferInfo, 24 bytes: buffer 0, offset 8, range 16
+    infos = s + scratch
+    which = [source_buffer, canvas_buffer, out_buffer]
+    for i in range(3):
+        put64(infos + 24 * i, buffer_of(s, which[i]))
+        put64(infos + 24 * i + 8, 0)
+        put64(infos + 24 * i + 16, whole_size)
+    // VkWriteDescriptorSet, 64 bytes: sType 0, pNext 8, dstSet 16, dstBinding 24,
+    // dstArrayElement 28, descriptorCount 32, descriptorType 36, pImageInfo 40, pBufferInfo 48,
+    // pTexelBufferView 56
+    writes = s + scratch + 0x100
+    zero(writes, 64 * 3)
+    sets = [field(s, at_draw_set), field(s, at_scale_set), field(s, at_scale_set)]
+    bindings = [0, 0, 1]
+    for i in range(3):
+        w = writes + 64 * i
+        put32(w, 35)
+        put64(w + 16, sets[i])
+        put32(w + 24, bindings[i])
+        put32(w + 32, 1)
+        put32(w + 36, descriptor_storage_buffer)
+        put64(w + 48, infos + 24 * i)
+    call(s, vk_update_descriptor_sets, [field(s, at_device), 3, writes, 0, 0])
+
+////////////////////////////////////////////////////////////////
+// instances
+////////////////////////////////////////////////////////////////
+
+// Appends to `out` the instance of the rect `width` by `height` from `x`, `y` in `color`, cut to
+// the canvas `w` by `h`, unless nothing of it is left, and returns `out`.
+fn add_rect(out: list[int], w: int, h: int, x: int, y: int, width: int, height: int, color: int) -> list[int]:
+    left = x.max(0)
+    right = (x + width).min(w)
+    top = y.max(0)
+    bottom = (y + height).min(h)
+    if left < right and top < bottom:
+        out.extend([op_rect, left, top, right - left, bottom - top, color, 0, 0])
+    ret out
+
+// Returns the instances that draw `ops`, operations of a canvas `w` by `h` as `gui.stn` records
+// them, whose blits read the pictures starting at `starts` (by their index) in the sources
+// buffer: each cut to the canvas, those that draw nothing left out, and those past what the
+// shaders take drawn as rects instead, so the GPU draws every pixel as `_settle` does.
+pub fn instances(w: int, h: int, ops: list[int], starts: list[int]) -> list[int]:
+    out = []
+    i = 0
+    while i < ops.len():
+        kind = ops[i]
+        x = ops[i + 1]
+        y = ops[i + 2]
+        a = ops[i + 3]
+        b = ops[i + 4]
+        c = ops[i + 5]
+        if kind == op_rect:
+            out = add_rect(out, w, h, x, y, a, b, c)
+        elif kind == op_disc:
+            on = a >= 0 and x + a >= 0 and y + a >= 0 and x - a < w and y - a < h
+            if on and a <= disc_limit:
+                out.extend([op_disc, x, y, a, 0, c, 0, 0])
+            elif on:
+                // a row at a time, as wide as `_paint_disc` reaches
+                for dy in range((-a).max(-y), a.min(h - 1 - y) + 1):
+                    dx = isqrt(a * a + a - dy * dy)
+                    out = add_rect(out, w, h, x - dx, y + dy, 2 * dx + 1, 1, c)
+        elif kind == op_glyph:
+            size = 8 * a
+            on = a > 0 and x + size > 0 and y + size > 0 and x < w and y < h
+            if on and size <= limit:
+                out.extend([op_glyph, x, y, a, b, c, ops[i + 6], ops[i + 7]])
+            elif on:
+                // a rect for each pixel of the glyph
+                for row in range(8):
+                    bits = ops[i + 6]
+                    if row >= 4:
+                        bits = ops[i + 7]
+                    for column in range(8):
+                        if (bits >> (8 * (row % 4) + column)) & 1 == 1:
+                            out = add_rect(out, w, h, x + column * a, y + row * a, a, a, c)
+        else:
+            left = x.max(0)
+            right = (x + a).min(w)
+            top = y.max(0)
+            bottom = (y + b).min(h)
+            if left < right and top < bottom:
+                start = starts[c] + (top - y) * a + left - x
+                out.extend([op_blit, left, top, right - left, bottom - top, start, a, 0])
+        i += op_size
+    ret out
+
+////////////////////////////////////////////////////////////////
+// drawing
+////////////////////////////////////////////////////////////////
+
+// Records the commands that draw `count` instances over `color` into the image `w` by `h`,
+// copy it to the canvas buffer, and scale that to the output buffer, `ow` by `oh`.
+fn record(s: int, w: int, h: int, color: int, count: int, ow: int, oh: int) -> result[int, str]:
+    command = field(s, at_command)
+    // VkCommandBufferBeginInfo: sType 0, pNext 8, flags 16 (one time submit),
+    // pInheritanceInfo 24
+    begin = s + scratch
+    zero(begin, 32)
+    put32(begin, 42)
+    put32(begin + 16, 1)
+    vk(s, vk_begin_command_buffer, [command, begin])?
+    // VkClearValue: the color as four unsigned ints
+    clear = s + scratch + 0x40
+    zero(clear, 16)
+    put32(clear, color & 0xFFFFFF)
+    // VkRenderPassBeginInfo: sType 0, pNext 8, renderPass 16, framebuffer 24, renderArea 32
+    // (x, y, width, height), clearValueCount 48, pClearValues 56
+    pass = s + scratch + 0x80
+    zero(pass, 64)
+    put32(pass, 43)
+    put64(pass + 16, field(s, at_pass))
+    put64(pass + 24, field(s, at_framebuffer))
+    put32(pass + 40, w)
+    put32(pass + 44, h)
+    put32(pass + 48, 1)
+    put64(pass + 56, clear)
+    call(s, vk_cmd_begin_render_pass, [command, pass, 0])
+    if count > 0:
+        call(s, vk_cmd_bind_pipeline, [command, bind_graphics, field(s, at_draw_pipeline)])
+        sets = s + scratch + 0x100
+        put64(sets, field(s, at_draw_set))
+        call(s, vk_cmd_bind_descriptor_sets, [command, bind_graphics, field(s, at_draw_layout), 0, 1, sets, 0, 0])
+        buffers = s + scratch + 0x110
+        put64(buffers, buffer_of(s, instance_buffer))
+        put64(buffers + 8, 0)
+        call(s, vk_cmd_bind_vertex_buffers, [command, 0, 1, buffers, buffers + 8])
+        push = s + scratch + 0x140
+        put32(push, w)
+        put32(push + 4, h)
+        call(s, vk_cmd_push_constants, [command, field(s, at_draw_layout), stage_vertex, 0, draw_push, push])
+        // VkViewport: x, y, width, height, minDepth, maxDepth, as floats
+        viewport = s + scratch + 0x180
+        zero(viewport, 24)
+        put32(viewport + 8, f32_bits(w))
+        put32(viewport + 12, f32_bits(h))
+        put32(viewport + 20, one_float)
+        call(s, vk_cmd_set_viewport, [command, 0, 1, viewport])
+        // VkRect2D: x, y, width, height
+        scissor = s + scratch + 0x1C0
+        zero(scissor, 16)
+        put32(scissor + 8, w)
+        put32(scissor + 12, h)
+        call(s, vk_cmd_set_scissor, [command, 0, 1, scissor])
+        call(s, vk_cmd_draw, [command, 6, count, 0, 0])
+    call(s, vk_cmd_end_render_pass, [command])
+    // VkBufferImageCopy: bufferOffset 0, bufferRowLength 8, bufferImageHeight 12,
+    // imageSubresource 16 (aspectMask, mipLevel, baseArrayLayer, layerCount), imageOffset 32,
+    // imageExtent 44
+    region = s + scratch + 0x200
+    zero(region, 56)
+    put32(region + 16, 1)
+    put32(region + 28, 1)
+    put32(region + 44, w)
+    put32(region + 48, h)
+    put32(region + 52, 1)
+    call(s, vk_cmd_copy_image_to_buffer, [command, field(s, at_image), layout_transfer_src, buffer_of(s, canvas_buffer), 1, region])
+    // VkMemoryBarrier: sType 0, pNext 8, srcAccessMask 16, dstAccessMask 20
+    barrier = s + scratch + 0x240
+    zero(barrier, 24)
+    put32(barrier, 46)
+    put32(barrier + 16, access_transfer_write)
+    put32(barrier + 20, access_shader_read)
+    call(s, vk_cmd_pipeline_barrier, [command, pipeline_stage_transfer, pipeline_stage_compute, 0, 1, barrier, 0, 0, 0, 0])
+    call(s, vk_cmd_bind_pipeline, [command, bind_compute, field(s, at_scale_pipeline)])
+    sets = s + scratch + 0x280
+    put64(sets, field(s, at_scale_set))
+    call(s, vk_cmd_bind_descriptor_sets, [command, bind_compute, field(s, at_scale_layout), 0, 1, sets, 0, 0])
+    push = s + scratch + 0x2C0
+    put32(push, w)
+    put32(push + 4, h)
+    put32(push + 8, ow)
+    put32(push + 12, oh)
+    call(s, vk_cmd_push_constants, [command, field(s, at_scale_layout), stage_compute, 0, scale_push, push])
+    groups_x = (ow + local_size - 1) / local_size
+    groups_y = (oh + local_size - 1) / local_size
+    call(s, vk_cmd_dispatch, [command, groups_x, groups_y, 1])
+    put32(barrier + 16, access_shader_write)
+    put32(barrier + 20, access_host_read)
+    call(s, vk_cmd_pipeline_barrier, [command, pipeline_stage_compute, pipeline_stage_host, 0, 1, barrier, 0, 0, 0, 0])
+    vk(s, vk_end_command_buffer, [command])?
+    ret ok(0)
+
+// Submits the recorded commands and waits until the GPU ran them.
+fn submit(s: int) -> result[int, str]:
+    commands = s + scratch + 0x300
+    put64(commands, field(s, at_command))
+    // VkSubmitInfo: sType 0, pNext 8, waitSemaphoreCount 16, pWaitSemaphores 24,
+    // pWaitDstStageMask 32, commandBufferCount 40, pCommandBuffers 48, signalSemaphoreCount 56,
+    // pSignalSemaphores 64
+    info = s + scratch + 0x340
+    zero(info, 72)
+    put32(info, 4)
+    put32(info + 40, 1)
+    put64(info + 48, commands)
+    fence = s + scratch + 0x3C0
+    put64(fence, field(s, at_fence))
+    device = field(s, at_device)
+    vk(s, vk_queue_submit, [field(s, at_queue), 1, info, field(s, at_fence)])?
+    vk(s, vk_wait_for_fences, [device, 1, fence, 1, -1])?
+    vk(s, vk_reset_fences, [device, 1, fence])?
+    ret ok(0)
+
+// Draws as `render` does, in the state block `s`.
+fn draw(s: int, w: int, h: int, color: int, pixels: list[int], ops: list[int], sources: list[int], starts: list[int], ow: int, oh: int) -> result[list[int], str]:
+    // the base's pixels go first in the sources buffer, drawn by a blit of the whole canvas
+    shift = pixels.len()
+    shifted = starts
+    for i in range(shifted.len()):
+        shifted[i] += shift
+    drawn = []
+    if shift > 0:
+        drawn.extend([op_blit, 0, 0, w, h, 0, w, 0])
+    drawn.extend(instances(w, h, ops, shifted))
+    count = drawn.len() / instance_ints
+    ensure_buffer(s, instance_buffer, (instance_bytes * count).max(instance_bytes), usage_vertex)?
+    ensure_buffer(s, source_buffer, (4 * (shift + sources.len())).max(4), usage_storage)?
+    ensure_buffer(s, canvas_buffer, 4 * w * h, usage_storage | usage_transfer_dst)?
+    ensure_buffer(s, out_buffer, 4 * ow * oh, usage_storage)?
+    ensure_image(s, w, h)?
+    point_sets(s)
+    gpu_sys.store_ints(mapped(s, instance_buffer), drawn, 0, drawn.len(), 4)
+    gpu_sys.store_ints(mapped(s, source_buffer), pixels, 0, shift, 4)
+    gpu_sys.store_ints(mapped(s, source_buffer) + 4 * shift, sources, 0, sources.len(), 4)
+    record(s, w, h, color, count, ow, oh)?
+    submit(s)?
+    out = mapped(s, out_buffer)
+    colors = []
+    for i in range(ow * oh):
+        colors.append(gpu_sys.peek32(out + 4 * i))
+    ret ok(colors)
+
+// Draws on the GPU the canvas `w` by `h` whose base is `pixels`, or `color` everywhere when
+// `pixels` is empty, with `ops` drawn over it as `gui.stn` records them, their blits reading
+// the pictures starting at `starts` (by index) in `sources`, then scales it to `ow` by `oh` as
+// `gui_sys.pack_scaled` does and gives its colors, each `0xRRGGBB`, in rows from the top left.
+//
+// A size the GPU cannot take is an error, and the GPU stays; anything else going wrong gives
+// it up for good.
+pub fn render(w: int, h: int, color: int, pixels: list[int], ops: list[int], sources: list[int], starts: list[int], ow: int, oh: int) -> result[list[int], str]:
+    s = start()?
+    biggest = max_size.min(field(s, at_max_image))
+    if w < 1 or h < 1 or ow < 1 or oh < 1 or w > biggest or h > biggest or ow > max_size or oh > max_size:
+        ret err("the GPU draws canvases from 1 by 1 to {biggest} by {biggest} pixels")
+    storage = field(s, at_max_storage)
+    if 4 * w * h > storage or 4 * ow * oh > storage or 4 * (pixels.len() + sources.len()) > storage:
+        ret err("the canvas is larger than a GPU buffer")
+    match draw(s, w, h, color, pixels, ops, sources, starts, ow, oh):
+        case ok(colors):
+            ret ok(colors)
+        case err(message):
+            give_up()
+            ret err(message)

@@ -18,7 +18,8 @@
 //! which is what `canvas._color_at` in `gui.stn` computes, given that a blit's source is in the
 //! buffer. The vertex shader [`draw_vertex`] covers each instance's pixels with a rectangle one
 //! pixel wider on every side, and the fragment shader [`draw_fragment`] keeps exactly the pixels
-//! the instance fills, with integer tests, so no rounding of positions can change a pixel. A
+//! the instance fills, with integer tests, so no rounding of positions can change a pixel. Only a
+//! color's low 24 bits are written, so colors and sources need no masking first. A
 //! later instance draws over an earlier one, as Vulkan keeps the order of primitives. The
 //! fragment shader reads the source buffer for every pixel it keeps, at int 0 for an instance
 //! that is not a blit, so the buffer always holds at least one int.
@@ -241,6 +242,9 @@ pub fn draw_fragment() -> Shader {
     let index = b.add(offset, column);
     let source = b.load(0, index);
     let color = b.select(is_blit, source, color);
+    // only the low 24 bits are a color, as `gui_sys.pack` keeps them
+    let low = b.int(0xFF_FFFF);
+    let color = b.int_op(IntOp::And, color, low);
     b.output(Output::Color(color));
     b.finish()
 }
@@ -458,7 +462,8 @@ mod tests {
     /// Returns a random operation on a canvas `width` by `height`, often reaching past its edges
     /// and now and then as large as the limits allow, with blits drawing from `sources`.
     fn random_op(rng: &mut Rng, width: i32, height: i32, sources: &[Source]) -> [i32; 8] {
-        let color = below(rng, 1 << 24);
+        // any 32 bits, of which only the low 24 are drawn
+        let color = rng.next_u64() as u32 as i32;
         let far = below(rng, 8) == 0;
         let mut x = between(rng, -12, width + 6);
         let mut y = between(rng, -12, height + 6);
@@ -525,7 +530,7 @@ mod tests {
                     start: buffer.len() as i32,
                 });
                 for _ in 0..w * h {
-                    buffer.push(below(&mut rng, 1 << 24));
+                    buffer.push(rng.next_u64() as u32 as i32);
                 }
             }
             let base: Vec<i32> = match round % 2 {
@@ -541,7 +546,7 @@ mod tests {
             let drawn = draw(&ops, &base, width, height, &buffer);
             for y in 0..height {
                 for x in 0..width {
-                    let expected = color_at(&ops, &base, width, &buffer, x, y);
+                    let expected = color_at(&ops, &base, width, &buffer, x, y) & 0xFF_FFFF;
                     assert_eq!(
                         drawn[(y * width + x) as usize],
                         expected,

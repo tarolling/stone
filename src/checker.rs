@@ -10331,6 +10331,7 @@ impl Inference {
             | "gui_sys.window_set_title"
             | "gui_sys.window_close"
             | "gui_sys.window_handle"
+            | "gui_sys.shaders"
             | "gui_sys.window_presenting" => {
                 let window = Ty::Handle(Handle::Window);
                 let (params, ret) = match name {
@@ -10347,6 +10348,7 @@ impl Inference {
                     "gui_sys.window_show" => (vec![window, Ty::Int, Ty::Int, Ty::Bytes], Ty::Unit),
                     "gui_sys.window_set_title" => (vec![window, Ty::Str], Ty::Unit),
                     "gui_sys.window_handle" => (vec![window], Ty::Int),
+                    "gui_sys.shaders" => (vec![], Ty::Int),
                     "gui_sys.window_presenting" => (vec![window, Ty::Bool], Ty::Unit),
                     _ => (vec![window], Ty::Unit),
                 };

@@ -27,6 +27,11 @@ pub fn gpu_sys_runtime(r#gen: &mut dyn AssemblyGenerator, labels: &[&str], recor
         r#gen.emit("\t.zero\t8");
         r#gen.emit("\t.text");
     }
+    if uses("stone.gpu_gui_shaders_address") {
+        for line in crate::codegen::gui::shaders::assembly().lines() {
+            r#gen.emit(line);
+        }
+    }
     if uses("stone.gpu_plan_address") {
         r#gen.emit("\t.bss");
         r#gen.emit("\t.p2align\t3");
@@ -95,6 +100,10 @@ pub fn gpu_sys_runtime(r#gen: &mut dyn AssemblyGenerator, labels: &[&str], recor
             "stone.gpu_image_address" => &[
                 "\tadrp\tx0, stone.gpu_image",
                 "\tadd\tx0, x0, :lo12:stone.gpu_image",
+            ],
+            "stone.gpu_gui_shaders_address" => &[
+                "\tadrp\tx0, stone.gui_shaders",
+                "\tadd\tx0, x0, :lo12:stone.gui_shaders",
             ],
             "stone.gpu_plan_address" => &[
                 "\tadrp\tx0, stone.gpu_plan",
@@ -355,7 +364,7 @@ mod tests {
             .map(|(_, label)| *label)
             .filter(|label| label.starts_with("stone.gpu_"))
             .collect::<Vec<_>>();
-        assert_eq!(labels.len(), 28);
+        assert_eq!(labels.len(), 29);
         gpu_sys_runtime(&mut generator, &labels, 2);
         let text = &generator.output;
         for piece in [
@@ -367,6 +376,8 @@ mod tests {
             "stone.gpu_get_slot:\n\tadrp\tx16, stone.gpu_slot\n",
             "stone.gpu_get_gui_slot:\n\tadrp\tx16, stone.gpu_gui_slot\n",
             "stone.gpu_image_address:\n\tadrp\tx0, stone.gpu_image\n",
+            "stone.gpu_gui_shaders_address:\n\tadrp\tx0, stone.gui_shaders\n",
+            "\t.balign\t16\nstone.gui_shaders:\n\t.string \"STONEGUI",
             "stone.gpu_slot:\n\t.zero\t8\n",
             "stone.gpu_gui_slot:\n\t.zero\t8\n",
             // each value goes out as its low 4 bytes or all 8

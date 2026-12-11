@@ -21,6 +21,10 @@ mod system;
 
 pub use system::{NativeWindow, open};
 
+#[cfg(test)]
+#[path = "gui/vk_tests.rs"]
+mod vk_tests;
+
 /// The name a program imports the module by, as in `use gui`.
 pub const MODULE: &str = "gui";
 
@@ -45,7 +49,7 @@ pub const SYS_MODULE: &str = "gui_sys";
 /// What the internal module is for.
 pub const SYS_MODULE_DOC: &str = "The native routines behind the builtin `gui` module.";
 
-pub static SYS_DOCS: [BuiltinDoc; 16] = [
+pub static SYS_DOCS: [BuiltinDoc; 17] = [
     BuiltinDoc {
         name: "gui_sys.pack",
         signature: "gui_sys.pack(pixels: list[int], start: int, count: int, format: int) -> \
@@ -149,6 +153,12 @@ pub static SYS_DOCS: [BuiltinDoc; 16] = [
         description: "Marks whether a GPU presents to `w`: while it does, `w` paints nothing, \
                       so it never covers what the GPU shows; `window_show` paints again once \
                       `on` is false.",
+    },
+    BuiltinDoc {
+        name: "gui_sys.shaders",
+        signature: "gui_sys.shaders() -> int",
+        description: "Returns the address of the table of SPIR-V shaders that draw canvases on a \
+                      GPU (`codegen::gui::shaders`), which `gui_vk` loads.",
     },
 ];
 

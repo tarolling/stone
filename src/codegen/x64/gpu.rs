@@ -34,6 +34,11 @@ pub fn gpu_sys_runtime(r#gen: &mut dyn AssemblyGenerator, labels: &[&str], recor
         r#gen.emit("\t.zero\t8");
         r#gen.emit("\t.text");
     }
+    if uses("stone.gpu_gui_shaders_address") {
+        for line in crate::codegen::gui::shaders::assembly().lines() {
+            r#gen.emit(line);
+        }
+    }
     if uses("stone.gpu_plan_address") {
         r#gen.emit("\t.bss");
         r#gen.emit("\t.p2align\t3");
@@ -124,6 +129,7 @@ pub fn gpu_sys_runtime(r#gen: &mut dyn AssemblyGenerator, labels: &[&str], recor
                 ".Lgpu_store_ints_done:",
             ],
             "stone.gpu_image_address" => &["\tlea\trax, [rip + stone.gpu_image]"],
+            "stone.gpu_gui_shaders_address" => &["\tlea\trax, [rip + stone.gui_shaders]"],
             "stone.gpu_plan_address" => &["\tlea\trax, [rip + stone.gpu_plan]"],
             "stone.gpu_min_lengths_address" => &["\tlea\trax, [rip + stone.gpu_min_len]"],
             _ => continue,
@@ -315,7 +321,7 @@ mod tests {
             .map(|(_, label)| *label)
             .filter(|label| label.starts_with("stone.gpu_"))
             .collect::<Vec<_>>();
-        assert_eq!(labels.len(), 28);
+        assert_eq!(labels.len(), 29);
         gpu_sys_runtime(&mut generator, &labels, 2);
         let text = &generator.output;
         for piece in [
@@ -333,6 +339,8 @@ mod tests {
             "\tmov\tDWORD PTR [rdi + rax * 4], r10d\n",
             "\tmov\tQWORD PTR [rdi + rax * 8], r10\n",
             "stone.gpu_image_address:\n\tlea\trax, [rip + stone.gpu_image]\n",
+            "stone.gpu_gui_shaders_address:\n\tlea\trax, [rip + stone.gui_shaders]\n",
+            "\t.balign\t16\nstone.gui_shaders:\n\t.string \"STONEGUI",
             "stone.gpu_slot:\n\t.zero\t8\n",
         ] {
             assert!(text.contains(piece), "{piece} in {text}");

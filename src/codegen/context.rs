@@ -124,7 +124,7 @@ const STRING_ROUTINES: &[&str] = &[
 ///
 /// For example, `os.env("HOME")` lowers to a call of `stone.os_env`. The `math` module lowers
 /// to plain IR instead, so it has none.
-pub const MODULE_ROUTINES: [(&str, &str); 76] = [
+pub const MODULE_ROUTINES: [(&str, &str); 77] = [
     ("os.env", "stone.os_env"),
     ("os.has_env", "stone.os_has_env"),
     ("os.platform", "stone.os_platform"),
@@ -177,6 +177,7 @@ pub const MODULE_ROUTINES: [(&str, &str); 76] = [
     ("gui_sys.window_close", "stone.win_close"),
     ("gui_sys.window_handle", "stone.win_handle"),
     ("gui_sys.window_presenting", "stone.win_presenting"),
+    ("gui_sys.shaders", "stone.gpu_gui_shaders_address"),
     // the system calls and raw memory behind GPU kernels, which only Linux builds use
     ("gpu_sys.close", "stone.gpu_close"),
     ("gpu_sys.mmap", "stone.gpu_mmap"),

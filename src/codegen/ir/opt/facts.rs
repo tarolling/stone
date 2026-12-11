@@ -175,8 +175,9 @@ enum Term {
     /// many as [`State::rows`] says, which an [`Inst::MinRowLen`] measured.
     Rows(VReg),
     /// The number of bytes of the string or bytes in the vreg, which no call changes, since a
-    /// string never changes once made: `stone.str_append` writes in place only into a string
-    /// nothing else holds, and its result is a write of the vreg.
+    /// string never changes once made: `stone.str_append`, `stone.bytes_push`, and
+    /// `stone.bytes_append_slice` write in place only into a string nothing else holds, and their
+    /// result is a write of the vreg.
     Size(VReg),
 }
 
@@ -773,9 +774,13 @@ impl State {
                     let keep = self.keeps_frozen(callee, args);
                     self.kill_lengths(keep);
                 }
-                // the one routine that may grow a string in place, its first argument
-                if matches!(callee, Callee::Runtime("stone.str_append"))
-                    && let Some(&Operand::Reg(sum)) = args.first()
+                // the routines that may grow a string or bytes in place, their first argument
+                if matches!(
+                    callee,
+                    Callee::Runtime(
+                        "stone.str_append" | "stone.bytes_push" | "stone.bytes_append_slice"
+                    )
+                ) && let Some(&Operand::Reg(sum)) = args.first()
                 {
                     self.bounds
                         .retain(|(x, y), _| *x != Term::Size(sum) && *y != Term::Size(sum));
@@ -1976,6 +1981,37 @@ mod tests {
             args: vec![Operand::Reg(VReg(0)), Operand::Reg(VReg(5))],
         });
         assert!(!state.holds(r(2), Term::Size(VReg(0)), -1));
+    }
+
+    #[test]
+    fn growing_bytes_in_place_is_a_new_length() {
+        for (routine, args) in [
+            (
+                "stone.bytes_push",
+                vec![Operand::Reg(VReg(0)), Operand::Imm(7)],
+            ),
+            (
+                "stone.bytes_append_slice",
+                vec![
+                    Operand::Reg(VReg(0)),
+                    Operand::Reg(VReg(5)),
+                    Operand::Imm(0),
+                ],
+            ),
+        ] {
+            let mut state = State::default();
+            state.step(&Inst::StrLen {
+                dst: VReg(1),
+                text: Operand::Reg(VReg(0)),
+            });
+            state.add(r(2), r(1), -1);
+            state.step(&Inst::Call {
+                dsts: vec![VReg(3)],
+                callee: Callee::Runtime(routine),
+                args,
+            });
+            assert!(!state.holds(r(2), Term::Size(VReg(0)), -1), "{routine}");
+        }
     }
 
     #[test]

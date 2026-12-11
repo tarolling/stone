@@ -1,0 +1,57 @@
+// appending a slice of bytes, of another value or of the sum itself, as inflate copies
+struct Window:
+    out: bytes
+
+fn copy_back(out: bytes, distance: int, length: int) -> bytes:
+    // a copy that overlaps what it writes goes a piece at a time, as inflate does
+    left = length
+    while left > 0:
+        start = out.len() - distance
+        piece = left.min(distance)
+        out += out[start:start + piece]
+        left -= piece
+    ret out
+
+fn joined(parts: list[bytes]) -> bytes:
+    out = b""
+    for p in parts:
+        out += p[1:p.len()]
+    ret out
+
+out = b"abc"
+out = copy_back(out, 3, 10)
+print(out)
+out = copy_back(out, 1, 5)
+print(out)
+grown = b"xy"
+i = 0
+while i < 16:
+    grown += grown[0:grown.len()]
+    i += 1
+print(grown.len(), grown[0], grown[131071])
+data = b"0123456789"
+s = b""
+s += data[2:5]
+s += data[-3:-1]
+s += data[8:100]
+s += data[-100:2]
+s += data[5:5]
+s += data[7:3]
+s += data[::3]
+s += data[9:0:-2]
+s += data[:4]
+s += data[6:]
+print(s)
+a = b"keep"
+b = a
+b += a[1:3]
+print(a, b)
+w = Window(out=b"hi")
+w.out += w.out[0:1]
+w.out += data[1:2]
+print(w)
+rows = [b"ab", b"cd"]
+rows[0] += rows[1][0:2]
+rows[1] += rows[1][1:2]
+print(rows)
+print(joined([b"xab", b"ycd", b"z", b""]))

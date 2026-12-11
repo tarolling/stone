@@ -389,7 +389,7 @@ fn cache_key(
 /// functions it calls, but for calls that go around a cycle, which come first at random.
 ///
 /// For example, if `main` calls `f` and `f` calls `g`, the order is `g`, `f`, `main`.
-fn callees_first(program: &Program) -> Vec<usize> {
+pub(crate) fn callees_first(program: &Program) -> Vec<usize> {
     let position: HashMap<&str, usize> = program
         .functions
         .iter()

@@ -1,0 +1,12 @@
+lean_methods_failure.stn:11:9: error: list index out of range (index 2, length 2)
+   |
+11 |         self.c[i] = self.a
+   |         ^^^^^^^^^
+lean_methods_failure.stn:15:9: called from here
+   |
+15 |         self.poke(i + 1)
+   |         ^^^^^^^^^^^^^^^^
+lean_methods_failure.stn:20:1: called from here
+   |
+20 | w.twice(1)
+   | ^^^^^^^^^^

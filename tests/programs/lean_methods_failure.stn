@@ -1,0 +1,21 @@
+// a failure inside a method that changes one field of a wide struct shows every call
+struct Wide:
+    a: int
+    b: str
+    c: list[int]
+    d: float
+    e: str
+
+impl Wide:
+    fn poke(self, i: int):
+        self.c[i] = self.a
+
+    fn twice(self, i: int):
+        self.poke(i)
+        self.poke(i + 1)
+
+w = Wide(a=7, b="b", c=[1, 2], d=0.5, e="e")
+w.twice(0)
+print(w)
+w.twice(1)
+print(w)

@@ -1,0 +1,4 @@
+bytes_push_failure.stn:5:12: error: byte out of range (value 256)
+  |
+5 |     out += byte(i)
+  |            ^^^^^^^

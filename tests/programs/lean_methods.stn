@@ -1,0 +1,107 @@
+// methods that change a few fields of a wide struct, called on every kind of place
+struct Wide:
+    a: int
+    b: int
+    c: float
+    d: str
+    e: list[int]
+    f: bytes
+    g: int
+    h: map[str, int]
+
+trait counter:
+    fn step(self, n: int):
+        self = self
+
+impl Wide:
+    fn new(name: str) -> Wide:
+        ret Wide(a=0, b=1, c=0.5, d=name, e=[], f=b"", g=0, h={})
+
+    // a loop with branches, so it is too big to inline
+    fn bump(self, n: int):
+        i = 0
+        while i < n:
+            if i % 3 == 0:
+                self.a += i
+            elif i % 3 == 1:
+                self.a -= 1
+            elif i % 5 == 0:
+                self.a += self.d.len()
+            else:
+                self.a += 2
+            i += 1
+
+    fn push(self, x: int) -> int:
+        for k in range(x):
+            if k % 2 == 0:
+                self.e.append(k)
+            elif k % 7 == 0:
+                self.e.append(-k)
+        ret self.e.len()
+
+    fn both(self, x: int) -> str:
+        self.bump(x)
+        self.g += self.a * 2
+        ret "{self.d}:{self.g}"
+
+    fn total(self) -> int:
+        sum = self.a + self.b + self.g
+        for x in self.e:
+            sum += x
+        ret sum
+
+impl counter for Wide:
+    fn step(self, n: int):
+        self.bump(n)
+        self.b += 1
+
+struct Outer:
+    label: str
+    inner: Wide
+
+fn keep(xs: list[int], n: int) -> tuple[list[int], int]:
+    total = 0
+    for x in xs:
+        if x > n:
+            total += x
+        elif x < 0:
+            total -= x
+    ret (xs, total)
+
+w = Wide.new("global")
+w.bump(10)
+print(w.push(9))
+print(w.both(7))
+print(w.total())
+print(w)
+
+ws = [Wide.new("zero"), Wide.new("one")]
+ws[1].bump(12)
+print(ws[1].push(15))
+print(ws[1].both(4))
+print(ws[0].total(), ws[1].total())
+
+m = {"k": Wide.new("entry")}
+m["k"].bump(8)
+print(m["k"].both(3))
+print(m["k"].total())
+
+o = Outer(label="outer", inner=Wide.new("field"))
+o.inner.bump(6)
+print(o.inner.push(5))
+print(o.inner.both(2))
+print(o.label, o.inner.total())
+
+shared = w
+w.bump(4)
+print(shared.a, w.a)
+
+fn steps(c: counter) -> counter:
+    c.step(9)
+    c.step(2)
+    ret c
+
+print(steps(Wide.new("trait")))
+
+xs, t = keep([1, -2, 30, 4, -50], 3)
+print(xs, t)

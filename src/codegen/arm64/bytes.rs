@@ -99,6 +99,9 @@ pub fn bytes_runtime(r#gen: &mut dyn AssemblyGenerator, used: &[&str]) {
     if uses("stone.bytes_append_slice") {
         append_slice(r#gen);
     }
+    if uses("stone.bytes_push") {
+        push(r#gen);
+    }
     if uses("stone.bytes_check") {
         // x9 holds the count, x10 the values, and x11 the position
         r#gen.emit("stone.bytes_check:");
@@ -387,6 +390,77 @@ fn slice_of(r#gen: &mut dyn AssemblyGenerator) {
     pop_frame(r#gen, &saved);
 }
 
+/// Emits `stone.bytes_push`, as `x64::bytes` does: the bytes in `x0`, owned, and the byte in `x1`,
+/// returning the bytes with it after them in `x0`.
+fn push(r#gen: &mut dyn AssemblyGenerator) {
+    use crate::codegen::context::LARGEST_CLASS;
+    // x11 holds the length, and x10 the bytes the block holds past its header
+    r#gen.emit("stone.bytes_push:");
+    r#gen.emit("\tldur\tx9, [x0, #-8]");
+    r#gen.emit("\tcmp\tx9, #1");
+    r#gen.emit("\tb.ne\t.Lbytes_push_copy");
+    r#gen.emit("\tldur\tx11, [x0, #-16]");
+    r#gen.emit("\tldur\tx9, [x0, #-24]");
+    r#gen.emit("\tmov\tx10, x9");
+    r#gen.emit(&format!("\tcmp\tx9, #{LARGEST_CLASS}"));
+    r#gen.emit("\tb.hi\t.Lbytes_push_room");
+    r#gen.emit("\tmov\tx10, #1");
+    r#gen.emit("\tlsl\tx10, x10, x9");
+    r#gen.emit(".Lbytes_push_room:");
+    r#gen.emit("\tsub\tx10, x10, #8");
+    // the length, the count, the bytes, the new one, and a terminator
+    r#gen.emit("\tadd\tx12, x11, #18");
+    r#gen.emit("\tcmp\tx12, x10");
+    r#gen.emit("\tb.hi\t.Lbytes_push_grow");
+    r#gen.emit("\tstrb\tw1, [x0, x11]");
+    r#gen.emit("\tadd\tx11, x11, #1");
+    r#gen.emit("\tstrb\twzr, [x0, x11]");
+    r#gen.emit("\tstur\tx11, [x0, #-16]");
+    r#gen.emit("\tret");
+    // at least twice as big, so the block grows a constant number of times per doubling
+    let saved = ["x19", "x20"];
+    r#gen.emit(".Lbytes_push_grow:");
+    push_frame(r#gen, &saved);
+    r#gen.emit("\tmov\tx19, x11");
+    r#gen.emit("\tmov\tx20, x1");
+    r#gen.emit("\tadd\tx10, x10, x10");
+    r#gen.emit("\tcmp\tx12, x10");
+    r#gen.emit("\tcsel\tx1, x12, x10, hs");
+    r#gen.emit("\tsub\tx0, x0, #16");
+    r#gen.emit("\tbl\tstone.mem_realloc");
+    r#gen.emit("\tadd\tx0, x0, #16");
+    r#gen.emit("\tstrb\tw20, [x0, x19]");
+    r#gen.emit("\tadd\tx19, x19, #1");
+    r#gen.emit("\tstrb\twzr, [x0, x19]");
+    r#gen.emit("\tstur\tx19, [x0, #-16]");
+    pop_frame(r#gen, &saved);
+    // something else refers to the bytes, so they and the new one go into new bytes; x19 holds
+    // the old bytes, x20 the byte, and x21 the new bytes
+    let saved = ["x19", "x20", "x21"];
+    r#gen.emit(".Lbytes_push_copy:");
+    push_frame(r#gen, &saved);
+    r#gen.emit("\tmov\tx19, x0");
+    r#gen.emit("\tmov\tx20, x1");
+    r#gen.emit("\tldur\tx0, [x19, #-16]");
+    r#gen.emit("\tadd\tx0, x0, #1");
+    r#gen.emit("\tbl\tstone.str_new");
+    r#gen.emit("\tmov\tx21, x0");
+    r#gen.emit("\tmov\tx9, x0");
+    r#gen.emit("\tmov\tx11, x19");
+    r#gen.emit("\tldur\tx10, [x19, #-16]");
+    super::builtins::copy_bytes(r#gen, "x9", "x11", "x10", ".Lbytes_push_old");
+    r#gen.emit("\tstrb\tw20, [x9]");
+    r#gen.emit("\tldur\tx9, [x19, #-8]");
+    r#gen.emit("\tsub\tx9, x9, #1");
+    r#gen.emit("\tstur\tx9, [x19, #-8]");
+    r#gen.emit("\tcbnz\tx9, .Lbytes_push_kept");
+    r#gen.emit("\tmov\tx9, x19");
+    r#gen.emit("\tbl\tstone.free_str");
+    r#gen.emit(".Lbytes_push_kept:");
+    r#gen.emit("\tmov\tx0, x21");
+    pop_frame(r#gen, &saved);
+}
+
 /// Emits `stone.bytes_append_slice`, as `x64::bytes` does: the sum in `x0`, owned, the source in
 /// `x1`, borrowed, the bounds in `x2` and `x3`, and which are missing in `x4`.
 fn append_slice(r#gen: &mut dyn AssemblyGenerator) {
@@ -400,8 +474,22 @@ fn append_slice(r#gen: &mut dyn AssemblyGenerator) {
     r#gen.emit("\tldur\tx9, [x1, #-16]");
     r#gen.emit("\tmov\tx1, x2");
     r#gen.emit("\tmov\tx2, x3");
+    // both bounds given with 0 <= start <= stop <= len, as inflate's copies are, need no
+    // normalizing
+    r#gen.emit("\ttst\tx4, #3");
+    r#gen.emit("\tb.ne\t.Lbytes_append_slice_general");
+    r#gen.emit("\ttbnz\tx1, #63, .Lbytes_append_slice_general");
+    r#gen.emit("\tcmp\tx1, x2");
+    r#gen.emit("\tb.gt\t.Lbytes_append_slice_general");
+    r#gen.emit("\tcmp\tx2, x9");
+    r#gen.emit("\tb.gt\t.Lbytes_append_slice_general");
+    r#gen.emit("\tmov\tx20, x1");
+    r#gen.emit("\tsub\tx22, x2, x1");
+    r#gen.emit("\tb\t.Lbytes_append_slice_picked");
+    r#gen.emit(".Lbytes_append_slice_general:");
     r#gen.emit("\torr\tx4, x4, #4");
     super::builtins::slice_bounds(r#gen, "bytes_append_slice");
+    r#gen.emit(".Lbytes_append_slice_picked:");
     r#gen.emit("\tmov\tx0, x23");
     r#gen.emit("\tcbz\tx22, .Lbytes_append_slice_end");
     r#gen.emit("\tldur\tx24, [x23, #-16]");

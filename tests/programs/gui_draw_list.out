@@ -1,0 +1,9 @@
+(true, 453) 461290137
+(true, 473) 407927503
+true false
+false
+(true, 0) true
+(true, 64) 705332568
+[1, 9, 3, 4] some(4) none canvas(width=2, height=2, pixels=[1, 9, 3, 4])
+err('a canvas 2 by 2 has 4 pixels, not 3') err('a canvas cannot be -1 by 0 pixels')
+[] canvas(width=0, height=3, pixels=[])

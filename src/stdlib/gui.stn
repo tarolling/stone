@@ -1,9 +1,9 @@
 // The builtin `gui` module, which a program that says `use gui` is linked with: canvases to
 // draw on, and windows that show them.
 //
-// A canvas is a value like a list: its pixels are a list of colors, one int per pixel in rows
-// from the top left, each color written 0xRRGGBB as `rgb` makes it. Drawing outside a canvas
-// draws nothing there, so a shape may hang over an edge.
+// A canvas is a value like a list: its pixels, which `pixels()` gives, are a list of colors, one
+// int per pixel in rows from the top left, each color written 0xRRGGBB as `rgb` makes it.
+// Drawing outside a canvas draws nothing there, so a shape may hang over an edge.
 //
 // A window shows a canvas on the screen. On Linux and macOS, `gui` speaks the Wayland or X11
 // protocol to the display server itself (in `gui_wayland` and `gui_x11`), over a socket from
@@ -28,10 +28,46 @@ use time
 ////////////////////////////////////////////////////////////////
 
 // An image to draw on, `width` pixels wide and `height` high.
+//
+// A canvas keeps what is drawn on it as a list of operations on top of a base, which is one
+// color everywhere or a list of pixels. A window's GPU draws the operations itself; everywhere
+// else they are replayed into pixels by the code that draws each, in order, so every pixel comes
+// out the same either way. Its fields other than its size are private, so only this module
+// sees how it keeps them.
 pub struct canvas:
     width: int
     height: int
+    // the base's colors in rows from the top left, or empty when every pixel of it is `_color`
+    _pixels: list[int]
+    _color: int
+    // what was drawn since the base, `op_size` ints for each operation (see `op_rect`)
+    _ops: list[int]
+    // the pictures the blits among `_ops` draw
+    _sources: list[picture]
+
+// A picture a canvas blits: `width` by `height` colors in rows from the top left.
+struct picture:
+    width: int
+    height: int
     pixels: list[int]
+
+// The operations a canvas records, `op_size` ints each: its kind, then seven values, 0 where an
+// operation has fewer.
+//
+// - `op_rect`: x, y, width, height, and color, to fill that rectangle
+// - `op_disc`: x, y, radius, 0, and color, to fill that circle as `disc` does
+// - `op_glyph`: x, y, scale, the glyph's index in `font()`, color, and the glyph's rows 0-3 and
+//   rows 4-7, a byte for each from the lowest, its leftmost pixel the lowest bit
+// - `op_blit`: x, y, width, height, and the index in `_sources` of the picture to draw
+const op_size = 8
+const op_rect = 0
+const op_disc = 1
+const op_glyph = 2
+const op_blit = 3
+
+// How many operations a canvas keeps beyond a quarter of its pixels before it draws them into
+// its pixels, so drawing on it for ever never makes replaying it slower than drawing it.
+const spare_ops = 1024
 
 // The color with red, green, and blue `r`, `g`, and `b`, each from 0 to 255 (a value outside is
 // taken as the nearest end), as 0xRRGGBB.
@@ -42,10 +78,16 @@ pub fn rgb(r: int, g: int, b: int) -> int:
 pub fn blank(width: int, height: int, color: int) -> canvas:
     w = width.max(0)
     h = height.max(0)
-    pixels = []
-    for _ in range(w * h):
-        pixels.append(color)
-    ret canvas(width=w, height=h, pixels=pixels)
+    ret canvas(width=w, height=h, _pixels=[], _color=color, _ops=[], _sources=[])
+
+// A canvas `width` pixels wide and `height` high whose colors, in rows from the top left, are
+// `pixels`, or an error if a size is negative or `pixels` has not `width * height` colors.
+pub fn from_pixels(width: int, height: int, pixels: list[int]) -> result[canvas, str]:
+    if width < 0 or height < 0:
+        ret err("a canvas cannot be {width} by {height} pixels")
+    if pixels.len() != width * height:
+        ret err("a canvas {width} by {height} has {width * height} pixels, not {pixels.len()}")
+    ret ok(canvas(width=width, height=height, _pixels=pixels, _color=0, _ops=[], _sources=[]))
 
 // How many pixels wide `text` is when drawn, each character taking `glyph_size`.
 pub fn text_width(text: str) -> int:
@@ -56,31 +98,35 @@ impl canvas:
     fn has(self, x: int, y: int) -> bool:
         ret x >= 0 and y >= 0 and x < self.width and y < self.height
 
+    // The colors of the canvas's pixels in rows from the top left, so the pixel at `x`, `y` is
+    // at `y * width + x`.
+    fn pixels(self) -> list[int]:
+        ret self._settled()
+
     // The color of the pixel at `x`, `y`, or none if it is not on the canvas.
     fn get(self, x: int, y: int) -> option[int]:
         if not self.has(x, y):
             ret none
-        ret some(self.pixels[y * self.width + x])
+        ret some(self._color_at(x, y))
 
     // Makes the pixel at `x`, `y` `color`.
     fn set(self, x: int, y: int, color: int):
-        if self.has(x, y):
-            self.pixels[y * self.width + x] = color
+        self._record(op_rect, x, y, 1, 1, color, 0, 0)
 
     // Makes every pixel `color`.
     fn fill(self, color: int):
-        self.pixels = self.pixels * 0 + color
+        self._pixels = []
+        self._color = color
+        self._ops = []
+        self._sources = []
 
     // Fills the rectangle `width` by `height` whose top left pixel is at `x`, `y`.
     fn rect(self, x: int, y: int, width: int, height: int, color: int):
-        left = x.max(0)
-        right = (x + width).min(self.width)
-        top = y.max(0)
-        bottom = (y + height).min(self.height)
-        for row in range(top, bottom):
-            start = row * self.width
-            for column in range(left, right):
-                self.pixels[start + column] = color
+        if x <= 0 and y <= 0 and x + width >= self.width and y + height >= self.height:
+            // nothing drawn before shows through, so none of it is kept
+            self.fill(color)
+        else:
+            self._record(op_rect, x, y, width, height, color, 0, 0)
 
     // Draws the edge, one pixel wide, of the rectangle `rect` would fill.
     fn outline(self, x: int, y: int, width: int, height: int, color: int):
@@ -141,27 +187,16 @@ impl canvas:
 
     // Fills the circle of radius `radius` around `x`, `y`.
     fn disc(self, x: int, y: int, radius: int, color: int):
-        if radius < 0:
-            ret
-        dx = radius
-        for dy in range(radius + 1):
-            while dx * dx + dy * dy > radius * radius + radius:
-                dx -= 1
-            self.rect(x - dx, y - dy, 2 * dx + 1, 1, color)
-            if dy > 0:
-                self.rect(x - dx, y + dy, 2 * dx + 1, 1, color)
+        if radius >= 0:
+            self._record(op_disc, x, y, radius, 0, color, 0, 0)
 
     // Draws `source` with its top left pixel at `x`, `y`.
     fn blit(self, source: canvas, x: int, y: int):
-        left = x.max(0)
-        right = (x + source.width).min(self.width)
-        top = y.max(0)
-        bottom = (y + source.height).min(self.height)
-        for row in range(top, bottom):
-            start = row * self.width
-            from = (row - y) * source.width - x
-            for column in range(left, right):
-                self.pixels[start + column] = source.pixels[from + column]
+        self._make_room()
+        drawn = picture(width=source.width, height=source.height, pixels=source._settled())
+        self._sources.append(drawn)
+        index = self._sources.len() - 1
+        self._ops.extend([op_blit, x, y, source.width, source.height, index, 0, 0])
 
     // Draws `text` with the top left of its first character at `x`, `y`, in letters
     // `glyph_size` pixels square. A newline starts a line below, and a character outside ASCII
@@ -182,25 +217,177 @@ impl canvas:
                 left = x
                 top += size
             elif code < 128 or code >= 192:
-                self.glyph(letters, left, top, glyph_index(code), color, scale)
+                index = glyph_index(code)
+                start = index * glyph_size
+                low = 0
+                high = 0
+                for row in range(4):
+                    low = low * 256 + letters[start + 3 - row]
+                    high = high * 256 + letters[start + 7 - row]
+                self._record(op_glyph, left, top, scale, index, color, low, high)
                 left += size
 
-    // Draws glyph `index` of `letters`, the font, at `x`, `y`, each of its pixels `scale` pixels
-    // square.
-    fn glyph(self, letters: bytes, x: int, y: int, index: int, color: int, scale: int):
+    // The canvas as a binary PPM image (P6), which image viewers and converters read.
+    fn ppm(self) -> bytes:
+        settled = self._settled()
+        pixels = gui_sys.pack(settled, 0, settled.len(), 2)
+        ret "P6\n{self.width} {self.height}\n255\n".bytes() + pixels
+
+    // The colors of every picture the blits draw, one after another, and where each starts.
+    fn _flat_sources(self) -> tuple[list[int], list[int]]:
+        flat = []
+        starts = []
+        for drawn in self._sources:
+            starts.append(flat.len())
+            flat.extend(drawn.pixels)
+        ret (flat, starts)
+
+    // Records the operation `kind` with the values `a` to `g`.
+    fn _record(self, kind: int, a: int, b: int, c: int, d: int, e: int, f: int, g: int):
+        self._make_room()
+        self._ops.extend([kind, a, b, c, d, e, f, g])
+
+    // Draws the operations into the pixels once there are more than a canvas keeps.
+    fn _make_room(self):
+        if self._ops.len() > op_size * (self.width * self.height / 4 + spare_ops):
+            self._settle()
+
+    // The canvas's pixels with every operation drawn, leaving the canvas as it is.
+    fn _settled(self) -> list[int]:
+        done = self
+        done._settle()
+        ret done._pixels
+
+    // Draws every operation into the pixels, which become the base.
+    fn _settle(self):
+        if self._pixels.len() == 0:
+            pixels = []
+            for _ in range(self.width * self.height):
+                pixels.append(self._color)
+            self._pixels = pixels
+        if self._ops.len() == 0:
+            ret
+        ops = self._ops
+        self._ops = []
+        letters = font()
+        i = 0
+        while i < ops.len():
+            kind = ops[i]
+            x = ops[i + 1]
+            y = ops[i + 2]
+            a = ops[i + 3]
+            b = ops[i + 4]
+            c = ops[i + 5]
+            if kind == op_rect:
+                self._paint_rect(x, y, a, b, c)
+            elif kind == op_disc:
+                self._paint_disc(x, y, a, c)
+            elif kind == op_glyph:
+                self._paint_glyph(letters, x, y, b, c, a)
+            else:
+                self._paint_blit(self._sources[c], x, y)
+            i += op_size
+        self._sources = []
+
+    // The color of the pixel at `x`, `y`, which is on the canvas, with every operation drawn:
+    // the last operation that draws it gives it, or else the base.
+    fn _color_at(self, x: int, y: int) -> int:
+        i = self._ops.len() - op_size
+        while i >= 0:
+            kind = self._ops[i]
+            left = self._ops[i + 1]
+            top = self._ops[i + 2]
+            a = self._ops[i + 3]
+            b = self._ops[i + 4]
+            c = self._ops[i + 5]
+            if kind == op_rect:
+                if x >= left and y >= top and x < left + a and y < top + b:
+                    ret c
+            elif kind == op_disc:
+                dx = x - left
+                dy = y - top
+                if dy >= -a and dy <= a and dx * dx + dy * dy <= a * a + a:
+                    ret c
+            elif kind == op_glyph:
+                size = glyph_size * a
+                if x >= left and y >= top and x < left + size and y < top + size:
+                    column = (x - left) / a
+                    row = (y - top) / a
+                    bits = self._ops[i + 6]
+                    if row >= 4:
+                        bits = self._ops[i + 7]
+                        row -= 4
+                    if (bits >> (8 * row + column)) % 2 == 1:
+                        ret c
+            elif x >= left and y >= top and x < left + a and y < top + b:
+                drawn = self._sources[c]
+                ret drawn.pixels[(y - top) * drawn.width + x - left]
+            i -= op_size
+        if self._pixels.len() == 0:
+            ret self._color
+        ret self._pixels[y * self.width + x]
+
+    // Fills the rectangle `width` by `height` whose top left pixel is at `x`, `y`, in the
+    // pixels, which the canvas has.
+    fn _paint_rect(self, x: int, y: int, width: int, height: int, color: int):
+        left = x.max(0)
+        right = (x + width).min(self.width)
+        top = y.max(0)
+        bottom = (y + height).min(self.height)
+        for row in range(top, bottom):
+            start = row * self.width
+            for column in range(left, right):
+                self._pixels[start + column] = color
+
+    // Fills the circle of radius `radius`, not negative, around `x`, `y`, in the pixels: on each
+    // row `dy` from the middle, as far across as `dx * dx + dy * dy <= radius * radius + radius`
+    // reaches.
+    fn _paint_disc(self, x: int, y: int, radius: int, color: int):
+        dx = radius
+        for dy in range(radius + 1):
+            while dx * dx + dy * dy > radius * radius + radius:
+                dx -= 1
+            self._paint_rect(x - dx, y - dy, 2 * dx + 1, 1, color)
+            if dy > 0:
+                self._paint_rect(x - dx, y + dy, 2 * dx + 1, 1, color)
+
+    // Draws `drawn` with its top left pixel at `x`, `y`, in the pixels.
+    fn _paint_blit(self, drawn: picture, x: int, y: int):
+        left = x.max(0)
+        right = (x + drawn.width).min(self.width)
+        top = y.max(0)
+        bottom = (y + drawn.height).min(self.height)
+        for row in range(top, bottom):
+            start = row * self.width
+            from = (row - y) * drawn.width - x
+            for column in range(left, right):
+                self._pixels[start + column] = drawn.pixels[from + column]
+
+    // Draws glyph `index` of `letters`, the font, at `x`, `y`, in the pixels, each of its pixels
+    // `scale` pixels square.
+    fn _paint_glyph(self, letters: bytes, x: int, y: int, index: int, color: int, scale: int):
         for row in range(glyph_size):
             bits = letters[index * glyph_size + row]
             column = 0
             while bits > 0:
                 if bits % 2 == 1:
-                    self.rect(x + column * scale, y + row * scale, scale, scale, color)
+                    self._paint_rect(x + column * scale, y + row * scale, scale, scale, color)
                 bits = bits / 2
                 column += 1
 
-    // The canvas as a binary PPM image (P6), which image viewers and converters read.
-    fn ppm(self) -> bytes:
-        pixels = gui_sys.pack(self.pixels, 0, self.pixels.len(), 2)
-        ret "P6\n{self.width} {self.height}\n255\n".bytes() + pixels
+// A canvas prints as its size and its pixels, as a struct of those three fields would.
+impl display for canvas:
+    fn display(self) -> str:
+        ret "canvas(width={self.width}, height={self.height}, pixels={self._settled()})"
+
+// Two canvases are equal when they are the same size with the same pixels, however each was
+// drawn.
+impl eq for canvas:
+    fn eq(self, other: canvas) -> bool:
+        if self.width != other.width or self.height != other.height:
+            ret false
+        ret self._settled() == other._settled()
+
 ////////////////////////////////////////////////////////////////
 // windows
 ////////////////////////////////////////////////////////////////
@@ -384,11 +571,16 @@ impl window:
     // `c` stays as it was on X11, and is black on Wayland and Windows.
     fn show(self, c: canvas):
         if gui_sys.on_windows():
-            self.win[0].show(c)
+            if gui_sys.gpu():
+                // the GPU draws the operations itself, when it presents to the window
+                flat = c._flat_sources()
+                if self.win[0].present(c.width, c.height, c._color, c._pixels, c._ops, flat[0], flat[1]):
+                    ret
+            self.win[0].show(c._settled(), c.width, c.height)
         elif self.wayland:
-            self.wl[0].show(c)
+            self.wl[0].show(c._settled(), c.width, c.height)
         else:
-            self.x[0].show(c)
+            self.x[0].show(c._settled(), c.width, c.height)
 
     // Sets the title the window's frame shows.
     fn set_title(self, title: str):

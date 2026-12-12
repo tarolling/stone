@@ -65,6 +65,7 @@ pub enum Code {
     TaskGlobal,
     TaskHandle,
     TaskInput,
+    PrivateField,
 }
 
 /// What `stone explain` says about a [`Code`]: a title, a longer text, and a program that
@@ -146,6 +147,7 @@ impl Code {
         Code::TaskGlobal,
         Code::TaskHandle,
         Code::TaskInput,
+        Code::PrivateField,
     ];
 
     /// Returns the code as written, such as `E0006` for [`Code::Mismatch`].
@@ -2097,6 +2099,70 @@ t = thread.spawn(|| greet(name))
 print(t.join())
 "#,
         )],
+        target: None,
+    },
+    Explanation {
+        code: Code::PrivateField,
+        id: "E0054",
+        title: r#"a field or method that is private to its module"#,
+        text: r#"A field whose name starts with `_` is private to the module that defines its struct: only that
+file reads it, sets it, names it in a pattern, or makes a value of the struct. A method whose
+name starts with `_` is private the same way: only that file calls it. Another file uses the
+module's functions and other methods instead, which keep the struct's values right."#,
+        failing: &[
+            (
+                r#"main.stn"#,
+                r#"use counter
+
+c = counter.start()
+c._count += 1
+print(c.count())
+"#,
+            ),
+            (
+                r#"counter.stn"#,
+                r#"pub struct Counter:
+    _count: int
+
+pub fn start() -> Counter:
+    ret Counter(_count=0)
+
+impl Counter:
+    fn count(self) -> int:
+        ret self._count
+
+    fn bump(self):
+        self._count += 1
+"#,
+            ),
+        ],
+        fixed: &[
+            (
+                r#"main.stn"#,
+                r#"use counter
+
+c = counter.start()
+c.bump()
+print(c.count())
+"#,
+            ),
+            (
+                r#"counter.stn"#,
+                r#"pub struct Counter:
+    _count: int
+
+pub fn start() -> Counter:
+    ret Counter(_count=0)
+
+impl Counter:
+    fn count(self) -> int:
+        ret self._count
+
+    fn bump(self):
+        self._count += 1
+"#,
+            ),
+        ],
         target: None,
     },
 ];

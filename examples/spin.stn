@@ -294,13 +294,14 @@ impl gui.app for demo:
 fn print_picture(c: gui.canvas):
     ramp = " .:-=+*#%@"
     sum = 0
-    for i in range(c.pixels.len()):
-        sum = (sum * 31 + c.pixels[i]) % 1000000007
+    pixels = c.pixels()
+    for i in range(pixels.len()):
+        sum = (sum * 31 + pixels[i]) % 1000000007
     for row in range(c.height / 2):
         line = ""
         end = 0
         for x in range(c.width):
-            color = c.pixels[2 * row * c.width + x]
+            color = pixels[2 * row * c.width + x]
             light = (color / 65536 * 299 + color / 256 % 256 * 587 + color % 256 * 114) / 1000
             line += ramp[light * 10 / 256]
             if light >= 26:

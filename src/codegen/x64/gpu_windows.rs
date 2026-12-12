@@ -1,13 +1,14 @@
-//! The x86-64 Windows routines behind the internal `gpu_sys` module's reach into NVIDIA's CUDA
-//! driver interface, which the display driver installs as `nvcuda.dll`.
+//! The x86-64 Windows routines through which the internal `gpu_sys` module reaches the system's
+//! driver libraries: NVIDIA's CUDA driver interface, which the display driver installs as
+//! `nvcuda.dll`, and the Vulkan loader, `vulkan-1.dll`.
 //!
-//! The driver itself is written in stone, in `gpu_cuda.stn`, which Linux shares through
-//! `libcuda.so.1`; on Windows it needs only three routines from here:
+//! The drivers themselves are written in stone (`gpu_cuda.stn`, which Linux shares through
+//! `libcuda.so.1`); on Windows they need only three routines from here:
 //!
-//! - `stone.gpu_nvcuda` (`gpu_sys.nvcuda()`) loads `nvcuda.dll` from the system directory alone
-//!   (`LoadLibraryExW` with `LOAD_LIBRARY_SEARCH_SYSTEM32`, so no copy beside the program or in
-//!   the working directory is ever loaded), giving its handle or 0. Nothing imports the DLL, so a
-//!   program runs on a machine without it.
+//! - `stone.gpu_library` (`gpu_sys.library(name)`) loads the DLL `name`, in ASCII, from the
+//!   system directory alone (`LoadLibraryExW` with `LOAD_LIBRARY_SEARCH_SYSTEM32`, so no copy
+//!   beside the program or in the working directory is ever loaded), giving its handle or 0.
+//!   Nothing imports the DLL, so a program runs on a machine without it.
 //! - `stone.gpu_symbol` (`gpu_sys.symbol(library, name)`) finds a function with
 //!   `GetProcAddress`, giving its address or 0.
 //! - `stone.gpu_call` (`gpu_sys.call(function, args)`) calls a function with Microsoft's
@@ -28,28 +29,18 @@ pub const MAX_ARGS: usize = 16;
 /// `LOAD_LIBRARY_SEARCH_SYSTEM32`, which loads a DLL from the system directory alone.
 const SEARCH_SYSTEM32: i64 = 0x800;
 
+/// The longest name `gpu_sys.library` loads, in characters, which is `MAX_PATH` less its 0; a
+/// longer one gives 0 without loading.
+pub const MAX_NAME: usize = 259;
+
 /// The labels of the routines this module emits.
-pub const ROUTINES: [&str; 3] = ["stone.gpu_nvcuda", "stone.gpu_symbol", "stone.gpu_call"];
+pub const ROUTINES: [&str; 3] = ["stone.gpu_library", "stone.gpu_symbol", "stone.gpu_call"];
 
 /// Emits each routine of [`ROUTINES`] among `labels`.
 pub fn gpu_windows_runtime(r#gen: &mut dyn AssemblyGenerator, labels: &[&str]) {
     let uses = |label: &str| labels.contains(&label);
-    if uses("stone.gpu_nvcuda") {
-        r#gen.emit("\t.section\t.rodata");
-        r#gen.emit("\t.p2align\t3");
-        r#gen.emit(".Lgpu_library:");
-        for quad in wide_quads("nvcuda.dll") {
-            r#gen.emit(&format!("\t.quad\t{quad:#018x}"));
-        }
-        r#gen.emit("\t.text");
-        r#gen.emit("stone.gpu_nvcuda:");
-        enter(r#gen, &[]);
-        r#gen.emit("\tsub\trsp, 32");
-        r#gen.emit("\tlea\trcx, [rip + .Lgpu_library]");
-        r#gen.emit("\txor\tedx, edx");
-        r#gen.emit(&format!("\tmov\tr8d, {SEARCH_SYSTEM32}"));
-        r#gen.emit("\tcall\tLoadLibraryExW");
-        leave(r#gen, &[]);
+    if uses("stone.gpu_library") {
+        library(r#gen);
     }
     if uses("stone.gpu_symbol") {
         r#gen.emit("stone.gpu_symbol:");
@@ -63,6 +54,36 @@ pub fn gpu_windows_runtime(r#gen: &mut dyn AssemblyGenerator, labels: &[&str]) {
     if uses("stone.gpu_call") {
         call(r#gen);
     }
+}
+
+/// Emits `stone.gpu_library`, which takes the name in `rdi`: it widens each byte to a UTF-16 unit
+/// in a buffer above the shadow space, and loads the DLL it names from the system directory.
+fn library(r#gen: &mut dyn AssemblyGenerator) {
+    // 32 bytes of shadow space, then the name in UTF-16 with its 0, kept 16-byte aligned
+    let frame = (32 + 2 * (MAX_NAME + 1)).next_multiple_of(16);
+    r#gen.emit("\t.text");
+    r#gen.emit("stone.gpu_library:");
+    enter(r#gen, &[]);
+    r#gen.emit(&format!("\tsub\trsp, {frame}"));
+    r#gen.emit("\tlea\tr8, [rsp + 32]");
+    r#gen.emit("\txor\tecx, ecx");
+    r#gen.emit(".Lgpu_library_copy:");
+    r#gen.emit(&format!("\tcmp\trcx, {}", MAX_NAME + 1));
+    r#gen.emit("\tjae\t.Lgpu_library_long");
+    r#gen.emit("\tmovzx\teax, BYTE PTR [rdi + rcx]");
+    r#gen.emit("\tmov\tWORD PTR [r8 + rcx * 2], ax");
+    r#gen.emit("\tinc\trcx");
+    r#gen.emit("\ttest\teax, eax");
+    r#gen.emit("\tjnz\t.Lgpu_library_copy");
+    r#gen.emit("\tmov\trcx, r8");
+    r#gen.emit("\txor\tedx, edx");
+    r#gen.emit(&format!("\tmov\tr8d, {SEARCH_SYSTEM32}"));
+    r#gen.emit("\tcall\tLoadLibraryExW");
+    r#gen.emit("\tjmp\t.Lgpu_library_done");
+    r#gen.emit(".Lgpu_library_long:");
+    r#gen.emit("\txor\teax, eax");
+    r#gen.emit(".Lgpu_library_done:");
+    leave(r#gen, &[]);
 }
 
 /// Emits `stone.gpu_call`, which takes the function in `rdi` and a list of ints in `rsi`.
@@ -157,7 +178,8 @@ mod tests {
             "\tmov\tr8, QWORD PTR [rbx + 16]\n",
             "\tmov\tr9, QWORD PTR [rbx + 24]\n",
             ".Lgpu_call_go:\n\tcall\tr11\n",
-            // the library comes from the system directory alone
+            // the library comes from the system directory alone, its name widened to UTF-16
+            "\tmovzx\teax, BYTE PTR [rdi + rcx]\n\tmov\tWORD PTR [r8 + rcx * 2], ax\n",
             "\tmov\tr8d, 2048\n\tcall\tLoadLibraryExW\n",
             "\tcall\tGetProcAddress\n",
         ] {
@@ -179,6 +201,20 @@ mod tests {
         let text = &generator.output;
         assert!(text.contains("stone.gpu_symbol:"), "{text}");
         assert!(!text.contains("stone.gpu_call:"), "{text}");
-        assert!(!text.contains("nvcuda"), "{text}");
+        assert!(!text.contains("LoadLibraryExW"), "{text}");
+    }
+
+    #[test]
+    fn a_library_name_and_its_0_fit_the_buffer_above_the_shadow_space() {
+        let mut generator = X64Generator::for_target(Target::X64_WINDOWS);
+        gpu_windows_runtime(&mut generator, &["stone.gpu_library"]);
+        let text = &generator.output;
+        // a name of MAX_NAME characters and its 0 take 2 * 260 bytes above 32 of shadow space
+        assert!(text.contains("\tsub\trsp, 560\n"), "{text}");
+        assert!(
+            text.contains("\tcmp\trcx, 260\n\tjae\t.Lgpu_library_long\n"),
+            "{text}"
+        );
+        crate::codegen::asm::assemble(text, crate::codegen::Architecture::X64).unwrap();
     }
 }

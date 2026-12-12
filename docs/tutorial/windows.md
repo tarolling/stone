@@ -84,6 +84,11 @@ system's display settings make it for the monitor the window is on, and `STONE_G
 0.5 to 8) sets it instead. When the scale changes, the window keeps its size in logical pixels
 and gets a `redraw` event.
 
+A program you build draws its windows on the GPU on Windows, when the machine has one with a
+Vulkan driver, and on the processor otherwise; both draw the same pixels. Set `STONE_GUI_GPU`
+to `off` to always draw on the processor, or to `require` to make `gui.open` fail without a
+GPU.
+
 ## Apps
 
 Most programs with a window keep some state, change it at each event, and draw it. The

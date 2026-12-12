@@ -6765,6 +6765,23 @@ impl Inference {
         // each value fills in the struct's type parameters with types of its own
         let type_args = self.fresh_args(name);
         let struct_ty = Ty::Struct(name.to_string(), type_args.clone());
+        // only the struct's own file sets its private fields, so only it makes one
+        let private = self.structs[name]
+            .fields
+            .iter()
+            .any(|f| f.name.starts_with('_'));
+        if private && self.symbols[symbol].span.file != call.span.file {
+            let (module, short) = name.rsplit_once('.').unwrap_or(("", name));
+            self.error(
+                Code::PrivateField,
+                call.span,
+                format!("'{short}' has private fields, so only module '{module}' makes one"),
+            );
+            for keyword in keywords {
+                self.infer(&keyword.value);
+            }
+            return struct_ty;
+        }
         let type_params = self.structs[name].type_params.clone();
         let mut given: Vec<&str> = vec![];
         for keyword in keywords {
@@ -6894,6 +6911,7 @@ impl Inference {
         match field {
             Some((symbol, ty)) => {
                 self.add_reference(attr_span, symbol);
+                self.private_field(name, attr, attr_span);
                 ty
             }
             None => {
@@ -6907,6 +6925,30 @@ impl Inference {
                 self.fresh()
             }
         }
+    }
+
+    /// Reports the field `field` of the struct `name` at `span` if it is private, its name
+    /// starting with `_`, and `span` is in another file than the struct, returning whether it
+    /// did.
+    ///
+    /// For example, `b._area` in `main.stn` is reported for a `Box` that `shapes.stn` defines,
+    /// while `self._area` in a method of `shapes.stn` is not.
+    fn private_field(&mut self, name: &str, field: &str, span: Span) -> bool {
+        if !field.starts_with('_') {
+            return false;
+        }
+        let Some(info) = self.structs.get(name) else {
+            return false;
+        };
+        if self.symbols[info.symbol].span.file == span.file
+            || !info.fields.iter().any(|f| f.name == field)
+        {
+            return false;
+        }
+        let (module, short) = name.rsplit_once('.').unwrap_or(("", name));
+        let message = format!("the field '{field}' of '{short}' is private to module '{module}'");
+        self.error(Code::PrivateField, span, message);
+        true
     }
 
     /// Settles a field read from a global that was not known when it was found.
@@ -7343,6 +7385,16 @@ impl Inference {
             Some((symbol, true, changes)) => (symbol, changes),
         };
         self.add_reference(name_span, symbol);
+        // a method whose name starts with `_` is private to its struct's file, as a field is
+        if name.starts_with('_')
+            && let Some(info) = self.structs.get(owner)
+            && self.symbols[info.symbol].span.file != name_span.file
+        {
+            let (module, short) = owner.rsplit_once('.').unwrap_or(("", owner));
+            let message =
+                format!("the method '{name}' of '{short}' is private to module '{module}'");
+            self.error(Code::PrivateField, name_span, message);
+        }
         let (function, type_args) = self.method_function(owner, type_args, name);
         let (mut params, ret) = self.instantiate(call.span, &function, type_args);
         params.remove(0);
@@ -9300,6 +9352,17 @@ impl Inference {
         self.type_patterns.insert(pattern.span, tested.clone());
         match &tested {
             Ty::Struct(name, _) => {
+                // a pattern in another file names none of the struct's private fields
+                for field in fields {
+                    let named = match (&field.name, &field.pattern.kind) {
+                        (Some((named, span)), _) => Some((named, *span)),
+                        (None, PatternKind::Name(named)) => Some((named, field.pattern.span)),
+                        (None, _) => None,
+                    };
+                    if let Some((named, span)) = named {
+                        self.private_field(name, named, span);
+                    }
+                }
                 let names: Vec<(String, usize)> = self.structs[name]
                     .fields
                     .iter()
@@ -10258,6 +10321,7 @@ impl Inference {
                 Ty::Bytes
             }
             "gui_sys.on_windows"
+            | "gui_sys.gpu"
             | "net_sys.on_windows"
             | "net_sys.windows_roots"
             | "gui_sys.window_open"
@@ -10265,10 +10329,15 @@ impl Inference {
             | "gui_sys.window_frame"
             | "gui_sys.window_show"
             | "gui_sys.window_set_title"
-            | "gui_sys.window_close" => {
+            | "gui_sys.window_close"
+            | "gui_sys.window_handle"
+            | "gui_sys.shaders"
+            | "gui_sys.window_presenting" => {
                 let window = Ty::Handle(Handle::Window);
                 let (params, ret) = match name {
-                    "gui_sys.on_windows" | "net_sys.on_windows" => (vec![], Ty::Bool),
+                    "gui_sys.on_windows" | "gui_sys.gpu" | "net_sys.on_windows" => {
+                        (vec![], Ty::Bool)
+                    }
                     "net_sys.windows_roots" => (vec![], Ty::Bytes),
                     "gui_sys.window_open" => (
                         vec![Ty::Str, Ty::Int, Ty::Int, Ty::Int],
@@ -10278,6 +10347,9 @@ impl Inference {
                     "gui_sys.window_frame" => (vec![window], Ty::Bool),
                     "gui_sys.window_show" => (vec![window, Ty::Int, Ty::Int, Ty::Bytes], Ty::Unit),
                     "gui_sys.window_set_title" => (vec![window, Ty::Str], Ty::Unit),
+                    "gui_sys.window_handle" => (vec![window], Ty::Int),
+                    "gui_sys.shaders" => (vec![], Ty::Int),
+                    "gui_sys.window_presenting" => (vec![window, Ty::Bool], Ty::Unit),
                     _ => (vec![window], Ty::Unit),
                 };
                 if args.len() == params.len() {
@@ -10304,7 +10376,10 @@ impl Inference {
             | "gpu_sys.min_lengths"
             | "gpu_sys.simulated"
             | "gpu_sys.on_windows"
-            | "gpu_sys.nvcuda"
+            | "gpu_sys.library"
+            | "gpu_sys.gui_state"
+            | "gpu_sys.set_gui_state"
+            | "gpu_sys.store_ints"
             | "gpu_sys.symbol"
             | "gpu_sys.call"
             | "gpu_sys.peek_float"
@@ -10318,10 +10393,24 @@ impl Inference {
             | "gpu_sys.dlopen" => {
                 let ints = |n: usize| vec![Ty::Int; n];
                 let (params, ret) = match name {
-                    "gpu_sys.open_read" | "gpu_sys.dlopen" => (vec![Ty::Str], Ty::Int),
+                    "gpu_sys.open_read" | "gpu_sys.dlopen" | "gpu_sys.library" => {
+                        (vec![Ty::Str], Ty::Int)
+                    }
                     "gpu_sys.protect" => (ints(3), Ty::Int),
                     "gpu_sys.enter" => (ints(2), Ty::Int),
-                    "gpu_sys.close" | "gpu_sys.set_state" => (ints(1), Ty::Unit),
+                    "gpu_sys.close" | "gpu_sys.set_state" | "gpu_sys.set_gui_state" => {
+                        (ints(1), Ty::Unit)
+                    }
+                    "gpu_sys.store_ints" => (
+                        vec![
+                            Ty::Int,
+                            Ty::List(Box::new(Ty::Int)),
+                            Ty::Int,
+                            Ty::Int,
+                            Ty::Int,
+                        ],
+                        Ty::Unit,
+                    ),
                     "gpu_sys.mmap" => (ints(6), Ty::Int),
                     "gpu_sys.munmap" | "gpu_sys.poke32" | "gpu_sys.poke64" => (ints(2), Ty::Unit),
                     "gpu_sys.peek32" | "gpu_sys.peek64" => (ints(1), Ty::Int),

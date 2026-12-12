@@ -25,6 +25,15 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
   chunks, or to the end of the connection. `http.listen` and `http.serve` answer requests one at
   a time, and `http.parse_url`, `http.quote`, `http.unquote`, `http.encode_query`, and
   `http.parse_query` handle URLs. See the new guide, "HTTP and HTTPS".
+- A field whose name starts with `_` is private to the module that defines its struct, and so is
+  a method whose name does: another file cannot read or set the field, name it in a pattern,
+  call the method, or make a value of the struct (error `E0054`).
+- `gui.from_pixels(width, height, pixels)` makes a canvas of given pixels, and `c.pixels()`
+  returns a canvas's pixels.
+- Built programs on Windows draw their windows' canvases on the GPU through Vulkan, and present
+  each frame with a swapchain, drawing the same pixels as the processor does. `STONE_GUI_GPU`
+  chooses: unset, a hardware GPU if there is one; `off`, the processor; `require`, any Vulkan
+  device, or `gui.open` fails. A GPU that fails leaves the window drawing on the processor.
 
 ### Changed
 
@@ -55,10 +64,21 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
 - `out += byte(x)` appends one byte in place through a single runtime call, and
   `out += out[a:b]` with `0 <= a <= b <= out.len()` skips normalizing its bounds, in built
   programs. deflate-stone's decompressor got up to 2.6x faster.
+- **Breaking:** a `gui.canvas`'s pixels are private: read them with `c.pixels()` instead of
+  `c.pixels`, and make a canvas of pixels with `gui.from_pixels` instead of
+  `gui.canvas(width=, height=, pixels=)`. A canvas now keeps the shapes drawn on it and draws
+  them when its pixels are needed, so a GPU can draw them; every pixel comes out as before, and
+  printing a canvas and `==` are unchanged.
 
 ### Removed
 
 - `STONE_NVIDIA_SMI`, and the build-time GPU measurements kept in `gpu/` under stone's home.
+
+### Fixed
+
+- Building for AArch64 a program with more than 1 MiB of code no longer fails with `'.Lfail_N'
+  is too far away to reach`: a check whose error is out of a conditional branch's reach jumps
+  through a nearby branch island instead.
 
 ## [0.5.0] - 2026-12-05
 

@@ -121,6 +121,73 @@ while w.is_open():
 print(\"closed\")
 ";
 
+/// A program that opens a window titled by its argument, 200 by 100, and shows a canvas of four
+/// colors with a disc and text on it, again whenever the window is resized, until it is asked to
+/// close.
+const PIXELS: &str = "\
+use gui
+
+fn drawn() -> gui.canvas:
+    c = gui.blank(200, 100, gui.rgb(255, 0, 0))
+    c.rect(100, 0, 100, 50, gui.rgb(0, 255, 0))
+    c.rect(0, 50, 100, 50, gui.rgb(0, 0, 255))
+    c.disc(150, 75, 20, gui.rgb(255, 255, 0))
+    c.text_scaled(8, 8, \"stone\", gui.rgb(255, 255, 255), 2)
+    picture = gui.blank(20, 20, gui.rgb(0, 255, 255))
+    picture.rect(5, 5, 10, 10, gui.rgb(128, 0, 128))
+    c.blit(picture, 30, 60)
+    ret c
+
+w = gui.open(args()[0], 200, 100).unwrap()
+w.show(drawn())
+while w.is_open():
+    for e in w.wait():
+        match e:
+            case gui.event.resize(_, _):
+                w.show(drawn())
+            case _:
+                if e == gui.event.close:
+                    w.close()
+print(\"closed\")
+";
+
+/// A program that opens a window and shows frames on the GPU, which `STONE_GUI_GPU_FAIL` makes
+/// fail, printing the `failed` event that ends it under `STONE_GUI_GPU=require`.
+const FAILING: &str = "\
+use gui
+
+w = gui.open(\"stone gui failing\", 64, 64).unwrap()
+for n in range(10):
+    w.show(gui.blank(64, 64, gui.rgb(n * 20, 0, 0)))
+    for e in w.next_frame():
+        print(e)
+print(w.is_open())
+";
+
+/// Whether programs built in `dir` can draw their windows on a GPU here, which a program opening
+/// a window under `STONE_GUI_GPU=require` finds out once. GitHub's Windows machines have none.
+fn draws_on_gpu(dir: &Path) -> bool {
+    static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| {
+        let probe = "use gui\n\nmatch gui.open(\"stone gui probe\", 16, 16):\n    \
+                     case ok(w):\n        print(\"gpu\")\n        w.close()\n    \
+                     case err(reason):\n        print(reason)\n";
+        let exe = build(dir, "probe", probe);
+        let _turn = take_turn();
+        let output = Command::new(&exe)
+            .env("STONE_GUI_GPU", "require")
+            .env("WSLENV", "STONE_GUI_GPU")
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if printed != "gpu" {
+            eprintln!("skipping drawing on a GPU: {printed}");
+        }
+        printed == "gpu"
+    })
+}
+
 /// Held while a test runs a program with a window, since tests run at once and a window that
 /// opens takes activation from another, which ends Windows' loop of moving that one.
 static WINDOWS: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -150,7 +217,10 @@ fn drive(
     let mut child = program
         .current_dir(dir)
         .env("STONE_LEAK_CHECK", "1")
-        .env("WSLENV", "STONE_LEAK_CHECK:STONE_GUI_SCALE")
+        .env(
+            "WSLENV",
+            "STONE_LEAK_CHECK:STONE_GUI_SCALE:STONE_GUI_GPU:STONE_GUI_GPU_FAIL",
+        )
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -258,7 +328,9 @@ fn win32_windows_report_input_in_order_under_both_backends() {
     let id = std::process::id();
     for scale in ["", "1.5"] {
         let title = format!("stone gui test {id} {scale}");
-        check_events(host, &dir, Command::new(&exe).arg(&title), &title, scale);
+        let mut program = Command::new(&exe);
+        program.arg(&title).env("STONE_GUI_GPU", "off");
+        check_events(host, &dir, &mut program, &title, scale);
         // the interpreter runs on Windows only there
         if host == Host::Windows {
             let title = format!("stone gui run {id} {scale}");
@@ -269,7 +341,113 @@ fn win32_windows_report_input_in_order_under_both_backends() {
                 .arg(&title);
             check_events(host, &dir, &mut run, &title, scale);
         }
+        // the build again, drawing on the GPU, whose image the driver reads through the window
+        if draws_on_gpu(&dir) {
+            let title = format!("stone gui gpu {id} {scale}");
+            let mut program = Command::new(&exe);
+            program.arg(&title).env("STONE_GUI_GPU", "require");
+            check_events(host, &dir, &mut program, &title, scale);
+        }
     }
+}
+
+/// Drives [`PIXELS`] in `pixels` mode at the scale `scale` with `STONE_GUI_GPU` set to `gpu`,
+/// and returns what the driver printed.
+fn grid(host: Host, dir: &Path, exe: &Path, scale: &str, gpu: &str) -> String {
+    let title = format!("stone gui pixels {} {scale} {gpu}", std::process::id());
+    let mut program = Command::new(exe);
+    program.arg(&title).env("STONE_GUI_GPU", gpu);
+    let scale_arg = if scale.is_empty() { "0" } else { scale };
+    let driving = [
+        "-Mode", "pixels", "-Scale", scale_arg, "-Width", "200", "-Height", "100",
+    ];
+    let (driven, printed) = drive(host, dir, &mut program, (&title, scale), &driving);
+    assert_eq!(printed.replace("\r\n", "\n"), "closed\n");
+    assert!(driven.ends_with("\nok\n"), "{driven}");
+    driven
+}
+
+#[test]
+fn win32_windows_show_the_same_pixels_drawn_on_the_gpu() {
+    let Some(host) = Host::find() else {
+        eprintln!("skipping: this machine runs no Windows programs");
+        return;
+    };
+    let dir = host.work_dir().join("pixels");
+    std::fs::create_dir_all(&dir).unwrap();
+    if !draws_on_gpu(&dir) {
+        return;
+    }
+    let exe = build(&dir, "pixels", PIXELS);
+    for scale in ["", "1.5"] {
+        let drawn = grid(host, &dir, &exe, scale, "off");
+        // the base and the two rects, the disc, the picture blitted, and black right of the
+        // canvas once the window is wider
+        for sample in [
+            "5,25=ff0000",
+            "155,5=00ff00",
+            "55,95=0000ff",
+            "195,95=ff0000",
+            "185,55=ff0000",
+            "145,75=ffff00",
+            "35,65=800080",
+            "45,75=00ffff",
+            "255,55=000000",
+        ] {
+            assert!(
+                drawn.contains(&format!("{sample}\n")),
+                "{sample} in\n{drawn}"
+            );
+        }
+        assert_eq!(
+            grid(host, &dir, &exe, scale, "require"),
+            drawn,
+            "at scale {scale:?}"
+        );
+    }
+}
+
+#[test]
+fn a_window_whose_gpu_fails_goes_on_drawing_or_closes_with_failed() {
+    let Some(host) = Host::find() else {
+        eprintln!("skipping: this machine runs no Windows programs");
+        return;
+    };
+    let dir = host.work_dir().join("failing");
+    std::fs::create_dir_all(&dir).unwrap();
+    if !draws_on_gpu(&dir) {
+        return;
+    }
+    // by default the window lets go of the GPU and paints itself, even while it is moved
+    let exe = build(&dir, "frames", FRAMES);
+    let title = format!("stone gui frames failing {}", std::process::id());
+    let mut program = Command::new(&exe);
+    program.arg(&title).env("STONE_GUI_GPU_FAIL", "3");
+    let (driven, printed) = drive(host, &dir, &mut program, (&title, ""), &["-Mode", "move"]);
+    assert!(
+        driven.ends_with("\nok\n") && driven.lines().count() == 2,
+        "{driven}"
+    );
+    assert_eq!(printed.replace("\r\n", "\n"), "closed\n");
+    // under STONE_GUI_GPU=require it closes instead
+    let exe = build(&dir, "failing", FAILING);
+    let _turn = take_turn();
+    let output = Command::new(&exe)
+        .env("STONE_GUI_GPU", "require")
+        .env("STONE_GUI_GPU_FAIL", "3")
+        .env("WSLENV", "STONE_GUI_GPU:STONE_GUI_GPU_FAIL")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let printed = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+    assert!(output.status.success(), "{printed}");
+    assert!(
+        printed.contains(
+            "event.failed('the GPU failed: STONE_GUI_GPU_FAIL=3 made this present fail')\n"
+        ),
+        "{printed}"
+    );
+    assert!(printed.ends_with("false\n"), "{printed}");
 }
 
 #[test]
@@ -281,19 +459,22 @@ fn win32_windows_go_on_drawing_while_moved() {
     let dir = host.work_dir().join("frames");
     std::fs::create_dir_all(&dir).unwrap();
     let exe = build(&dir, "frames", FRAMES);
-    let title = format!("stone gui frames {}", std::process::id());
-    let (driven, printed) = drive(
-        host,
-        &dir,
-        Command::new(&exe).arg(&title),
-        (&title, ""),
-        &["-Mode", "move"],
-    );
-    assert!(
-        driven.ends_with("\nok\n") && driven.lines().count() == 2,
-        "{driven}"
-    );
-    assert_eq!(printed.replace("\r\n", "\n"), "closed\n");
+    // on the processor, and on the GPU, which presents from the program's thread
+    let mut settings = vec!["off"];
+    if draws_on_gpu(&dir) {
+        settings.push("require");
+    }
+    for gpu in settings {
+        let title = format!("stone gui frames {} {gpu}", std::process::id());
+        let mut program = Command::new(&exe);
+        program.arg(&title).env("STONE_GUI_GPU", gpu);
+        let (driven, printed) = drive(host, &dir, &mut program, (&title, ""), &["-Mode", "move"]);
+        assert!(
+            driven.ends_with("\nok\n") && driven.lines().count() == 2,
+            "{gpu}: {driven}"
+        );
+        assert_eq!(printed.replace("\r\n", "\n"), "closed\n");
+    }
     if host == Host::Windows {
         let title = format!("stone gui frames run {}", std::process::id());
         let mut run = Command::new(env!("CARGO_BIN_EXE_stone"));

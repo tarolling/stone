@@ -124,7 +124,7 @@ const STRING_ROUTINES: &[&str] = &[
 ///
 /// For example, `os.env("HOME")` lowers to a call of `stone.os_env`. The `math` module lowers
 /// to plain IR instead, so it has none.
-pub const MODULE_ROUTINES: [(&str, &str); 71] = [
+pub const MODULE_ROUTINES: [(&str, &str); 77] = [
     ("os.env", "stone.os_env"),
     ("os.has_env", "stone.os_has_env"),
     ("os.platform", "stone.os_platform"),
@@ -175,6 +175,9 @@ pub const MODULE_ROUTINES: [(&str, &str); 71] = [
     ("gui_sys.window_show", "stone.win_show"),
     ("gui_sys.window_set_title", "stone.win_set_title"),
     ("gui_sys.window_close", "stone.win_close"),
+    ("gui_sys.window_handle", "stone.win_handle"),
+    ("gui_sys.window_presenting", "stone.win_presenting"),
+    ("gui_sys.shaders", "stone.gpu_gui_shaders_address"),
     // the system calls and raw memory behind GPU kernels, which only Linux builds use
     ("gpu_sys.close", "stone.gpu_close"),
     ("gpu_sys.mmap", "stone.gpu_mmap"),
@@ -191,7 +194,10 @@ pub const MODULE_ROUTINES: [(&str, &str); 71] = [
     ("gpu_sys.peek_float", "stone.gpu_peek_float"),
     ("gpu_sys.poke_float", "stone.gpu_poke_float"),
     ("gpu_sys.min_lengths", "stone.gpu_min_lengths_address"),
-    ("gpu_sys.nvcuda", "stone.gpu_nvcuda"),
+    ("gpu_sys.library", "stone.gpu_library"),
+    ("gpu_sys.gui_state", "stone.gpu_get_gui_slot"),
+    ("gpu_sys.set_gui_state", "stone.gpu_set_gui_slot"),
+    ("gpu_sys.store_ints", "stone.gpu_store_ints"),
     ("gpu_sys.symbol", "stone.gpu_symbol"),
     ("gpu_sys.call", "stone.gpu_call"),
     ("gpu_sys.open_read", "stone.gpu_open_read"),

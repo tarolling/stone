@@ -289,6 +289,122 @@ fn a_private_function_cannot_be_used_from_another_file() {
     );
 }
 
+const BOXES: (&str, &str) = (
+    "shapes.stn",
+    "pub struct Box:\n    width: int\n    _area: int\n\npub fn square(side: int) -> Box:\n    \
+     ret Box(width=side, _area=side * side)\n\nimpl Box:\n    fn area(self) -> int:\n        \
+     ret self._area\n\n    fn grow(self):\n        self._add(1)\n\n    fn _add(self, n: int):\n        \
+     self._area += n\n",
+);
+
+#[test]
+fn a_private_method_is_called_only_in_its_structs_file() {
+    assert_error(
+        &[
+            ("main.stn", "use shapes\nb = shapes.square(3)\nb._add(2)\n"),
+            BOXES,
+        ],
+        "main.stn",
+        "the method '_add' of 'Box' is private to module 'shapes'",
+        3,
+        3,
+    );
+}
+
+#[test]
+fn a_private_field_is_used_only_in_its_structs_file() {
+    // the module's own functions and methods read and write it
+    assert_eq!(
+        output(&[
+            (
+                "main.stn",
+                "use shapes\nb = shapes.square(3)\nb.grow()\nprint(b.width, b.area())\n"
+            ),
+            BOXES,
+        ]),
+        "3 10\n"
+    );
+    let message = "the field '_area' of 'Box' is private to module 'shapes'";
+    // another file can neither read it nor write it
+    assert_error(
+        &[
+            (
+                "main.stn",
+                "use shapes\nb = shapes.square(3)\nprint(b._area)\n",
+            ),
+            BOXES,
+        ],
+        "main.stn",
+        message,
+        3,
+        9,
+    );
+    assert_error(
+        &[
+            (
+                "main.stn",
+                "use shapes\nb = shapes.square(3)\nb._area = 1\n",
+            ),
+            BOXES,
+        ],
+        "main.stn",
+        message,
+        3,
+        3,
+    );
+    // nor make a struct that has one
+    assert_error(
+        &[
+            (
+                "main.stn",
+                "use shapes\nprint(shapes.Box(width=1, _area=1))\n",
+            ),
+            BOXES,
+        ],
+        "main.stn",
+        "'Box' has private fields, so only module 'shapes' makes one",
+        2,
+        7,
+    );
+}
+
+#[test]
+fn a_private_field_is_not_bound_by_a_pattern_in_another_file() {
+    let shapes = (
+        "shapes.stn",
+        "pub trait Shape:\n    fn sides(self) -> int\n\npub struct Box:\n    width: int\n    \
+         _area: int\n\nimpl Shape for Box:\n    fn sides(self) -> int:\n        ret 4\n\npub fn \
+         square(side: int) -> Shape:\n    ret Box(width=side, _area=side * side)\n",
+    );
+    let matching = |pattern: &str| {
+        format!(
+            "use shapes\nmatch shapes.square(3):\n    case {pattern}:\n        print(1)\n    \
+             case _:\n        print(0)\n"
+        )
+    };
+    // a pattern may name the fields another file may read
+    for pattern in ["shapes.Box()", "shapes.Box(width)", "shapes.Box(width=_)"] {
+        assert_eq!(
+            output(&[("main.stn", &matching(pattern)), shapes]),
+            "1\n",
+            "{pattern}"
+        );
+    }
+    for pattern in [
+        "shapes.Box(_area)",
+        "shapes.Box(_area=a)",
+        "shapes.Box(_area=_)",
+    ] {
+        assert_error(
+            &[("main.stn", &matching(pattern)), shapes],
+            "main.stn",
+            "the field '_area' of 'Box' is private to module 'shapes'",
+            3,
+            21,
+        );
+    }
+}
+
 #[test]
 fn a_module_is_not_a_value() {
     assert_error(

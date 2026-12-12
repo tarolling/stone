@@ -1596,3 +1596,69 @@ name = input("name? ").unwrap_or("")
 t = thread.spawn(|| greet(name))
 print(t.join())
 ```
+
+(e0054)=
+## E0054: a field or method that is private to its module
+
+A field whose name starts with `_` is private to the module that defines its struct: only that
+file reads it, sets it, names it in a pattern, or makes a value of the struct. A method whose
+name starts with `_` is private the same way: only that file calls it. Another file uses the
+module's functions and other methods instead, which keep the struct's values right.
+
+This program fails with E0054:
+
+`main.stn`:
+
+```stone
+use counter
+
+c = counter.start()
+c._count += 1
+print(c.count())
+```
+
+`counter.stn`:
+
+```stone
+pub struct Counter:
+    _count: int
+
+pub fn start() -> Counter:
+    ret Counter(_count=0)
+
+impl Counter:
+    fn count(self) -> int:
+        ret self._count
+
+    fn bump(self):
+        self._count += 1
+```
+
+This one is fixed:
+
+`main.stn`:
+
+```stone
+use counter
+
+c = counter.start()
+c.bump()
+print(c.count())
+```
+
+`counter.stn`:
+
+```stone
+pub struct Counter:
+    _count: int
+
+pub fn start() -> Counter:
+    ret Counter(_count=0)
+
+impl Counter:
+    fn count(self) -> int:
+        ret self._count
+
+    fn bump(self):
+        self._count += 1
+```

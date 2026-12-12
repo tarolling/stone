@@ -2132,11 +2132,14 @@ sends the display the same requests under `stone run` and in a built program, an
 can show its code. A file named `gui.stn` next to the entry file cannot be imported. The
 {doc}`tutorial <../tutorial/windows>` shows each part at work.
 
-A color is an int, `0xRRGGBB`, as [`gui.rgb`](#guirgb) makes it. A canvas is a struct of its
-`width`, its `height`, and its `pixels`, a list of colors in rows from the top left, so the
-pixel at `x`, `y` is `pixels[y * width + x]`. It is a value like a list: a copy of a canvas is
-a canvas of its own. Drawing outside a canvas draws nothing there, so a shape may hang over an
-edge.
+A color is an int, `0xRRGGBB`, as [`gui.rgb`](#guirgb) makes it. A canvas has a `width` and a
+`height`, and its pixels, which `c.pixels()` gives as a list of colors in rows from the top
+left, so the pixel at `x`, `y` is `c.pixels()[y * width + x]`. It is a value like a list: a copy
+of a canvas is a canvas of its own. Drawing outside a canvas draws nothing there, so a shape may
+hang over an edge. A canvas keeps the shapes drawn on it and draws them when its pixels are
+needed, by the GPU when a window shows it and one is there (see [Windows](#windows)), so its
+pixels are private: `gui.from_pixels` makes a canvas of given pixels, and `c.pixels()` and
+`c.get` read them. Printing a canvas, or comparing two with `==`, uses its size and its pixels.
 
 ```stone
 use fs
@@ -2167,6 +2170,16 @@ gui.blank(width: int, height: int, color: int) -> canvas
 Returns a canvas `width` pixels wide and `height` high with every pixel `color`. A negative size
 is taken as 0.
 
+### `gui.from_pixels`
+
+```text
+gui.from_pixels(width: int, height: int, pixels: list[int]) -> result[canvas, str]
+```
+
+Returns a canvas `width` pixels wide and `height` high whose colors, in rows from the top left,
+are `pixels`, or an error if a size is negative or `pixels` does not hold `width * height`
+colors, as in `err("a canvas 2 by 2 has 4 pixels, not 3")`.
+
 ### `gui.text_width`
 
 ```text
@@ -2178,10 +2191,13 @@ character.
 
 ### Canvas methods
 
-Every method but `get` and `ppm` changes the canvas it is called on, as `append` changes a list.
+Every method but `pixels`, `get`, and `ppm` changes the canvas it is called on, as `append`
+changes a list.
 
+- `c.pixels() -> list[int]` returns the colors of the canvas's pixels in rows from the top left.
 - `c.get(x: int, y: int) -> option[int]` returns the color of the pixel at `x`, `y`, or `none`
-  if it is not on the canvas.
+  if it is not on the canvas. It looks through the shapes drawn since the canvas last had its
+  pixels made, so for many pixels `c.pixels()` is faster.
 - `c.set(x: int, y: int, color: int)` makes the pixel at `x`, `y` `color`.
 - `c.fill(color: int)` makes every pixel `color`.
 - `c.rect(x: int, y: int, width: int, height: int, color: int)` fills the rectangle `width` by
@@ -2216,6 +2232,16 @@ the scale of the monitor it is on, and `next_frame` waits for the desktop compos
 frame. A built program imports `user32.dll`, `gdi32.dll`, and `dwmapi.dll` only if it opens a
 window, and `stone build --windows-gui` makes it a program with windows rather than a console
 program, so opening it from Explorer opens no console.
+
+A built program on Windows draws its windows' canvases on the GPU, through Vulkan, when the
+machine has a GPU with a Vulkan driver, and puts each frame on the screen with a swapchain; the
+pixels are the same as when it draws them itself. `STONE_GUI_GPU` chooses: unset, a hardware GPU
+if there is one, else the program draws on the processor; `off`, always the processor;
+`require`, any Vulkan device, a software one included, and `gui.open` gives
+`err("cannot draw on a GPU: ...")` if there is none, while a GPU that fails later closes the
+window with `event.failed`. Without `require`, a GPU that fails makes the window go on drawing
+on the processor. `stone run`, programs built with `--no-gpu`, and programs that start tasks
+always draw on the processor.
 
 On Wayland, a compositor that draws windows' frames itself (`zxdg_decoration_manager_v1`, as KDE,
 Sway, and Hyprland have) draws the window's; for one that does not, as GNOME's and WSLg's do not,

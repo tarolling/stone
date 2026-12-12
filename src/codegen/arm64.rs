@@ -19,6 +19,7 @@ mod emit;
 pub mod floats;
 pub mod fs;
 pub mod gpu;
+mod islands;
 pub mod net;
 pub mod process;
 pub mod sort;
@@ -74,10 +75,12 @@ impl AssemblyGenerator for Arm64Generator {
         self.scan(module)?;
         crate::timing::time("emit", || {
             self.generate(module)?;
-            if self.ctx.threaded {
-                return super::thread_block::rewrite(&self.output, Architecture::Arm64);
-            }
-            Ok(self.output.clone())
+            let text = if self.ctx.threaded {
+                super::thread_block::rewrite(&self.output, Architecture::Arm64)?
+            } else {
+                self.output.clone()
+            };
+            Ok(islands::islands(text, |name| self.ctx.new_label(name)))
         })
     }
 

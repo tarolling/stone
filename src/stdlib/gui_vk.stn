@@ -11,6 +11,11 @@
 // `0xRRGGBB` colors. Anything unexpected makes it give up for good, and the canvas is drawn on
 // the processor instead.
 //
+// On Windows it also presents to windows: `attach` makes a surface of a window, and `present`
+// draws a canvas as above, scales it to the part of the window it covers, and copies that into
+// an image of the window's swapchain, black around it, which goes on the screen at the next
+// vblank. The swapchain is made again whenever the window changes size.
+//
 // `STONE_GUI_GPU` says which GPUs it may use: unset, a hardware GPU, the most capable first;
 // `off`, none; `require`, any device, a software one (Mesa's lavapipe) included.
 // `STONE_GUI_GPU_DEVICE=n` picks the `n`th device Vulkan lists, for tests.
@@ -85,6 +90,27 @@ const vk_cmd_copy_image_to_buffer = 47
 const vk_cmd_pipeline_barrier = 48
 const vk_cmd_dispatch = 49
 const vk_queue_submit = 50
+const vk_cmd_copy_buffer_to_image = 51
+const vk_cmd_clear_color_image = 52
+const vk_create_semaphore = 53
+const vk_destroy_semaphore = 54
+const vk_queue_wait_idle = 55
+const vk_enumerate_device_extensions = 56
+
+// The slots of the functions that present to windows, from `surface_slots`, which are 0 unless
+// the instance can present.
+const surface_slots = 64
+const vk_win32_presentation_support = 64
+const vk_create_win32_surface = 65
+const vk_destroy_surface = 66
+const vk_surface_support = 67
+const vk_surface_capabilities = 68
+const vk_surface_formats = 69
+const vk_create_swapchain = 70
+const vk_destroy_swapchain = 71
+const vk_get_swapchain_images = 72
+const vk_acquire_next_image = 73
+const vk_queue_present = 74
 
 // The fields of the state block.
 const at_instance = 0x400
@@ -133,6 +159,32 @@ const at_main = 0x5F8
 const at_name = 0x600
 // the memory properties, 520 bytes
 const at_memory = 0x700
+// 1 if the instance has the extensions that present to Win32 windows, and 1 if the device and
+// its queue present too
+const at_surfaces = 0x980
+const at_can_present = 0x988
+// how many times `present` was called, and the call `STONE_GUI_GPU_FAIL` makes fail, or 0
+const at_presents = 0x990
+const at_fail_at = 0x998
+// 1 once the GPU was given up, after which the block stays only so windows can let go of it
+const at_gave_up = 0x9A0
+
+// The block of a window `attach` gives: its window, surface, swapchain, the swapchain's format,
+// width, height, and number of images, whether it must be made again, the semaphore an image
+// being acquired signals, then the images and the semaphore each signals once drawn.
+const target_size = 0x1000
+const in_window = 0
+const in_surface = 8
+const in_swapchain = 16
+const in_format = 24
+const in_width = 32
+const in_height = 40
+const in_count = 48
+const in_stale = 56
+const in_acquired = 64
+const in_images = 72
+const in_done = 136
+const max_images = 8
 
 // The table of shaders, as `codegen::gui::shaders` lays it out.
 const table_version = 1
@@ -196,6 +248,19 @@ const bind_compute = 1
 const whole_size = -1
 const subpass_external = 0xFFFFFFFF
 const one_float = 0x3F800000
+const format_b8g8r8a8_unorm = 44
+const format_b8g8r8a8_srgb = 50
+const color_space_srgb = 0
+const present_fifo = 2
+const composite_opaque = 1
+const layout_undefined = 0
+const layout_transfer_dst = 7
+const layout_present = 1000001002
+const pipeline_stage_bottom = 0x2000
+const queue_family_ignored = 0xFFFFFFFF
+const incomplete = 5
+const suboptimal = 1000001003
+const out_of_date = -1000001004
 
 ////////////////////////////////////////////////////////////////
 // helpers
@@ -203,7 +268,18 @@ const one_float = 0x3F800000
 
 // The names of the Vulkan functions this module calls, in the order of their slots.
 fn functions() -> list[str]:
-    ret ["vkCreateInstance", "vkEnumeratePhysicalDevices", "vkGetPhysicalDeviceProperties", "vkGetPhysicalDeviceQueueFamilyProperties", "vkGetPhysicalDeviceMemoryProperties", "vkCreateDevice", "vkGetDeviceQueue", "vkCreateCommandPool", "vkAllocateCommandBuffers", "vkCreateFence", "vkResetFences", "vkWaitForFences", "vkCreateBuffer", "vkDestroyBuffer", "vkGetBufferMemoryRequirements", "vkAllocateMemory", "vkFreeMemory", "vkBindBufferMemory", "vkMapMemory", "vkCreateImage", "vkDestroyImage", "vkGetImageMemoryRequirements", "vkBindImageMemory", "vkCreateImageView", "vkDestroyImageView", "vkCreateRenderPass", "vkCreateFramebuffer", "vkDestroyFramebuffer", "vkCreateShaderModule", "vkCreateDescriptorSetLayout", "vkCreatePipelineLayout", "vkCreateGraphicsPipelines", "vkCreateComputePipelines", "vkCreateDescriptorPool", "vkAllocateDescriptorSets", "vkUpdateDescriptorSets", "vkBeginCommandBuffer", "vkEndCommandBuffer", "vkCmdBeginRenderPass", "vkCmdEndRenderPass", "vkCmdBindPipeline", "vkCmdBindDescriptorSets", "vkCmdBindVertexBuffers", "vkCmdPushConstants", "vkCmdSetViewport", "vkCmdSetScissor", "vkCmdDraw", "vkCmdCopyImageToBuffer", "vkCmdPipelineBarrier", "vkCmdDispatch", "vkQueueSubmit"]
+    ret ["vkCreateInstance", "vkEnumeratePhysicalDevices", "vkGetPhysicalDeviceProperties", "vkGetPhysicalDeviceQueueFamilyProperties", "vkGetPhysicalDeviceMemoryProperties", "vkCreateDevice", "vkGetDeviceQueue", "vkCreateCommandPool", "vkAllocateCommandBuffers", "vkCreateFence", "vkResetFences", "vkWaitForFences", "vkCreateBuffer", "vkDestroyBuffer", "vkGetBufferMemoryRequirements", "vkAllocateMemory", "vkFreeMemory", "vkBindBufferMemory", "vkMapMemory", "vkCreateImage", "vkDestroyImage", "vkGetImageMemoryRequirements", "vkBindImageMemory", "vkCreateImageView", "vkDestroyImageView", "vkCreateRenderPass", "vkCreateFramebuffer", "vkDestroyFramebuffer", "vkCreateShaderModule", "vkCreateDescriptorSetLayout", "vkCreatePipelineLayout", "vkCreateGraphicsPipelines", "vkCreateComputePipelines", "vkCreateDescriptorPool", "vkAllocateDescriptorSets", "vkUpdateDescriptorSets", "vkBeginCommandBuffer", "vkEndCommandBuffer", "vkCmdBeginRenderPass", "vkCmdEndRenderPass", "vkCmdBindPipeline", "vkCmdBindDescriptorSets", "vkCmdBindVertexBuffers", "vkCmdPushConstants", "vkCmdSetViewport", "vkCmdSetScissor", "vkCmdDraw", "vkCmdCopyImageToBuffer", "vkCmdPipelineBarrier", "vkCmdDispatch", "vkQueueSubmit", "vkCmdCopyBufferToImage", "vkCmdClearColorImage", "vkCreateSemaphore", "vkDestroySemaphore", "vkQueueWaitIdle", "vkEnumerateDeviceExtensionProperties"]
+
+// The names of the functions that present to windows, in the order of their slots from
+// `surface_slots`.
+fn surface_functions() -> list[str]:
+    ret ["vkGetPhysicalDeviceWin32PresentationSupportKHR", "vkCreateWin32SurfaceKHR", "vkDestroySurfaceKHR", "vkGetPhysicalDeviceSurfaceSupportKHR", "vkGetPhysicalDeviceSurfaceCapabilitiesKHR", "vkGetPhysicalDeviceSurfaceFormatsKHR", "vkCreateSwapchainKHR", "vkDestroySwapchainKHR", "vkGetSwapchainImagesKHR", "vkAcquireNextImageKHR", "vkQueuePresentKHR"]
+
+// The name of the Vulkan function of slot `slot`.
+fn name_of(slot: int) -> str:
+    if slot >= surface_slots:
+        ret surface_functions()[slot - surface_slots]
+    ret functions()[slot]
 
 // Returns the field at offset `at` of the state block `s`.
 fn field(s: int, at: int) -> int:
@@ -277,10 +353,17 @@ pub fn isqrt(n: int) -> int:
 // Calls the Vulkan function of slot `slot` of the state block `s` with `args`, giving an error
 // that names it unless its `VkResult` is a success, which it gives.
 fn vk(s: int, slot: int, args: list[int]) -> result[int, str]:
-    code = gpu_sys.call(field(s, 8 * slot), args) & 0xFFFFFFFF
-    if code >= 0x80000000:
-        ret err("{functions()[slot]} failed with VkResult {code - 0x100000000}")
+    code = signed(gpu_sys.call(field(s, 8 * slot), args))
+    if code < 0:
+        ret err("{name_of(slot)} failed with VkResult {code}")
     ret ok(code)
+
+// The `VkResult` in the low 32 bits of `code`, from the 64 bits a call gives.
+fn signed(code: int) -> int:
+    low = code & 0xFFFFFFFF
+    if low >= 0x80000000:
+        ret low - 0x100000000
+    ret low
 
 // Calls the Vulkan function of slot `slot`, which gives nothing, with `args`.
 fn call(s: int, slot: int, args: list[int]):
@@ -331,6 +414,17 @@ fn make_instance(s: int) -> result[int, str]:
     info = s + scratch + 0x100
     zero(info, 64)
     put32(info, 1)
+    if gpu_sys.on_windows():
+        if offers_surfaces(s, get):
+            texts = s + scratch + 0x200
+            put_text(texts, "VK_KHR_surface")
+            put_text(texts + 0x20, "VK_KHR_win32_surface")
+            pointers = s + scratch + 0x280
+            put64(pointers, texts)
+            put64(pointers + 8, texts + 0x20)
+            put32(info + 48, 2)
+            put64(info + 56, pointers)
+            keep(s, at_surfaces, 1)
     keep(s, at_instance, make(s, vk_create_instance, [info])?)
     instance = field(s, at_instance)
     names = functions()
@@ -340,7 +434,51 @@ fn make_instance(s: int) -> result[int, str]:
         if f == 0:
             ret err("Vulkan has no {names[slot]}")
         keep(s, 8 * slot, f)
+    if field(s, at_surfaces) == 1:
+        surfaces = surface_functions()
+        for i in range(surfaces.len()):
+            put_text(name, surfaces[i])
+            f = gpu_sys.call(get, [instance, name])
+            keep(s, 8 * (surface_slots + i), f)
+            if f == 0:
+                keep(s, at_surfaces, 0)
     ret ok(0)
+
+// Whether the Vulkan loader offers the extensions that present to Win32 windows, which `get`,
+// its `vkGetInstanceProcAddr`, finds the list of.
+fn offers_surfaces(s: int, get: int) -> bool:
+    name = s + scratch + 0x300
+    put_text(name, "vkEnumerateInstanceExtensionProperties")
+    enumerate = gpu_sys.call(get, [0, name])
+    if enumerate == 0:
+        ret false
+    ret listed(s, enumerate, [0], ["VK_KHR_surface", "VK_KHR_win32_surface"])
+
+// Whether `enumerate`, a function that lists extensions after the arguments `leading`, lists
+// every one of `wanted`.
+fn listed(s: int, enumerate: int, leading: list[int], wanted: list[str]) -> bool:
+    // VkExtensionProperties, 260 bytes each: extensionName 0 (256 bytes), specVersion 256
+    count_at = s + scratch + 0x380
+    found_at = s + scratch + 0x2000
+    put32(count_at, 0)
+    args = leading
+    args.extend([count_at, 0])
+    if signed(gpu_sys.call(enumerate, args)) < 0:
+        ret false
+    put32(count_at, gpu_sys.peek32(count_at).min(200))
+    args = leading
+    args.extend([count_at, found_at])
+    if signed(gpu_sys.call(enumerate, args)) < 0:
+        ret false
+    count = gpu_sys.peek32(count_at)
+    for name in wanted:
+        has = false
+        for i in range(count):
+            if not has and text_at(found_at + 260 * i, 256) == name:
+                has = true
+        if not has:
+            ret false
+    ret true
 
 // Returns how much `STONE_GUI_GPU` lets a device of `kind` (a `VkPhysicalDeviceType`) be
 // picked, the most first, or 0 if it may not be.
@@ -378,8 +516,12 @@ fn pick_device(s: int) -> result[int, str]:
     best = 0
     forced = int(os.env("STONE_GUI_GPU_DEVICE").unwrap_or("-1")).unwrap_or(-1)
     for i in range(count):
-        call(s, vk_get_physical_device_properties, [gpu_sys.peek64(devices + 8 * i), properties])
+        device = gpu_sys.peek64(devices + 8 * i)
+        call(s, vk_get_physical_device_properties, [device, properties])
         score = rank(gpu_sys.peek32(properties + 16), require)
+        // where windows are presented to, a device that presents comes before any that cannot
+        if score > 0 and presents(s, device):
+            score += 10
         if i == forced:
             score = 100
         if score > best:
@@ -395,18 +537,10 @@ fn pick_device(s: int) -> result[int, str]:
     keep(s, at_max_image, gpu_sys.peek32(properties + 300))
     keep(s, at_max_storage, gpu_sys.peek32(properties + 324))
     gpu_sys.copy(s + at_name, properties + 20, 256)
-    // VkQueueFamilyProperties, 24 bytes each: queueFlags 0, queueCount 4, ...
-    families = s + scratch + 0x200
-    put32(count_at, 0)
-    call(s, vk_get_queue_family_properties, [physical, count_at, 0])
-    put32(count_at, gpu_sys.peek32(count_at).min(64))
-    call(s, vk_get_queue_family_properties, [physical, count_at, families])
-    family = -1
-    for i in range(gpu_sys.peek32(count_at)):
-        flags = gpu_sys.peek32(families + 24 * i)
-        both = queue_graphics | queue_compute
-        if family < 0 and flags & both == both:
-            family = i
+    can_present = presents(s, physical)
+    if can_present:
+        keep(s, at_can_present, 1)
+    family = family_of(s, physical, can_present)
     if family < 0:
         ret err("the GPU has no queue that both draws and computes")
     keep(s, at_family, family)
@@ -414,6 +548,34 @@ fn pick_device(s: int) -> result[int, str]:
     // heapIndex, 8 bytes each), ...
     call(s, vk_get_memory_properties, [physical, s + at_memory])
     ret ok(0)
+
+// Returns the first queue family of `physical` that draws and computes, and also presents to
+// windows if `presenting`, or -1.
+fn family_of(s: int, physical: int, presenting: bool) -> int:
+    // VkQueueFamilyProperties, 24 bytes each: queueFlags 0, queueCount 4, ...
+    count_at = s + at_out
+    families = s + scratch + 0x1000
+    put32(count_at, 0)
+    call(s, vk_get_queue_family_properties, [physical, count_at, 0])
+    put32(count_at, gpu_sys.peek32(count_at).min(64))
+    call(s, vk_get_queue_family_properties, [physical, count_at, families])
+    both = queue_graphics | queue_compute
+    for i in range(gpu_sys.peek32(count_at)):
+        if gpu_sys.peek32(families + 24 * i) & both == both:
+            if not presenting:
+                ret i
+            support = field(s, 8 * vk_win32_presentation_support)
+            if gpu_sys.call(support, [physical, i]) & 0xFFFFFFFF != 0:
+                ret i
+    ret -1
+
+// Whether the instance presents to windows and `physical` can too: it has the swapchain
+// extension and a queue family that draws, computes, and presents.
+fn presents(s: int, physical: int) -> bool:
+    if field(s, at_surfaces) != 1 or family_of(s, physical, true) < 0:
+        ret false
+    enumerate = field(s, 8 * vk_enumerate_device_extensions)
+    ret listed(s, enumerate, [physical, 0], ["VK_KHR_swapchain"])
 
 // Makes the device, its queue, a command pool and buffer, and a fence.
 fn make_device(s: int) -> result[int, str]:
@@ -435,6 +597,13 @@ fn make_device(s: int) -> result[int, str]:
     put32(info, 3)
     put32(info + 20, 1)
     put64(info + 24, queue_info)
+    if field(s, at_can_present) == 1:
+        text = s + scratch + 0x200
+        put_text(text, "VK_KHR_swapchain")
+        pointer = s + scratch + 0x240
+        put64(pointer, text)
+        put32(info + 48, 1)
+        put64(info + 56, pointer)
     keep(s, at_device, make(s, vk_create_device, [field(s, at_physical), info])?)
     device = field(s, at_device)
     call(s, vk_get_device_queue, [device, field(s, at_family), 0, s + at_out])
@@ -735,6 +904,7 @@ fn start_all(s: int) -> result[int, str]:
     if setting() == "off":
         ret err("STONE_GUI_GPU=off")
     put_text(s + at_main, "main")
+    keep(s, at_fail_at, int(os.env("STONE_GUI_GPU_FAIL").unwrap_or("0")).unwrap_or(0))
     make_instance(s)?
     pick_device(s)?
     make_device(s)?
@@ -754,6 +924,8 @@ fn start_all(s: int) -> result[int, str]:
 pub fn start() -> result[int, str]:
     state = gpu_sys.gui_state()
     if state > 0:
+        if field(state, at_gave_up) != 0:
+            ret err("the GPU was given up")
         ret ok(state)
     if state < 0:
         ret err("the GPU was given up")
@@ -769,9 +941,14 @@ pub fn start() -> result[int, str]:
             gpu_sys.set_gui_state(-1)
             ret err(message)
 
-// Gives the GPU up for good, so every canvas is drawn on the processor.
+// Gives the GPU up for good, so every canvas is drawn on the processor. The state block stays,
+// so windows can still let go of what they made with it.
 pub fn give_up():
-    gpu_sys.set_gui_state(-1)
+    s = gpu_sys.gui_state()
+    if s > 0:
+        keep(s, at_gave_up, 1)
+    else:
+        gpu_sys.set_gui_state(-1)
 
 // Returns the name of the GPU drawing, or "" before one started.
 pub fn device_name() -> str:
@@ -1014,9 +1191,10 @@ pub fn instances(w: int, h: int, ops: list[int], starts: list[int]) -> list[int]
 // drawing
 ////////////////////////////////////////////////////////////////
 
-// Records the commands that draw `count` instances over `color` into the image `w` by `h`,
-// copy it to the canvas buffer, and scale that to the output buffer, `ow` by `oh`.
-fn record(s: int, w: int, h: int, color: int, count: int, ow: int, oh: int) -> result[int, str]:
+// Begins recording the commands that draw `count` instances over `color` into the image `w` by
+// `h`, copy it to the canvas buffer, and scale that to the output buffer, `ow` by `oh`, which
+// `record_readback` or `record_present` end.
+fn record_canvas(s: int, w: int, h: int, color: int, count: int, ow: int, oh: int) -> result[int, str]:
     command = field(s, at_command)
     // VkCommandBufferBeginInfo: sType 0, pNext 8, flags 16 (one time submit),
     // pInheritanceInfo 24
@@ -1100,24 +1278,47 @@ fn record(s: int, w: int, h: int, color: int, count: int, ow: int, oh: int) -> r
     groups_x = (ow + local_size - 1) / local_size
     groups_y = (oh + local_size - 1) / local_size
     call(s, vk_cmd_dispatch, [command, groups_x, groups_y, 1])
+    ret ok(0)
+
+// Ends the commands `record_canvas` began with the output buffer made visible to the processor.
+fn record_readback(s: int) -> result[int, str]:
+    command = field(s, at_command)
+    // VkMemoryBarrier: sType 0, pNext 8, srcAccessMask 16, dstAccessMask 20
+    barrier = s + scratch + 0x240
+    zero(barrier, 24)
+    put32(barrier, 46)
     put32(barrier + 16, access_shader_write)
     put32(barrier + 20, access_host_read)
     call(s, vk_cmd_pipeline_barrier, [command, pipeline_stage_compute, pipeline_stage_host, 0, 1, barrier, 0, 0, 0, 0])
     vk(s, vk_end_command_buffer, [command])?
     ret ok(0)
 
-// Submits the recorded commands and waits until the GPU ran them.
-fn submit(s: int) -> result[int, str]:
+// Submits the recorded commands and waits until the GPU ran them. They wait for the semaphore
+// `wait` before copying anything, and signal `signal` once run, unless either is 0.
+fn submit(s: int, wait: int, signal: int) -> result[int, str]:
     commands = s + scratch + 0x300
     put64(commands, field(s, at_command))
+    waits = s + scratch + 0x310
+    put64(waits, wait)
+    stages = s + scratch + 0x318
+    put32(stages, pipeline_stage_transfer)
+    signals = s + scratch + 0x320
+    put64(signals, signal)
     // VkSubmitInfo: sType 0, pNext 8, waitSemaphoreCount 16, pWaitSemaphores 24,
     // pWaitDstStageMask 32, commandBufferCount 40, pCommandBuffers 48, signalSemaphoreCount 56,
     // pSignalSemaphores 64
     info = s + scratch + 0x340
     zero(info, 72)
     put32(info, 4)
+    if wait != 0:
+        put32(info + 16, 1)
+        put64(info + 24, waits)
+        put64(info + 32, stages)
     put32(info + 40, 1)
     put64(info + 48, commands)
+    if signal != 0:
+        put32(info + 56, 1)
+        put64(info + 64, signals)
     fence = s + scratch + 0x3C0
     put64(fence, field(s, at_fence))
     device = field(s, at_device)
@@ -1126,8 +1327,9 @@ fn submit(s: int) -> result[int, str]:
     vk(s, vk_reset_fences, [device, 1, fence])?
     ret ok(0)
 
-// Draws as `render` does, in the state block `s`.
-fn draw(s: int, w: int, h: int, color: int, pixels: list[int], ops: list[int], sources: list[int], starts: list[int], ow: int, oh: int) -> result[list[int], str]:
+// Uploads what draws the canvas `w` by `h` of `render` and makes the buffers and the image big
+// enough for it and an output `ow` by `oh`, giving how many instances draw it.
+fn upload(s: int, w: int, h: int, pixels: list[int], ops: list[int], sources: list[int], starts: list[int], ow: int, oh: int) -> result[int, str]:
     // the base's pixels go first in the sources buffer, drawn by a blit of the whole canvas
     shift = pixels.len()
     shifted = starts
@@ -1141,19 +1343,34 @@ fn draw(s: int, w: int, h: int, color: int, pixels: list[int], ops: list[int], s
     ensure_buffer(s, instance_buffer, (instance_bytes * count).max(instance_bytes), usage_vertex)?
     ensure_buffer(s, source_buffer, (4 * (shift + sources.len())).max(4), usage_storage)?
     ensure_buffer(s, canvas_buffer, 4 * w * h, usage_storage | usage_transfer_dst)?
-    ensure_buffer(s, out_buffer, 4 * ow * oh, usage_storage)?
+    ensure_buffer(s, out_buffer, 4 * ow * oh, usage_storage | usage_transfer_src)?
     ensure_image(s, w, h)?
     point_sets(s)
     gpu_sys.store_ints(mapped(s, instance_buffer), drawn, 0, drawn.len(), 4)
     gpu_sys.store_ints(mapped(s, source_buffer), pixels, 0, shift, 4)
     gpu_sys.store_ints(mapped(s, source_buffer) + 4 * shift, sources, 0, sources.len(), 4)
-    record(s, w, h, color, count, ow, oh)?
-    submit(s)?
+    ret ok(count)
+
+// Draws as `render` does, in the state block `s`.
+fn draw(s: int, w: int, h: int, color: int, pixels: list[int], ops: list[int], sources: list[int], starts: list[int], ow: int, oh: int) -> result[list[int], str]:
+    count = upload(s, w, h, pixels, ops, sources, starts, ow, oh)?
+    record_canvas(s, w, h, color, count, ow, oh)?
+    record_readback(s)?
+    submit(s, 0, 0)?
     out = mapped(s, out_buffer)
     colors = []
     for i in range(ow * oh):
         colors.append(gpu_sys.peek32(out + 4 * i))
     ret ok(colors)
+
+// Whether the GPU can draw a canvas `w` by `h` whose base and pictures have `colors` colors, and
+// scale it to `ow` by `oh`.
+fn fits(s: int, w: int, h: int, ow: int, oh: int, colors: int) -> bool:
+    biggest = max_size.min(field(s, at_max_image))
+    if w < 1 or h < 1 or ow < 1 or oh < 1 or w > biggest or h > biggest or ow > max_size or oh > max_size:
+        ret false
+    storage = field(s, at_max_storage)
+    ret 4 * w * h <= storage and 4 * ow * oh <= storage and 4 * colors <= storage
 
 // Draws on the GPU the canvas `w` by `h` whose base is `pixels`, or `color` everywhere when
 // `pixels` is empty, with `ops` drawn over it as `gui.stn` records them, their blits reading
@@ -1164,15 +1381,330 @@ fn draw(s: int, w: int, h: int, color: int, pixels: list[int], ops: list[int], s
 // it up for good.
 pub fn render(w: int, h: int, color: int, pixels: list[int], ops: list[int], sources: list[int], starts: list[int], ow: int, oh: int) -> result[list[int], str]:
     s = start()?
-    biggest = max_size.min(field(s, at_max_image))
-    if w < 1 or h < 1 or ow < 1 or oh < 1 or w > biggest or h > biggest or ow > max_size or oh > max_size:
-        ret err("the GPU draws canvases from 1 by 1 to {biggest} by {biggest} pixels")
-    storage = field(s, at_max_storage)
-    if 4 * w * h > storage or 4 * ow * oh > storage or 4 * (pixels.len() + sources.len()) > storage:
-        ret err("the canvas is larger than a GPU buffer")
+    if not fits(s, w, h, ow, oh, pixels.len() + sources.len()):
+        biggest = max_size.min(field(s, at_max_image))
+        ret err("the GPU draws canvases from 1 by 1 to {biggest} by {biggest} pixels that fit its buffers")
     match draw(s, w, h, color, pixels, ops, sources, starts, ow, oh):
         case ok(colors):
             ret ok(colors)
         case err(message):
             give_up()
             ret err(message)
+
+////////////////////////////////////////////////////////////////
+// presenting to windows
+////////////////////////////////////////////////////////////////
+
+// Starts presenting to the Win32 window `window` and gives the block of what that needs, which
+// `present` and `detach` take, or an error if the GPU cannot present to it.
+pub fn attach(window: int) -> result[int, str]:
+    s = start()?
+    if field(s, at_can_present) != 1:
+        ret err("the GPU cannot present to windows")
+    t = gpu_sys.mmap(0, target_size, 3, 0x22, -1, 0)
+    if t <= 0:
+        ret err("no memory for a window's GPU state")
+    match attach_to(s, t, window):
+        case ok(_):
+            ret ok(t)
+        case err(message):
+            detach(t)
+            ret err(message)
+
+// Makes the surface of `window` and the semaphores of the block `t`.
+fn attach_to(s: int, t: int, window: int) -> result[int, str]:
+    keep(t, in_window, window)
+    module = gpu_sys.symbol(gpu_sys.library("kernel32.dll"), "GetModuleHandleW")
+    if module == 0:
+        ret err("kernel32.dll has no GetModuleHandleW")
+    // VkWin32SurfaceCreateInfoKHR: sType 0, pNext 8, flags 16, hinstance 24, hwnd 32
+    info = s + scratch
+    zero(info, 40)
+    put32(info, 1000009000)
+    put64(info + 24, gpu_sys.call(module, [0]))
+    put64(info + 32, window)
+    keep(t, in_surface, make(s, vk_create_win32_surface, [field(s, at_instance), info])?)
+    supported = s + at_out
+    put32(supported, 0)
+    vk(s, vk_surface_support, [field(s, at_physical), field(s, at_family), field(t, in_surface), supported])?
+    if gpu_sys.peek32(supported) == 0:
+        ret err("the GPU's queue cannot present to this window")
+    // VkSemaphoreCreateInfo: sType 0, pNext 8, flags 16
+    semaphore = s + scratch + 0x40
+    zero(semaphore, 24)
+    put32(semaphore, 9)
+    device = field(s, at_device)
+    keep(t, in_acquired, make(s, vk_create_semaphore, [device, semaphore])?)
+    for i in range(max_images):
+        keep(t, in_done + 8 * i, make(s, vk_create_semaphore, [device, semaphore])?)
+    ret ok(0)
+
+// Stops presenting to the window of the block `t` and frees the block, letting go of the
+// window's swapchain and surface, so it can be painted otherwise again.
+pub fn detach(t: int):
+    if t <= 0:
+        ret
+    s = gpu_sys.gui_state()
+    if s > 0:
+        device = field(s, at_device)
+        call(s, vk_queue_wait_idle, [field(s, at_queue)])
+        if field(t, in_swapchain) != 0:
+            call(s, vk_destroy_swapchain, [device, field(t, in_swapchain), 0])
+        semaphores = [field(t, in_acquired)]
+        for i in range(max_images):
+            semaphores.append(field(t, in_done + 8 * i))
+        for semaphore in semaphores:
+            if semaphore != 0:
+                call(s, vk_destroy_semaphore, [device, semaphore, 0])
+        if field(t, in_surface) != 0:
+            call(s, vk_destroy_surface, [field(s, at_instance), field(t, in_surface), 0])
+    gpu_sys.munmap(t, target_size)
+
+// The physical pixels the side `size` logical pixels long of a canvas reaches across a window
+// `extent` physical pixels across at `dpi` dots per inch, as the window's own painting has it:
+// its size times the window's physical size over its logical size.
+fn reach(size: int, extent: int, dpi: int) -> int:
+    logical = (extent * 96 + dpi / 2) / dpi
+    if logical <= 0:
+        ret 0
+    ret size * extent / logical
+
+// Draws the canvas `w` by `h` of `render` on the GPU and puts it in the window of the block `t`,
+// whose dots per inch are `dpi`, its top left at the window's, scaled to the window's physical
+// pixels and black around it. Gives 1 once presented, 0 if the window shows nothing now, as
+// when minimized, and -1 if the GPU cannot draw a canvas this big, which the processor must.
+//
+// Anything going wrong is an error, and gives the GPU up for good.
+pub fn present(t: int, w: int, h: int, color: int, pixels: list[int], ops: list[int], sources: list[int], starts: list[int], dpi: int) -> result[int, str]:
+    s = start()?
+    match present_in(s, t, w, h, color, pixels, ops, sources, starts, dpi):
+        case ok(shown):
+            ret ok(shown)
+        case err(message):
+            give_up()
+            ret err(message)
+
+// Presents as `present` does, in the state block `s`.
+fn present_in(s: int, t: int, w: int, h: int, color: int, pixels: list[int], ops: list[int], sources: list[int], starts: list[int], dpi: int) -> result[int, str]:
+    made = field(s, at_presents) + 1
+    keep(s, at_presents, made)
+    if made == field(s, at_fail_at):
+        ret err("STONE_GUI_GPU_FAIL={made} made this present fail")
+    // VkSurfaceCapabilitiesKHR: minImageCount 0, maxImageCount 4, currentExtent 8,
+    // minImageExtent 16, maxImageExtent 24, maxImageArrayLayers 32, supportedTransforms 36,
+    // currentTransform 40, supportedCompositeAlpha 44, supportedUsageFlags 48
+    caps = s + scratch + 0x700
+    vk(s, vk_surface_capabilities, [field(s, at_physical), field(t, in_surface), caps])?
+    across = gpu_sys.peek32(caps + 8)
+    down = gpu_sys.peek32(caps + 12)
+    if across == 0 or down == 0:
+        ret ok(0)
+    if across != field(t, in_width) or down != field(t, in_height):
+        keep(t, in_stale, 1)
+    reach_w = reach(w, across, dpi)
+    reach_h = reach(h, down, dpi)
+    if not fits(s, w, h, reach_w, reach_h, pixels.len() + sources.len()):
+        ret ok(-1)
+    count = upload(s, w, h, pixels, ops, sources, starts, reach_w, reach_h)?
+    index = acquire(s, t)?
+    if index < 0:
+        ret ok(0)
+    record_canvas(s, w, h, color, count, reach_w, reach_h)?
+    record_present(s, t, index, reach_w, reach_h)?
+    done = field(t, in_done + 8 * index)
+    submit(s, field(t, in_acquired), done)?
+    // VkPresentInfoKHR: sType 0, pNext 8, waitSemaphoreCount 16, pWaitSemaphores 24,
+    // swapchainCount 32, pSwapchains 40, pImageIndices 48, pResults 56
+    lists = s + scratch + 0x400
+    put64(lists, done)
+    put64(lists + 8, field(t, in_swapchain))
+    put32(lists + 16, index)
+    info = s + scratch + 0x440
+    zero(info, 64)
+    put32(info, 1000001001)
+    put32(info + 16, 1)
+    put64(info + 24, lists)
+    put32(info + 32, 1)
+    put64(info + 40, lists + 8)
+    put64(info + 48, lists + 16)
+    code = signed(gpu_sys.call(field(s, 8 * vk_queue_present), [field(s, at_queue), info]))
+    if code == out_of_date or code == suboptimal:
+        keep(t, in_stale, 1)
+    elif code < 0:
+        ret err("vkQueuePresentKHR failed with VkResult {code}")
+    ret ok(1)
+
+// Acquires an image of the window's swapchain, making the swapchain again first if it must be,
+// and gives its index, or -1 if the window has no size now.
+fn acquire(s: int, t: int) -> result[int, str]:
+    for _ in range(2):
+        if field(t, in_stale) != 0 or field(t, in_swapchain) == 0:
+            make_swapchain(s, t)?
+            if field(t, in_swapchain) == 0:
+                ret ok(-1)
+        index = s + at_out
+        args = [field(s, at_device), field(t, in_swapchain), -1, field(t, in_acquired), 0, index]
+        code = signed(gpu_sys.call(field(s, 8 * vk_acquire_next_image), args))
+        if code == out_of_date:
+            keep(t, in_stale, 1)
+        elif code < 0:
+            ret err("vkAcquireNextImageKHR failed with VkResult {code}")
+        else:
+            if code == suboptimal:
+                keep(t, in_stale, 1)
+            ret ok(gpu_sys.peek32(index))
+    ret err("the window's swapchain went out of date as soon as it was made")
+
+// Makes the window's swapchain, as big as the window is now, in place of any it had, or leaves
+// it with none if the window has no size.
+fn make_swapchain(s: int, t: int) -> result[int, str]:
+    device = field(s, at_device)
+    caps = s + scratch + 0x700
+    vk(s, vk_surface_capabilities, [field(s, at_physical), field(t, in_surface), caps])?
+    across = gpu_sys.peek32(caps + 8)
+    down = gpu_sys.peek32(caps + 12)
+    old = field(t, in_swapchain)
+    if across == 0 or down == 0:
+        if old != 0:
+            call(s, vk_queue_wait_idle, [field(s, at_queue)])
+            call(s, vk_destroy_swapchain, [device, old, 0])
+            keep(t, in_swapchain, 0)
+        ret ok(0)
+    if gpu_sys.peek32(caps + 48) & usage_transfer_dst == 0:
+        ret err("the window's images cannot be copied into")
+    format = surface_format(s, t)?
+    images = gpu_sys.peek32(caps).max(2)
+    most = gpu_sys.peek32(caps + 4)
+    if most > 0:
+        images = images.min(most)
+    alphas = gpu_sys.peek32(caps + 44)
+    alpha = composite_opaque
+    if alphas & composite_opaque == 0:
+        alpha = alphas & -alphas
+    // VkSwapchainCreateInfoKHR: sType 0, pNext 8, flags 16, surface 24, minImageCount 32,
+    // imageFormat 36, imageColorSpace 40, imageExtent 44, imageArrayLayers 52, imageUsage 56,
+    // imageSharingMode 60, queueFamilyIndexCount 64, pQueueFamilyIndices 72, preTransform 80,
+    // compositeAlpha 84, presentMode 88, clipped 92, oldSwapchain 96
+    info = s + scratch + 0x780
+    zero(info, 104)
+    put32(info, 1000001000)
+    put64(info + 24, field(t, in_surface))
+    put32(info + 32, images)
+    put32(info + 36, format)
+    put32(info + 40, color_space_srgb)
+    put32(info + 44, across)
+    put32(info + 48, down)
+    put32(info + 52, 1)
+    put32(info + 56, usage_transfer_dst)
+    put32(info + 80, gpu_sys.peek32(caps + 40))
+    put32(info + 84, alpha)
+    put32(info + 88, present_fifo)
+    put32(info + 92, 1)
+    put64(info + 96, old)
+    swapchain = make(s, vk_create_swapchain, [device, info])?
+    if old != 0:
+        call(s, vk_queue_wait_idle, [field(s, at_queue)])
+        call(s, vk_destroy_swapchain, [device, old, 0])
+    keep(t, in_swapchain, swapchain)
+    keep(t, in_format, format)
+    keep(t, in_width, across)
+    keep(t, in_height, down)
+    keep(t, in_stale, 0)
+    count = s + at_out
+    put32(count, max_images)
+    if vk(s, vk_get_swapchain_images, [device, swapchain, count, t + in_images])? == incomplete:
+        ret err("the window's swapchain has more than {max_images} images")
+    keep(t, in_count, gpu_sys.peek32(count))
+    ret ok(0)
+
+// The format of the window's images: 8-bit blue, green, red, and alpha, which the canvas's colors
+// are copied into as they are.
+fn surface_format(s: int, t: int) -> result[int, str]:
+    // VkSurfaceFormatKHR, 8 bytes each: format 0, colorSpace 4
+    count = s + at_out
+    formats = s + scratch + 0x2000
+    put32(count, 0)
+    args = [field(s, at_physical), field(t, in_surface), count, 0]
+    vk(s, vk_surface_formats, args)?
+    put32(count, gpu_sys.peek32(count).min(200))
+    args[3] = formats
+    vk(s, vk_surface_formats, args)?
+    chosen = -1
+    for i in range(gpu_sys.peek32(count)):
+        format = gpu_sys.peek32(formats + 8 * i)
+        if gpu_sys.peek32(formats + 8 * i + 4) == color_space_srgb:
+            if format == format_b8g8r8a8_unorm:
+                chosen = format
+            elif format == format_b8g8r8a8_srgb and chosen < 0:
+                chosen = format
+    if chosen < 0:
+        ret err("the window takes no 8-bit BGRA format")
+    ret ok(chosen)
+
+// Writes at `at` the VkImageMemoryBarrier that moves the whole color image `image` from layout
+// `old` to `new`, after accesses `before` and before accesses `after`: sType 0, pNext 8,
+// srcAccessMask 16, dstAccessMask 20, oldLayout 24, newLayout 28, srcQueueFamilyIndex 32,
+// dstQueueFamilyIndex 36, image 40, subresourceRange 48.
+fn put_image_barrier(at: int, image: int, before: int, after: int, old: int, new: int):
+    zero(at, 72)
+    put32(at, 45)
+    put32(at + 16, before)
+    put32(at + 20, after)
+    put32(at + 24, old)
+    put32(at + 28, new)
+    put32(at + 32, queue_family_ignored)
+    put32(at + 36, queue_family_ignored)
+    put64(at + 40, image)
+    put_color_range(at + 48)
+
+// Writes at `at` the VkImageSubresourceRange of a whole color image: aspectMask 0,
+// baseMipLevel 4, levelCount 8, baseArrayLayer 12, layerCount 16.
+fn put_color_range(at: int):
+    put32(at, 1)
+    put32(at + 4, 0)
+    put32(at + 8, 1)
+    put32(at + 12, 0)
+    put32(at + 16, 1)
+
+// Ends the commands `record_canvas` began, which scaled the canvas to `reach_w` by `reach_h` in
+// the output buffer, by copying it into the swapchain's image `index`, cleared to black first,
+// as much of it as the image holds, and leaving the image to be presented.
+fn record_present(s: int, t: int, index: int, reach_w: int, reach_h: int) -> result[int, str]:
+    command = field(s, at_command)
+    image = field(t, in_images + 8 * index)
+    // VkMemoryBarrier: sType 0, pNext 8, srcAccessMask 16, dstAccessMask 20
+    scaled = s + scratch + 0x400
+    zero(scaled, 24)
+    put32(scaled, 46)
+    put32(scaled + 16, access_shader_write)
+    put32(scaled + 20, access_transfer_read)
+    // the transfer stage waits for the image to be acquired (see `submit`)
+    to_clear = s + scratch + 0x440
+    put_image_barrier(to_clear, image, 0, access_transfer_write, layout_undefined, layout_transfer_dst)
+    call(s, vk_cmd_pipeline_barrier, [command, pipeline_stage_compute | pipeline_stage_transfer, pipeline_stage_transfer, 0, 1, scaled, 0, 0, 1, to_clear])
+    // VkClearColorValue: four zeros
+    black = s + scratch + 0x4C0
+    zero(black, 16)
+    whole = s + scratch + 0x4E0
+    put_color_range(whole)
+    call(s, vk_cmd_clear_color_image, [command, image, layout_transfer_dst, black, 1, whole])
+    cleared = s + scratch + 0x500
+    put_image_barrier(cleared, image, access_transfer_write, access_transfer_write, layout_transfer_dst, layout_transfer_dst)
+    call(s, vk_cmd_pipeline_barrier, [command, pipeline_stage_transfer, pipeline_stage_transfer, 0, 0, 0, 0, 0, 1, cleared])
+    // VkBufferImageCopy: bufferOffset 0, bufferRowLength 8, bufferImageHeight 12,
+    // imageSubresource 16 (aspectMask, mipLevel, baseArrayLayer, layerCount), imageOffset 32,
+    // imageExtent 44
+    region = s + scratch + 0x580
+    zero(region, 56)
+    put32(region + 8, reach_w)
+    put32(region + 16, 1)
+    put32(region + 28, 1)
+    put32(region + 44, reach_w.min(field(t, in_width)))
+    put32(region + 48, reach_h.min(field(t, in_height)))
+    put32(region + 52, 1)
+    call(s, vk_cmd_copy_buffer_to_image, [command, buffer_of(s, out_buffer), image, layout_transfer_dst, 1, region])
+    shown = s + scratch + 0x600
+    put_image_barrier(shown, image, access_transfer_write, 0, layout_transfer_dst, layout_present)
+    call(s, vk_cmd_pipeline_barrier, [command, pipeline_stage_transfer, pipeline_stage_bottom, 0, 0, 0, 0, 0, 1, shown])
+    vk(s, vk_end_command_buffer, [command])?
+    ret ok(0)

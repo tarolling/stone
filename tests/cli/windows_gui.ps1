@@ -6,6 +6,11 @@
 # are posted in the screen's pixels, the smallest that fall in the logical pixel meant, so the
 # program sees the same points at any scale.
 #
+# In `pixels` mode it prints the colors of the middle of every tenth logical pixel across and
+# down the window, `Width` by `Height`, then resizes it to 300 by 150 logical pixels, which the
+# program shows again, and prints them again, and asks it to close, so a program that draws on
+# the GPU can be compared with one that does not.
+#
 # In `move` mode it starts Windows' own loop of moving the window with the keyboard, which holds
 # up the window's thread until it ends, checks that the program goes on drawing meanwhile, ends
 # the loop, and asks the window to close.
@@ -87,9 +92,9 @@ Write-Output "scale $Scale"
 # the program shows its canvas before it says so on its output, so wait for it to settle
 Start-Sleep -Milliseconds 500
 
-# the color of the middle pixel, through the window's own content, whatever covers it on the
-# screen, as 0xRRGGBB
-function Middle {
+# the colors of the screen's pixels `points` (pairs of x and y) of the window's inside, through
+# the window's own content, whatever covers it on the screen, each as 0xRRGGBB
+function Pixels([int[]]$points) {
     $client = New-Object Win+Rect
     [Win]::GetClientRect($window, [ref]$client) | Out-Null
     $screen = [Win]::GetDC([IntPtr]::Zero)
@@ -98,12 +103,37 @@ function Middle {
     [Win]::SelectObject($dc, $bitmap) | Out-Null
     # PW_CLIENTONLY and PW_RENDERFULLCONTENT
     [Win]::PrintWindow($window, $dc, 3) | Out-Null
-    $pixel = [Win]::GetPixel($dc, [int]($client.Right / 2), [int]($client.Bottom / 2))
+    for ($i = 0; $i -lt $points.Length; $i += 2) {
+        $pixel = [Win]::GetPixel($dc, $points[$i], $points[$i + 1])
+        # a COLORREF is 0x00BBGGRR
+        (($pixel -band 0xff) -shl 16) -bor ($pixel -band 0xff00) -bor (($pixel -shr 16) -band 0xff)
+    }
     [Win]::DeleteObject($bitmap) | Out-Null
     [Win]::DeleteDC($dc) | Out-Null
     [Win]::ReleaseDC([IntPtr]::Zero, $screen) | Out-Null
-    # a COLORREF is 0x00BBGGRR
-    (($pixel -band 0xff) -shl 16) -bor ($pixel -band 0xff00) -bor (($pixel -shr 16) -band 0xff)
+}
+
+# the color of the middle pixel of the window's inside
+function Middle {
+    $client = New-Object Win+Rect
+    [Win]::GetClientRect($window, [ref]$client) | Out-Null
+    Pixels @([int]($client.Right / 2), [int]($client.Bottom / 2))
+}
+
+# prints the color of the middle of every tenth logical pixel across and down the window's
+# inside, `across` by `down` logical pixels, each as `x,y=rrggbb`
+function Grid([int]$across, [int]$down) {
+    $points = @()
+    $names = @()
+    for ($y = 5; $y -lt $down; $y += 10) {
+        for ($x = 5; $x -lt $across; $x += 10) {
+            $points += [int][math]::Floor(($x + 0.5) * $Scale)
+            $points += [int][math]::Floor(($y + 0.5) * $Scale)
+            $names += "$x,$y"
+        }
+    }
+    $colors = @(Pixels $points)
+    for ($i = 0; $i -lt $names.Length; $i++) { Write-Output ("{0}={1:x6}" -f $names[$i], $colors[$i]) }
 }
 
 function Post([uint32]$message, [uint64]$w, [int64]$l) {
@@ -119,6 +149,28 @@ function Inside([int]$logical) { [int][math]::Ceiling($logical * $Scale) }
 # an lParam of the point `x`, `y` in logical pixels
 function Point([int]$x, [int]$y) {
     ((Inside $y) -band 0xffff) -shl 16 -bor ((Inside $x) -band 0xffff)
+}
+
+# makes the window's inside `across` by `down` logical pixels
+function ResizeTo([int]$across, [int]$down) {
+    $inside = New-Object Win+Rect
+    [Win]::GetClientRect($window, [ref]$inside) | Out-Null
+    $outer = New-Object Win+Rect
+    [Win]::GetWindowRect($window, [ref]$outer) | Out-Null
+    $width = (Physical $across) + ($outer.Right - $outer.Left) - $inside.Right
+    $height = (Physical $down) + ($outer.Bottom - $outer.Top) - $inside.Bottom
+    # SWP_NOMOVE and SWP_NOZORDER
+    [Win]::SetWindowPos($window, [IntPtr]::Zero, 0, 0, $width, $height, 6) | Out-Null
+}
+
+if ($Mode -eq "pixels") {
+    Grid $Width $Height
+    ResizeTo 300 150
+    Start-Sleep -Milliseconds 700
+    Grid 300 150
+    Post 0x10 0 0
+    Write-Output "ok"
+    exit 0
 }
 
 if ($Mode -eq "move") {
@@ -179,12 +231,7 @@ Post 0x20a 4291035136 0
 Start-Sleep -Milliseconds 500
 
 # the inside becomes 300 by 150 logical pixels
-$outer = New-Object Win+Rect
-[Win]::GetWindowRect($window, [ref]$outer) | Out-Null
-$width = (Physical 300) + ($outer.Right - $outer.Left) - $client.Right
-$height = (Physical 150) + ($outer.Bottom - $outer.Top) - $client.Bottom
-# SWP_NOMOVE and SWP_NOZORDER
-[Win]::SetWindowPos($window, [IntPtr]::Zero, 0, 0, $width, $height, 6) | Out-Null
+ResizeTo 300 150
 Start-Sleep -Milliseconds 500
 
 Post 0x10 0 0

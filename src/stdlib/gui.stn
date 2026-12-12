@@ -233,6 +233,15 @@ impl canvas:
         pixels = gui_sys.pack(settled, 0, settled.len(), 2)
         ret "P6\n{self.width} {self.height}\n255\n".bytes() + pixels
 
+    // The colors of every picture the blits draw, one after another, and where each starts.
+    fn _flat_sources(self) -> tuple[list[int], list[int]]:
+        flat = []
+        starts = []
+        for drawn in self._sources:
+            starts.append(flat.len())
+            flat.extend(drawn.pixels)
+        ret (flat, starts)
+
     // Records the operation `kind` with the values `a` to `g`.
     fn _record(self, kind: int, a: int, b: int, c: int, d: int, e: int, f: int, g: int):
         self._make_room()
@@ -561,13 +570,17 @@ impl window:
     // Shows `c` in the window, its top left pixel at the window's. What the window has outside
     // `c` stays as it was on X11, and is black on Wayland and Windows.
     fn show(self, c: canvas):
-        pixels = c._settled()
         if gui_sys.on_windows():
-            self.win[0].show(pixels, c.width, c.height)
+            if gui_sys.gpu():
+                // the GPU draws the operations itself, when it presents to the window
+                flat = c._flat_sources()
+                if self.win[0].present(c.width, c.height, c._color, c._pixels, c._ops, flat[0], flat[1]):
+                    ret
+            self.win[0].show(c._settled(), c.width, c.height)
         elif self.wayland:
-            self.wl[0].show(pixels, c.width, c.height)
+            self.wl[0].show(c._settled(), c.width, c.height)
         else:
-            self.x[0].show(pixels, c.width, c.height)
+            self.x[0].show(c._settled(), c.width, c.height)
 
     // Sets the title the window's frame shows.
     fn set_title(self, title: str):

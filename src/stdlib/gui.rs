@@ -145,15 +145,17 @@ pub static SYS_DOCS: [BuiltinDoc; 17] = [
     BuiltinDoc {
         name: "gui_sys.window_handle",
         signature: "gui_sys.window_handle(w: native_window) -> int",
-        description: "Returns the Win32 window (`HWND`) of `w`, or 0 once it is closed, for a \
-                      GPU to present to.",
+        description: "Returns the Win32 window (`HWND`) of `w`, or the child window it has \
+                      while a GPU presents to it, which the GPU presents to, or 0 once `w` is \
+                      closed.",
     },
     BuiltinDoc {
         name: "gui_sys.window_presenting",
         signature: "gui_sys.window_presenting(w: native_window, on: bool)",
-        description: "Marks whether a GPU presents to `w`: while it does, `w` paints nothing, \
-                      so it never covers what the GPU shows; `window_show` paints again once \
-                      `on` is false.",
+        description: "Gives `w` a child window covering its inside for a GPU to present to, if \
+                      `on`, or takes the child away. While `w` has one, `w` paints nothing, so \
+                      it never covers what the GPU shows; `window_show` paints again once the \
+                      child is gone.",
     },
     BuiltinDoc {
         name: "gui_sys.shaders",

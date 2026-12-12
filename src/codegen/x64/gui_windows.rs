@@ -21,7 +21,10 @@
 //! - `[p + 120]`: the title in UTF-16, from `stone.mem_alloc`, while the thread opens the window
 //! - `[p + 128]` and `[p + 136]`: the width and height asked for, in logical pixels
 //! - `[p + 144]`: why opening the window failed, a Win32 error code
-//! - `[p + 152]`: 1 while the GPU presents to the window (`gui_vk`), so it is never painted, or 0
+//! - `[p + 152]`: while the GPU presents to the window (`gui_vk`), the child window it presents
+//!   to, which covers the inside and is never painted, nor is the window; or 0. A swapchain is
+//!   made for the child rather than the window, so the window paints again once the child is
+//!   gone: on some drivers a window stays showing the last image a swapchain made for it.
 //!
 //! The window's thread calls nothing of the runtime's, whose allocator is not safe to call from
 //! two threads: its blocks come from the process heap. The window's `GWLP_USERDATA` points to
@@ -51,6 +54,15 @@ const GWLP_USERDATA: i64 = -21;
 /// The message the program's thread posts to have a window's own thread close it, the first of
 /// `WM_APP`'s, as `stdlib::gui`'s `WM_CLOSE_WINDOW`.
 const WM_CLOSE_WINDOW: i64 = 0x8000;
+
+/// The messages the program's thread sends to have a window's own thread give it a child window
+/// the GPU presents to, and take it away, the next of `WM_APP`'s.
+const WM_PRESENT: i64 = 0x8001;
+const WM_UNPRESENT: i64 = 0x8002;
+
+/// The style of that child: `WS_CHILD`, `WS_VISIBLE`, and `WS_DISABLED`, so the mouse's messages
+/// go to the window itself, as if the child were not there.
+const CHILD_STYLE: i64 = 0x5800_0000;
 
 /// The messages the procedure records with 0 after them, returning 0: `WM_CLOSE` and `WM_CHAR`.
 const RECORDED: [i64; 2] = [0x10, 0x102];
@@ -89,9 +101,11 @@ const THREAD_STACK: i64 = 0x40000;
 ///   it in the window `rdi`
 /// - `stone.win_set_title` sets the title of `rdi` to `rsi`
 /// - `stone.win_close` closes the window `rdi`
-/// - `stone.win_handle` returns the Win32 window of `rdi`, or 0 if it is closed
-/// - `stone.win_presenting` marks whether the GPU presents to the window `rdi` (`rsi` is 1 if
-///   it does), which is then never painted
+/// - `stone.win_handle` returns the Win32 window of `rdi`, or the child it has while the GPU
+///   presents, or 0 if it is closed
+/// - `stone.win_presenting` has the window `rdi`'s thread give it a child window to present to,
+///   covering its inside, if `rsi` is 1, or take the child away if 0; the window paints nothing
+///   while it has one
 ///
 /// They need the fs routines' `.Lfs_ok` and `.Lfs_err`, the shims' `.Lwin_map` and
 /// `.Lwin_errno`, the string and enum runtimes, and the allocator. The window's thread, its
@@ -148,20 +162,31 @@ pub fn window_runtime(r#gen: &mut dyn AssemblyGenerator, used: &[&str]) {
     }
     if uses("stone.win_handle") {
         r#gen.emit("stone.win_handle:");
+        r#gen.emit("\tmov\trax, QWORD PTR [rdi + 152]");
+        r#gen.emit("\ttest\trax, rax");
+        r#gen.emit("\tjnz\t.Lwin_handle_child");
         r#gen.emit("\tmov\trax, QWORD PTR [rdi + 16]");
+        r#gen.emit(".Lwin_handle_child:");
         r#gen.emit("\tret");
     }
     if uses("stone.win_presenting") {
-        // the lock keeps the flag from changing while the window's thread paints
+        // the window's thread makes and destroys the child, which must be its own, and is done
+        // by the time SendMessageW returns
         r#gen.emit("stone.win_presenting:");
-        enter(r#gen, &["rbx", "r12"]);
+        enter(r#gen, &[]);
         r#gen.emit("\tsub\trsp, 32");
-        r#gen.emit("\tmov\trbx, rdi");
-        r#gen.emit("\tmov\tr12, rsi");
-        lock(r#gen, "rbx", "AcquireSRWLockExclusive");
-        r#gen.emit("\tmov\tQWORD PTR [rbx + 152], r12");
-        lock(r#gen, "rbx", "ReleaseSRWLockExclusive");
-        leave(r#gen, &["rbx", "r12"]);
+        r#gen.emit("\tmov\trcx, QWORD PTR [rdi + 16]");
+        r#gen.emit("\ttest\trcx, rcx");
+        r#gen.emit("\tjz\t.Lwin_presenting_done");
+        r#gen.emit(&format!("\tmov\tedx, {WM_UNPRESENT}"));
+        r#gen.emit(&format!("\tmov\teax, {WM_PRESENT}"));
+        r#gen.emit("\ttest\trsi, rsi");
+        r#gen.emit("\tcmovnz\tedx, eax");
+        r#gen.emit("\txor\tr8d, r8d");
+        r#gen.emit("\txor\tr9d, r9d");
+        r#gen.emit("\tcall\tSendMessageW");
+        r#gen.emit(".Lwin_presenting_done:");
+        leave(r#gen, &[]);
     }
 }
 
@@ -380,6 +405,10 @@ fn procedure(r#gen: &mut dyn AssemblyGenerator) {
     }
     r#gen.emit(&format!("\tcmp\tr13d, {WM_CLOSE_WINDOW}"));
     r#gen.emit("\tje\t.Lwin_proc_close");
+    r#gen.emit(&format!("\tcmp\tr13d, {WM_PRESENT}"));
+    r#gen.emit("\tje\t.Lwin_proc_present");
+    r#gen.emit(&format!("\tcmp\tr13d, {WM_UNPRESENT}"));
+    r#gen.emit("\tje\t.Lwin_proc_unpresent");
     r#gen.emit("\tcmp\tr13d, 736"); // WM_DPICHANGED
     r#gen.emit("\tje\t.Lwin_proc_dpi");
     // the procedure paints all of the inside, so nothing needs erasing first
@@ -415,6 +444,49 @@ fn procedure(r#gen: &mut dyn AssemblyGenerator) {
     r#gen.emit("\tcall\tPostQuitMessage");
     r#gen.emit("\tjmp\t.Lwin_proc_zero");
 
+    // the GPU is to present to the window: it gets a child covering its inside, made with no
+    // handle, so this procedure leaves its messages to DefWindowProcW
+    r#gen.emit(".Lwin_proc_present:");
+    r#gen.emit("\tcmp\tQWORD PTR [rsi + 152], 0");
+    r#gen.emit("\tjne\t.Lwin_proc_zero");
+    r#gen.emit("\txor\tecx, ecx");
+    r#gen.emit("\tcall\tGetModuleHandleW");
+    r#gen.emit("\tmov\tQWORD PTR [rsp + 80], rax");
+    r#gen.emit("\tmov\trcx, r12");
+    r#gen.emit("\tlea\trdx, [rsp + 96]");
+    r#gen.emit("\tcall\tGetClientRect");
+    r#gen.emit("\txor\tecx, ecx");
+    r#gen.emit("\tlea\trdx, [rip + stone.win_class_name]");
+    r#gen.emit("\txor\tr8d, r8d");
+    r#gen.emit(&format!("\tmov\tr9d, {CHILD_STYLE}"));
+    r#gen.emit("\tmov\tQWORD PTR [rsp + 32], 0");
+    r#gen.emit("\tmov\tQWORD PTR [rsp + 40], 0");
+    r#gen.emit("\tmov\teax, DWORD PTR [rsp + 104]");
+    r#gen.emit("\tmov\tQWORD PTR [rsp + 48], rax");
+    r#gen.emit("\tmov\teax, DWORD PTR [rsp + 108]");
+    r#gen.emit("\tmov\tQWORD PTR [rsp + 56], rax");
+    r#gen.emit("\tmov\tQWORD PTR [rsp + 64], r12");
+    r#gen.emit("\tmov\tQWORD PTR [rsp + 72], 0");
+    r#gen.emit("\tmov\tQWORD PTR [rsp + 88], 0");
+    r#gen.emit("\tcall\tCreateWindowExW");
+    r#gen.emit("\tmov\trdi, rax");
+    lock(r#gen, "rsi", "AcquireSRWLockExclusive");
+    r#gen.emit("\tmov\tQWORD PTR [rsi + 152], rdi");
+    lock(r#gen, "rsi", "ReleaseSRWLockExclusive");
+    r#gen.emit("\tjmp\t.Lwin_proc_zero");
+
+    // the GPU no longer presents: the child goes, and the window paints again
+    r#gen.emit(".Lwin_proc_unpresent:");
+    r#gen.emit("\tmov\trdi, QWORD PTR [rsi + 152]");
+    r#gen.emit("\ttest\trdi, rdi");
+    r#gen.emit("\tjz\t.Lwin_proc_zero");
+    lock(r#gen, "rsi", "AcquireSRWLockExclusive");
+    r#gen.emit("\tmov\tQWORD PTR [rsi + 152], 0");
+    lock(r#gen, "rsi", "ReleaseSRWLockExclusive");
+    r#gen.emit("\tmov\trcx, rdi");
+    r#gen.emit("\tcall\tDestroyWindow");
+    r#gen.emit("\tjmp\t.Lwin_proc_zero");
+
     // on a monitor of another DPI, the window keeps its logical size at the new DPI, which
     // lParam's RECT has room for, unless its scale is fixed
     r#gen.emit(".Lwin_proc_dpi:");
@@ -442,7 +514,29 @@ fn procedure(r#gen: &mut dyn AssemblyGenerator) {
     r#gen.emit("\txor\teax, eax");
     r#gen.emit("\tcall\t.Lwin_proc_append");
     r#gen.emit("\tjmp\t.Lwin_proc_zero");
+    // the child the GPU presents to, if any, covers the inside at its new size before the
+    // program hears of it, so what it shows next is made at that size
     r#gen.emit(".Lwin_proc_sized:");
+    r#gen.emit("\tcmp\tr13d, 5"); // WM_SIZE
+    r#gen.emit("\tjne\t.Lwin_proc_sized_record");
+    r#gen.emit("\tmov\trcx, QWORD PTR [rsi + 152]");
+    r#gen.emit("\ttest\trcx, rcx");
+    r#gen.emit("\tjz\t.Lwin_proc_sized_record");
+    r#gen.emit("\txor\tedx, edx");
+    r#gen.emit("\txor\tr8d, r8d");
+    r#gen.emit("\txor\tr9d, r9d");
+    r#gen.emit("\tmov\teax, ebx");
+    r#gen.emit("\tand\teax, 65535");
+    r#gen.emit("\tmov\tQWORD PTR [rsp + 32], rax");
+    r#gen.emit("\tmov\teax, ebx");
+    r#gen.emit("\tshr\teax, 16");
+    r#gen.emit("\tmov\tQWORD PTR [rsp + 40], rax");
+    r#gen.emit(&format!(
+        "\tmov\tQWORD PTR [rsp + 48], {}",
+        SWP_NOZORDER_NOACTIVATE | SWP_NOMOVE
+    ));
+    r#gen.emit("\tcall\tSetWindowPos");
+    r#gen.emit(".Lwin_proc_sized_record:");
     r#gen.emit("\tmov\trax, QWORD PTR [rsi + 104]");
     r#gen.emit("\tcall\t.Lwin_proc_append");
     r#gen.emit("\tjmp\t.Lwin_proc_zero");
@@ -1036,7 +1130,7 @@ mod tests {
     use crate::codegen::x64::X64Generator;
 
     #[test]
-    fn a_window_the_gpu_presents_to_is_never_painted() {
+    fn a_window_the_gpu_presents_to_has_a_child_for_it_and_is_never_painted() {
         let mut generator = X64Generator::for_target(Target::X64_WINDOWS);
         window_runtime(
             &mut generator,
@@ -1044,11 +1138,18 @@ mod tests {
         );
         let text = &generator.output;
         for piece in [
-            // the handle gives the window itself
-            "stone.win_handle:\n\tmov\trax, QWORD PTR [rdi + 16]\n\tret\n",
-            // the flag changes under the lock the painting holds
-            "\tcall\tAcquireSRWLockExclusive\n\tmov\tQWORD PTR [rbx + 152], r12\n",
-            // painting stops at once while the flag is set
+            // the handle gives the child while there is one, and else the window itself
+            "stone.win_handle:\n\tmov\trax, QWORD PTR [rdi + 152]\n\ttest\trax, rax\n\tjnz\t.Lwin_handle_child\n\tmov\trax, QWORD PTR [rdi + 16]\n",
+            // the window's own thread makes the child and takes it away
+            "\tmov\tedx, 32770\n\tmov\teax, 32769\n\ttest\trsi, rsi\n\tcmovnz\tedx, eax\n",
+            "\tcall\tSendMessageW\n",
+            // a disabled child, as big as the inside, kept under the lock the painting holds
+            "\tmov\tr9d, 1476395008\n",
+            "\tcall\tCreateWindowExW\n\tmov\trdi, rax\n\tlea\trcx, [rsi + 80]\n\tcall\tAcquireSRWLockExclusive\n\tmov\tQWORD PTR [rsi + 152], rdi\n",
+            "\tmov\tQWORD PTR [rsi + 152], 0\n\tlea\trcx, [rsi + 80]\n\tcall\tReleaseSRWLockExclusive\n\tmov\trcx, rdi\n\tcall\tDestroyWindow\n",
+            // which follows the window's size before the program hears of it
+            "\tcmp\tr13d, 5\n\tjne\t.Lwin_proc_sized_record\n\tmov\trcx, QWORD PTR [rsi + 152]\n",
+            // painting stops at once while there is a child
             "\tcmp\tQWORD PTR [rbx + 152], 0\n\tjne\t.Lwin_paint_done\n",
             // a new window's slots, the flag's among them, start at 0
             &format!("\tmov\tedx, {WINDOW_SLOTS}\n"),

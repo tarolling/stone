@@ -2233,6 +2233,16 @@ frame. A built program imports `user32.dll`, `gdi32.dll`, and `dwmapi.dll` only 
 window, and `stone build --windows-gui` makes it a program with windows rather than a console
 program, so opening it from Explorer opens no console.
 
+A built program on Windows draws its windows' canvases on the GPU, through Vulkan, when the
+machine has a GPU with a Vulkan driver, and puts each frame on the screen with a swapchain; the
+pixels are the same as when it draws them itself. `STONE_GUI_GPU` chooses: unset, a hardware GPU
+if there is one, else the program draws on the processor; `off`, always the processor;
+`require`, any Vulkan device, a software one included, and `gui.open` gives
+`err("cannot draw on a GPU: ...")` if there is none, while a GPU that fails later closes the
+window with `event.failed`. Without `require`, a GPU that fails makes the window go on drawing
+on the processor. `stone run`, programs built with `--no-gpu`, and programs that start tasks
+always draw on the processor.
+
 On Wayland, a compositor that draws windows' frames itself (`zxdg_decoration_manager_v1`, as KDE,
 Sway, and Hyprland have) draws the window's; for one that does not, as GNOME's and WSLg's do not,
 `gui` draws its own: a title bar with the title and a close button, which moves the window when

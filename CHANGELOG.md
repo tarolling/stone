@@ -70,6 +70,12 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
 
 - `STONE_NVIDIA_SMI`, and the build-time GPU measurements kept in `gpu/` under stone's home.
 
+### Fixed
+
+- Building for AArch64 a program with more than 1 MiB of code no longer fails with `'.Lfail_N'
+  is too far away to reach`: a check whose error is out of a conditional branch's reach jumps
+  through a nearby branch island instead.
+
 ## [0.5.0] - 2026-12-05
 
 ### Added

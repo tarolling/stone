@@ -70,6 +70,33 @@ pub fn gpu_sys_runtime(r#gen: &mut dyn AssemblyGenerator, labels: &[&str], recor
             r#gen.emit("\tret");
             continue;
         }
+        if label == "stone.gpu_bytes_at" {
+            // rdi is the address and rsi the count, which rbx and r12 keep across
+            // stone.str_new, and r13 the new bytes; the third push aligns the stack
+            r#gen.emit(&format!("{label}:"));
+            for reg in ["rbx", "r12", "r13"] {
+                r#gen.emit(&format!("\tpush\t{reg}"));
+            }
+            r#gen.emit("\tmov\trbx, rdi");
+            r#gen.emit("\tmov\tr12, rsi");
+            r#gen.emit("\ttest\tr12, r12");
+            r#gen.emit("\tjns\t.Lgpu_bytes_at_sized");
+            r#gen.emit("\txor\tr12d, r12d");
+            r#gen.emit(".Lgpu_bytes_at_sized:");
+            r#gen.emit("\tmov\trdi, r12");
+            r#gen.emit("\tcall\tstone.str_new");
+            r#gen.emit("\tmov\tr13, rax");
+            r#gen.emit("\tmov\trdi, rax");
+            r#gen.emit("\tmov\trsi, rbx");
+            r#gen.emit("\tmov\trcx, r12");
+            r#gen.emit("\trep\tmovsb");
+            r#gen.emit("\tmov\trax, r13");
+            for reg in ["r13", "r12", "rbx"] {
+                r#gen.emit(&format!("\tpop\t{reg}"));
+            }
+            r#gen.emit("\tret");
+            continue;
+        }
         if label == "stone.gpu_library" && !windows {
             // only Windows loads a library this way; Linux loads through gpu_load
             r#gen.emit(&format!("{label}:"));
@@ -321,7 +348,7 @@ mod tests {
             .map(|(_, label)| *label)
             .filter(|label| label.starts_with("stone.gpu_"))
             .collect::<Vec<_>>();
-        assert_eq!(labels.len(), 29);
+        assert_eq!(labels.len(), 30);
         gpu_sys_runtime(&mut generator, &labels, 2);
         let text = &generator.output;
         for piece in [
@@ -330,6 +357,7 @@ mod tests {
             "stone.gpu_protect:\n\tmov\teax, 10\n\tsyscall\n\tret\n",
             "stone.gpu_mmap:\n\tmov\tr10, rcx\n\tmov\teax, 9\n\tsyscall\n\tret\n",
             "stone.gpu_peek32:\n\tmov\teax, DWORD PTR [rdi]\n\tret\n",
+            "\tcall\tstone.str_new\n\tmov\tr13, rax\n\tmov\trdi, rax\n\tmov\trsi, rbx\n\tmov\trcx, r12\n\trep\tmovsb\n",
             "stone.gpu_poke64:\n\tmov\tQWORD PTR [rdi], rsi\n\tret\n",
             "stone.gpu_copy:\n\tmov\trcx, rdx\n\trep\tmovsb\n\tret\n",
             "stone.gpu_get_slot:\n\tmov\trax, QWORD PTR [rip + stone.gpu_slot]\n",

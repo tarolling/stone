@@ -443,7 +443,7 @@ fn a_window_whose_gpu_fails_goes_on_drawing_or_closes_with_failed() {
     assert!(output.status.success(), "{printed}");
     assert!(
         printed.contains(
-            "event.failed('the GPU failed: STONE_GUI_GPU_FAIL=3 made this present fail')\n"
+            "event.failed('the GPU failed: STONE_GUI_GPU_FAIL=3 made this frame fail')\n"
         ),
         "{printed}"
     );

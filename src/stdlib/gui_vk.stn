@@ -11,6 +11,9 @@
 // `0xRRGGBB` colors. Anything unexpected makes it give up for good, and the canvas is drawn on
 // the processor instead.
 //
+// On Linux, `read_back` draws a window's canvas the same way and gives its image as the bytes
+// `gui_x11` and `gui_wayland` send, the same bytes they would pack themselves.
+//
 // On Windows it also presents to windows: `attach` makes a surface of a window, and `present`
 // draws a canvas as above, scales it to the part of the window it covers, and copies that into
 // an image of the window's swapchain, black around it, which goes on the screen at the next
@@ -163,8 +166,9 @@ const at_memory = 0x700
 // its queue present too
 const at_surfaces = 0x980
 const at_can_present = 0x988
-// how many times `present` was called, and the call `STONE_GUI_GPU_FAIL` makes fail, or 0
-const at_presents = 0x990
+// how many frames `present` and `read_back` drew, and the frame `STONE_GUI_GPU_FAIL` makes
+// fail, or 0
+const at_frames = 0x990
 const at_fail_at = 0x998
 // 1 once the GPU was given up, after which the block stays only so windows can let go of it
 const at_gave_up = 0x9A0
@@ -1391,6 +1395,32 @@ pub fn render(w: int, h: int, color: int, pixels: list[int], ops: list[int], sou
             give_up()
             ret err(message)
 
+// Draws on the GPU the canvas `w` by `h` of `render`, scales it to `ow` by `oh` for a window, and
+// gives its pixels as `gui_sys.pack` lays them out in format 0, blue, green, red, and 0 each, in
+// rows from the top left: the bytes `gui_sys.pack_scaled` gives of the canvas's colors. Gives
+// no bytes if the GPU cannot draw a canvas this big, which the processor must.
+//
+// Anything else going wrong is an error, and gives the GPU up for good.
+pub fn read_back(w: int, h: int, color: int, pixels: list[int], ops: list[int], sources: list[int], starts: list[int], ow: int, oh: int) -> result[bytes, str]:
+    s = start()?
+    if not fits(s, w, h, ow, oh, pixels.len() + sources.len()):
+        ret ok(b"")
+    match read_back_in(s, w, h, color, pixels, ops, sources, starts, ow, oh):
+        case ok(image):
+            ret ok(image)
+        case err(message):
+            give_up()
+            ret err(message)
+
+// Reads a canvas back as `read_back` does, in the state block `s`.
+fn read_back_in(s: int, w: int, h: int, color: int, pixels: list[int], ops: list[int], sources: list[int], starts: list[int], ow: int, oh: int) -> result[bytes, str]:
+    count_frame(s)?
+    count = upload(s, w, h, pixels, ops, sources, starts, ow, oh)?
+    record_canvas(s, w, h, color, count, ow, oh)?
+    record_readback(s)?
+    submit(s, 0, 0)?
+    ret ok(gpu_sys.bytes_at(mapped(s, out_buffer), 4 * ow * oh))
+
 ////////////////////////////////////////////////////////////////
 // presenting to windows
 ////////////////////////////////////////////////////////////////
@@ -1484,12 +1514,18 @@ pub fn present(t: int, w: int, h: int, color: int, pixels: list[int], ops: list[
             give_up()
             ret err(message)
 
+// Counts a frame drawn for a window, which is an error if it is the one `STONE_GUI_GPU_FAIL`
+// makes fail.
+fn count_frame(s: int) -> result[int, str]:
+    made = field(s, at_frames) + 1
+    keep(s, at_frames, made)
+    if made == field(s, at_fail_at):
+        ret err("STONE_GUI_GPU_FAIL={made} made this frame fail")
+    ret ok(made)
+
 // Presents as `present` does, in the state block `s`.
 fn present_in(s: int, t: int, w: int, h: int, color: int, pixels: list[int], ops: list[int], sources: list[int], starts: list[int], dpi: int) -> result[int, str]:
-    made = field(s, at_presents) + 1
-    keep(s, at_presents, made)
-    if made == field(s, at_fail_at):
-        ret err("STONE_GUI_GPU_FAIL={made} made this present fail")
+    count_frame(s)?
     // VkSurfaceCapabilitiesKHR: minImageCount 0, maxImageCount 4, currentExtent 8,
     // minImageExtent 16, maxImageExtent 24, maxImageArrayLayers 32, supportedTransforms 36,
     // currentTransform 40, supportedCompositeAlpha 44, supportedUsageFlags 48

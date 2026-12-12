@@ -44,7 +44,7 @@ pub const SYS_MODULE: &str = "gpu_sys";
 /// What the internal module is for.
 pub const SYS_MODULE_DOC: &str = "The system calls and raw memory behind GPU kernels.";
 
-pub static SYS_DOCS: [BuiltinDoc; 30] = [
+pub static SYS_DOCS: [BuiltinDoc; 31] = [
     BuiltinDoc {
         name: "gpu_sys.close",
         signature: "gpu_sys.close(fd: int)",
@@ -163,6 +163,12 @@ pub static SYS_DOCS: [BuiltinDoc; 30] = [
                     int, width: int)",
         description: "Writes the `count` values of `values` from `start`, which must be within \
                       it, from `address` on: each its low 4 bytes if `width` is 4, or all 8.",
+    },
+    BuiltinDoc {
+        name: "gpu_sys.bytes_at",
+        signature: "gpu_sys.bytes_at(address: int, count: int) -> bytes",
+        description: "Returns the `count` bytes from `address` on, or none if `count` is not \
+                      positive.",
     },
     BuiltinDoc {
         name: "gpu_sys.symbol",

@@ -306,21 +306,43 @@ impl link:
     // was. With Present, the image goes into a pixmap that the server puts on the window at its
     // next vblank.
     fn show(self, pixels: list[int], canvas_width: int, canvas_height: int):
-        // the image in the screen's pixels, as far as the canvas reaches into the window, which
-        // is the canvas itself at 100%
+        size = self.image_size(canvas_width, canvas_height)
+        width = size[0]
+        height = size[1]
+        if width <= 0:
+            ret
+        rows = height.min(32767)
+        image = b""
+        if width == canvas_width and height == canvas_height:
+            image = gui_sys.pack(pixels, 0, width * rows, self.format())
+        else:
+            image = gui_sys.pack_scaled(pixels, canvas_width, canvas_height, width, height, self.format())
+        self.show_image(image, width, height)
+
+    // The size of the image `show` puts in the window for a canvas `canvas_width` by
+    // `canvas_height`: the canvas in the screen's pixels, as far as it reaches into the window,
+    // which is the canvas itself at 100%. It is 0 by 0 when the window shows nothing.
+    fn image_size(self, canvas_width: int, canvas_height: int) -> tuple[int, int]:
         width = reach(canvas_width, self.extent[0], self.screen[0])
         height = reach(canvas_height, self.extent[1], self.screen[1])
         if not self.open or width <= 0 or width > 32767 or height <= 0:
+            ret (0, 0)
+        ret (width, height)
+
+    // How `gui_sys.pack` must lay the window's pixels out: format 0, or 1 on a server that puts
+    // the most significant byte first.
+    fn format(self) -> int:
+        if self.setup.msb:
+            ret 1
+        ret 0
+
+    // Shows the image `width` by `height` that `image_size` gave, its pixels packed in `format`,
+    // as `show` does. Rows past 32767 are left out.
+    fn show_image(self, image: bytes, width: int, height: int):
+        if not self.open or width <= 0 or height <= 0:
             ret
         rows = height.min(32767)
-        format = 0
-        if self.setup.msb:
-            format = 1
-        image = b""
-        if width == canvas_width and height == canvas_height:
-            image = gui_sys.pack(pixels, 0, width * rows, format)
-        else:
-            image = gui_sys.pack_scaled(pixels, canvas_width, canvas_height, width, height, format)
+        if image.len() > width * rows * 4:
             image = image[:width * rows * 4]
         drawable = self.setup.id
         pixmap = -1

@@ -17,6 +17,7 @@
 // built for another system none of the Win32.
 
 use gui_sys
+use gui_vk
 use gui_wayland
 use gui_win32
 use gui_x11
@@ -450,7 +451,31 @@ pub fn open(title: str, width: int, height: int) -> result[window, str]:
         win = gui_win32.open(title, width, height, forced)?
         ret ok(window(wayland=false, x=[], wl=[], win=[win], due=time.clock()))
     else:
+        if gui_sys.gpu():
+            if os.env("STONE_GUI_GPU").unwrap_or("") == "require":
+                // a GPU that must draw the window starts before it opens
+                match gui_vk.start():
+                    case ok(_):
+                        ret open_display(title, width, height, choice, forced)
+                    case err(reason):
+                        ret err("cannot draw on a GPU: {reason}")
         ret open_display(title, width, height, choice, forced)
+
+// The image of `c` that the GPU draws for an X11 or Wayland window, `size` of the screen's pixels,
+// as `gui_sys.pack_scaled` lays it out in format 0, or no bytes if the processor must draw it:
+// when `size` is empty, when the canvas is too big for the GPU, or when the GPU failed (now or
+// before) and `STONE_GUI_GPU` does not require it, which makes that an error.
+fn gpu_image(c: canvas, size: tuple[int, int]) -> result[bytes, str]:
+    if size[0] <= 0 or size[1] <= 0:
+        ret ok(b"")
+    flat = c._flat_sources()
+    match gui_vk.read_back(c.width, c.height, c._color, c._pixels, c._ops, flat[0], flat[1], size[0], size[1]):
+        case ok(image):
+            ret ok(image)
+        case err(reason):
+            if os.env("STONE_GUI_GPU").unwrap_or("") == "require":
+                ret err("the GPU failed: {reason}")
+            ret ok(b"")
 
 // The scale `STONE_GUI_SCALE` sets, or 0.0 if it is not set, for the system's.
 fn forced_scale() -> result[float, str]:
@@ -578,8 +603,36 @@ impl window:
                     ret
             self.win[0].show(c._settled(), c.width, c.height)
         elif self.wayland:
+            if gui_sys.gpu():
+                // the GPU draws the operations itself, and the image comes back to be sent
+                i = self.wl[0].free_buffer()
+                if i < 0:
+                    ret
+                size = self.wl[0].image_size(c.width, c.height)
+                match gpu_image(c, size):
+                    case ok(image):
+                        if image.len() > 0:
+                            self.wl[0].show_image(i, image, size[0], size[1])
+                        else:
+                            self.wl[0].show_in(i, c._settled(), c.width, c.height)
+                    case err(reason):
+                        self.wl[0].fail(reason)
+                ret
             self.wl[0].show(c._settled(), c.width, c.height)
         else:
+            if gui_sys.gpu():
+                // the GPU's image is format 0, which a server putting the most significant
+                // byte first cannot take
+                if self.x[0].format() == 0:
+                    size = self.x[0].image_size(c.width, c.height)
+                    match gpu_image(c, size):
+                        case ok(image):
+                            if image.len() > 0:
+                                self.x[0].show_image(image, size[0], size[1])
+                                ret
+                        case err(reason):
+                            self.x[0].fail(reason)
+                            ret
             self.x[0].show(c._settled(), c.width, c.height)
 
     // Sets the title the window's frame shows.

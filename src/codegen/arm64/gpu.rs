@@ -1,6 +1,7 @@
 //! [`gpu_sys_runtime`] emits the routines behind the internal `gpu_sys` module on Linux, as
 //! [`x64::gpu::gpu_sys_runtime`](crate::codegen::x64::gpu::gpu_sys_runtime) does.
 
+use super::{pop_frame, push_frame};
 use crate::codegen::AssemblyGenerator;
 
 /// Emits the `gpu_sys` routines among `labels`, each taking its arguments in `x0`-`x5` and giving
@@ -55,6 +56,24 @@ pub fn gpu_sys_runtime(r#gen: &mut dyn AssemblyGenerator, labels: &[&str], recor
             "stone.gpu_peek64" | "stone.gpu_peek_float" => &["\tldr\tx0, [x0]"],
             "stone.gpu_poke32" => &["\tstr\tw1, [x0]"],
             "stone.gpu_poke64" | "stone.gpu_poke_float" => &["\tstr\tx1, [x0]"],
+            "stone.gpu_bytes_at" => {
+                // x0 is the address and x1 the count, which x19 and x20 keep across
+                // stone.str_new, and x21 the new bytes
+                let saved = ["x19", "x20", "x21", "x22"];
+                r#gen.emit(&format!("{label}:"));
+                push_frame(r#gen, &saved);
+                r#gen.emit("\tmov\tx19, x0");
+                r#gen.emit("\tcmp\tx1, #0");
+                r#gen.emit("\tcsel\tx20, x1, xzr, gt");
+                r#gen.emit("\tmov\tx0, x20");
+                r#gen.emit("\tbl\tstone.str_new");
+                r#gen.emit("\tmov\tx21, x0");
+                r#gen.emit("\tmov\tx9, x0");
+                super::builtins::copy_bytes(r#gen, "x9", "x19", "x20", ".Lgpu_bytes_at");
+                r#gen.emit("\tmov\tx0, x21");
+                pop_frame(r#gen, &saved);
+                continue;
+            }
             "stone.gpu_copy" => {
                 r#gen.emit(&format!("{label}:"));
                 super::builtins::copy_bytes(r#gen, "x0", "x1", "x2", ".Lgpu_copy");
@@ -364,7 +383,7 @@ mod tests {
             .map(|(_, label)| *label)
             .filter(|label| label.starts_with("stone.gpu_"))
             .collect::<Vec<_>>();
-        assert_eq!(labels.len(), 29);
+        assert_eq!(labels.len(), 30);
         gpu_sys_runtime(&mut generator, &labels, 2);
         let text = &generator.output;
         for piece in [
@@ -372,6 +391,7 @@ mod tests {
             "stone.gpu_munmap:\n\tmov\tx8, #215\n\tsvc\t#0\n\tret\n",
             "stone.gpu_close:\n\tmov\tx8, #57\n\tsvc\t#0\n\tret\n",
             "stone.gpu_peek32:\n\tldr\tw0, [x0]\n\tret\n",
+            "\tbl\tstone.str_new\n\tmov\tx21, x0\n\tmov\tx9, x0\n.Lgpu_bytes_at:\n",
             "stone.gpu_poke64:\n\tstr\tx1, [x0]\n\tret\n",
             "stone.gpu_get_slot:\n\tadrp\tx16, stone.gpu_slot\n",
             "stone.gpu_get_gui_slot:\n\tadrp\tx16, stone.gpu_gui_slot\n",

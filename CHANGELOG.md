@@ -30,8 +30,9 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
   call the method, or make a value of the struct (error `E0054`).
 - `gui.from_pixels(width, height, pixels)` makes a canvas of given pixels, and `c.pixels()`
   returns a canvas's pixels.
-- Built programs on Windows draw their windows' canvases on the GPU through Vulkan, and present
-  each frame with a swapchain, drawing the same pixels as the processor does. `STONE_GUI_GPU`
+- Built programs on Windows and Linux draw their windows' canvases on the GPU through Vulkan,
+  drawing the same pixels as the processor does: on Windows they present each frame with a
+  swapchain, and on Linux they read it back and send it as before. `STONE_GUI_GPU`
   chooses: unset, a hardware GPU if there is one; `off`, the processor; `require`, any Vulkan
   device, or `gui.open` fails. A GPU that fails leaves the window drawing on the processor.
 

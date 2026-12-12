@@ -10380,6 +10380,7 @@ impl Inference {
             | "gpu_sys.gui_state"
             | "gpu_sys.set_gui_state"
             | "gpu_sys.store_ints"
+            | "gpu_sys.bytes_at"
             | "gpu_sys.symbol"
             | "gpu_sys.call"
             | "gpu_sys.peek_float"
@@ -10411,6 +10412,7 @@ impl Inference {
                         ],
                         Ty::Unit,
                     ),
+                    "gpu_sys.bytes_at" => (ints(2), Ty::Bytes),
                     "gpu_sys.mmap" => (ints(6), Ty::Int),
                     "gpu_sys.munmap" | "gpu_sys.poke32" | "gpu_sys.poke64" => (ints(2), Ty::Unit),
                     "gpu_sys.peek32" | "gpu_sys.peek64" => (ints(1), Ty::Int),

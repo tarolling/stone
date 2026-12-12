@@ -81,9 +81,11 @@ fn the_vulkan_module_checks_without_errors_or_warnings() {
 }
 
 /// The start of a program that draws scenes both with `gui`'s canvases and with `gui_vk`, each
-/// scene printing three lines: the canvas's pixels, the GPU's at the canvas's size, and the
-/// GPU's scaled to another size.
+/// scene printing four lines: the canvas's pixels, the GPU's at the canvas's size, the
+/// GPU's scaled to another size, and whether `read_back` gives the bytes `pack_scaled` does of
+/// the canvas at that size.
 const SCENES_PRELUDE: &str = "use gui
+use gui_sys
 use gui_vk
 
 fn masked(xs: list[int]) -> list[int]:
@@ -118,6 +120,11 @@ fn scene(c: gui.canvas, color: int, pixels: list[int], ops: list[int], sources: 
     print(masked(c.pixels()))
     show(gui_vk.render(c.width, c.height, color, pixels, ops, sources, starts, c.width, c.height))
     show(gui_vk.render(c.width, c.height, color, pixels, ops, sources, starts, ow, oh))
+    match gui_vk.read_back(c.width, c.height, color, pixels, ops, sources, starts, ow, oh):
+        case ok(image):
+            print(image == gui_sys.pack_scaled(c.pixels(), c.width, c.height, ow, oh, 0))
+        case err(message):
+            print(\"no gpu: {message}\")
 
 ";
 
@@ -257,11 +264,12 @@ fn the_gpu_draws_every_pixel_of_a_canvas_as_the_processor_does() {
         return;
     }
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 3 * 40, "{stdout}");
+    assert_eq!(lines.len(), 4 * 40, "{stdout}");
     let calls: Vec<&str> = source.lines().filter(|l| l.starts_with("scene(")).collect();
-    for (scene, chunk) in lines.chunks(3).enumerate() {
+    for (scene, chunk) in lines.chunks(4).enumerate() {
         let (canvas, drawn, scaled) = (parse(chunk[0]), parse(chunk[1]), parse(chunk[2]));
         assert_eq!(drawn, canvas, "scene {scene}: {}", calls[scene]);
+        assert_eq!(chunk[3], "true", "scene {scene}'s bytes read back");
         // the size of the canvas and the scaled size come from the scene's call
         let call = calls[scene];
         let numbers: Vec<i64> = call[..call.len() - 1]

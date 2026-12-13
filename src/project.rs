@@ -361,6 +361,9 @@ pub struct Linked {
     pub tests: Vec<Test>,
     /// The level of each lint, from the `[lints]` table of the program's `stone.toml`.
     pub lints: crate::lint::Levels,
+    /// The files each file's `use` statements load, by file, such as `[util]` for an entry file
+    /// that has `use util.pad`. The prelude, which every file uses, is not among them.
+    pub file_uses: Vec<Vec<FileId>>,
 }
 
 /// A test block of a file, such as `test "adds one":`, which linking makes a function of
@@ -526,6 +529,8 @@ fn link_requiring(
         modules: vec![],
         by_name: HashMap::new(),
         uses: vec![],
+        file_uses: vec![],
+        found: vec![],
         own: HashSet::new(),
         packages: vec![Package {
             root: root.to_path_buf(),
@@ -650,6 +655,10 @@ struct Loader<'a> {
     by_name: HashMap<String, FileId>,
     /// Each file's `use` statements, in order.
     uses: Vec<Vec<Use>>,
+    /// The files each file's `use` statements load, by file.
+    file_uses: Vec<Vec<FileId>>,
+    /// The files [`Loader::module`] returned since [`Loader::resolve_uses`] began.
+    found: Vec<FileId>,
     /// The files that are part of stone, written in stone, such as `net`'s, which alone may use
     /// the internal builtin modules.
     own: HashSet<FileId>,
@@ -713,6 +722,7 @@ impl Loader<'_> {
         });
         self.modules.push(parsed);
         self.uses.push(vec![]);
+        self.file_uses.push(vec![]);
         self.file_package.push(package);
         id
     }
@@ -730,6 +740,7 @@ impl Loader<'_> {
         });
         self.modules.push(Mod::Module { body: vec![] });
         self.uses.push(vec![]);
+        self.file_uses.push(vec![]);
         self.file_package.push(0);
         id
     }
@@ -1043,6 +1054,13 @@ impl Loader<'_> {
     ///
     /// For example, `["geometry", "shapes"]` loads `<root>/geometry/shapes.stn`.
     fn module(&mut self, package: usize, names: &[String], builtin: bool) -> Option<FileId> {
+        let found = self.load_module(package, names, builtin)?;
+        self.found.push(found);
+        Some(found)
+    }
+
+    /// Does what [`Loader::module`] does, without noting the file it returns.
+    fn load_module(&mut self, package: usize, names: &[String], builtin: bool) -> Option<FileId> {
         // a module written in stone has no file of the program, and no modules inside it
         if builtin && let Some(source) = crate::stdlib::source_module(&names[0]) {
             if names.len() != 1 {
@@ -1085,6 +1103,7 @@ impl Loader<'_> {
 
     /// Resolves the `use` statements at the top level of `file`, loading the modules they name.
     fn resolve_uses(&mut self, file: FileId) {
+        self.found.clear();
         let Mod::Module { body } = &self.modules[file.0 as usize];
         let uses: Vec<Stmt> = body
             .iter()
@@ -1131,6 +1150,11 @@ impl Loader<'_> {
                 target,
             });
         }
+        let mut found = std::mem::take(&mut self.found);
+        found.sort();
+        found.dedup();
+        found.retain(|&id| id != file);
+        self.file_uses[file.0 as usize] = found;
     }
 
     /// Finds what a `use` path in `file` names: a module file if there is one, otherwise a public
@@ -1688,6 +1712,7 @@ impl Loader<'_> {
             lints: self.lints,
             packages,
             tests: self.tests,
+            file_uses: self.file_uses,
         }
     }
 }

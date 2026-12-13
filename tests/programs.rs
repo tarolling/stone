@@ -521,7 +521,7 @@ fn execute(program: &Path, backend: Backend) -> Result<Outcome, String> {
             }
             if matches!(backend, Backend::Cached) && build.stderr.contains("cache misses") {
                 return Err(format!(
-                    "the second build optimized functions the first kept:\n{}",
+                    "the second build parsed, checked, or optimized again what the first kept:\n{}",
                     build.stderr
                 ));
             }

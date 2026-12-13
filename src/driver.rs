@@ -17,6 +17,7 @@ use crate::interpreter::{Exit, Interpreter, Limits};
 use crate::lexer::Lexer;
 use crate::parser::Parser;
 use crate::project::{self, DEFAULT_ENTRY, Linked, MapSources, SourceMap, Sources};
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -140,7 +141,10 @@ pub fn check_linked_cached(
     sources: &dyn Sources,
     cache: Option<&codegen::cache::Cache>,
 ) -> (SourceMap, Result<Checked, Diagnostics>) {
-    let _ = cache;
+    let keys = match cache {
+        Some(_) => crate::checker::facts::keys(&linked),
+        None => HashMap::new(),
+    };
     let lock_error = write_lock(&linked, sources);
     let Linked {
         module,
@@ -155,7 +159,10 @@ pub fn check_linked_cached(
         return (sources, Err(Diagnostics(diagnostics)));
     }
     let mut analysis = crate::timing::time("check", || {
-        let mut analysis = TypeChecker::new().analyze(&module);
+        let mut analysis = match cache {
+            Some(cache) => check_with(&module, &sources, &keys, cache),
+            None => TypeChecker::new().analyze(&module),
+        };
         add_lints(&module, &mut analysis, &sources);
         analysis
     });
@@ -172,6 +179,78 @@ pub fn check_linked_cached(
         tests,
     };
     (sources, Ok(checked))
+}
+
+/// Checks `module` with the facts `cache` holds for each library file whose key `keys` gives,
+/// checking the others' bodies and keeping the facts of each such file the check found no
+/// problem in. With the cache's `verify`, it checks the whole program again and fails if the
+/// two checks differ.
+fn check_with(
+    module: &Mod,
+    sources: &SourceMap,
+    keys: &HashMap<crate::span::FileId, [u8; 16]>,
+    cache: &codegen::cache::Cache,
+) -> Analysis {
+    use crate::checker::facts;
+    use crate::span::FileId;
+    let name = |id: FileId| -> Option<String> {
+        match id {
+            FileId::PRELUDE => Some("<prelude>".to_string()),
+            FileId::ENTRY => None,
+            id => Some(sources.file(id).module.clone()),
+        }
+    };
+    let ids: HashMap<&str, FileId> = sources
+        .files()
+        .filter(|(id, file)| *id != FileId::ENTRY && !file.is_package_file())
+        .map(|(id, file)| (file.module.as_str(), id))
+        .chain([("<prelude>", FileId::PRELUDE)])
+        .collect();
+    let id = |text: &str| ids.get(text).copied();
+    let mut cached = HashMap::new();
+    let mut missed = HashSet::new();
+    for (&file, key) in keys {
+        match cache
+            .get(key)
+            .and_then(|bytes| facts::decode(&bytes, file, &id))
+        {
+            Some(found) => {
+                cached.insert(file, found);
+            }
+            None => {
+                missed.insert(file);
+            }
+        }
+    }
+    if !cached.is_empty() {
+        crate::timing::count("check cache hits", cached.len() as u64);
+    }
+    if !missed.is_empty() {
+        crate::timing::count("check cache misses", missed.len() as u64);
+    }
+    let any_cached = !cached.is_empty();
+    let mut analysis = TypeChecker::new().analyze_cached(module, cached, missed);
+    for (file, found) in std::mem::take(&mut analysis.facts) {
+        // a file's warnings come from checking its bodies, which a hit skips
+        if analysis.diagnostics.iter().any(|d| d.span.file == file) {
+            continue;
+        }
+        if let Some(bytes) = facts::encode(&found, file, &name) {
+            cache.put(keys[&file], bytes);
+        }
+    }
+    if cache.verify && any_cached {
+        let full = TypeChecker::new().analyze(module);
+        if let Some(field) = facts::difference(&full, &analysis) {
+            let at = crate::span::Span::empty(crate::span::Pos::new(1, 1));
+            let message = format!("compiler bug: the checker's cache kept other facts ({field})");
+            let mut full = full;
+            full.diagnostics
+                .push(crate::explain::Code::Mismatch.error(at, message));
+            return full;
+        }
+    }
+    analysis
 }
 
 /// Writes the `stone.lock` that linking found should change, if the program linked without
@@ -1097,7 +1176,7 @@ u = net.connect_unix(\"/tmp/x\")
             Target::X64_WINDOWS,
             Subsystem::Console,
             &Gpu::default(),
-            false,
+            None,
         );
         assert!(built.is_err());
         assert!(!output.exists());

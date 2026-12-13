@@ -23,7 +23,7 @@ pub const MAGIC: &[u8; 8] = b"STONEOPT";
 
 /// The version of the segment layout and of everything in its entries: the IR codec's encoding
 /// and how keys are made. Changing either changes it, so old segments are never read.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// The bytes of the header.
 pub const HEADER_SIZE: usize = 16;
@@ -111,6 +111,12 @@ pub fn read_index(file: &mut impl Read, size: u64) -> Option<Vec<(Key, Place)>> 
 /// segment is gone or the bytes fail their check.
 pub fn read_entry(path: &Path, place: Place) -> Option<Vec<u8>> {
     let mut file = std::fs::File::open(path).ok()?;
+    read_entry_from(&mut file, place)
+}
+
+/// Returns the bytes of the entry at `place` of the open segment `file`, or `None` if they cannot
+/// be read or fail their check.
+pub fn read_entry_from(file: &mut (impl Read + Seek), place: Place) -> Option<Vec<u8>> {
     file.seek(SeekFrom::Start(u64::from(place.offset))).ok()?;
     let mut bytes = vec![0; place.length as usize];
     file.read_exact(&mut bytes).ok()?;

@@ -33,7 +33,7 @@ pub(super) fn run_internal(source: &str, required: &[&str], env: &[(&str, &str)]
         crate::codegen::Target::host().unwrap(),
         crate::codegen::pe::Subsystem::Console,
         &crate::driver::Gpu::default(),
-        false,
+        None,
     )
     .unwrap();
     let output = std::process::Command::new(&exe)

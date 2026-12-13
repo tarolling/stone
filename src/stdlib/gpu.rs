@@ -383,7 +383,7 @@ mod tests {
             target,
             crate::codegen::pe::Subsystem::Console,
             &crate::driver::Gpu::default(),
-            false,
+            None,
         )
         .unwrap();
         let output = match qemu {

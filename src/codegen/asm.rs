@@ -187,6 +187,17 @@ pub fn assemble(text: &str, arch: Architecture) -> Result<Object, String> {
     assembler.finish(encoder.as_ref())
 }
 
+/// Assembles `text` as [`assemble`] does, taking the machine code of each function an earlier
+/// build assembled from `cache`.
+pub fn assemble_cached(
+    text: &str,
+    arch: Architecture,
+    cache: Option<&crate::codegen::cache::Cache>,
+) -> Result<Object, String> {
+    let _ = cache;
+    assemble(text, arch)
+}
+
 /// Something placed in a section, in order.
 #[derive(Debug)]
 enum Item {

@@ -22,6 +22,7 @@ pub mod lean;
 pub mod liveness;
 pub mod lower;
 pub mod opt;
+pub mod reach;
 pub mod stats;
 pub mod trig;
 pub mod webs;

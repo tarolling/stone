@@ -1,0 +1,51 @@
+// a trait value nothing else holds is changed in place, and one held twice is copied first
+
+trait Counter:
+    fn bump(self, by: int) -> int:
+        self = self
+        ret by
+    fn total(self) -> int
+
+struct Tally:
+    n: int
+    seen: list[int]
+
+struct Word:
+    text: str
+
+impl Counter for Tally:
+    fn bump(self, by: int) -> int:
+        self.n += by
+        self.seen.append(by)
+        ret self.n
+    fn total(self) -> int:
+        ret self.n
+
+impl Counter for Word:
+    fn bump(self, by: int) -> int:
+        self.text += "{by}"
+        ret self.text.len()
+    fn total(self) -> int:
+        ret self.text.len()
+
+c = Counter(Tally(n=0, seen=[]))
+last = 0
+for i in range(100000):
+    last = c.bump(1)
+print(last, c.total())
+
+// a copy taken halfway keeps what it held
+w = Counter(Word(text=""))
+kept = w
+for i in range(5):
+    w.bump(i)
+    if i == 2:
+        kept = w
+print(w, kept)
+
+// elements of a list change in place too, each on its own
+xs = [Counter(Tally(n=0, seen=[])), Word(text="a")]
+for round in range(3):
+    for i in range(xs.len()):
+        xs[i].bump(round + 1)
+print(xs)

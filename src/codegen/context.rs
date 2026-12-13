@@ -9,6 +9,7 @@ use crate::checker::{Analysis, Structs, Type, TypeChecker, variants};
 use crate::codegen::ir::inline::inline;
 use crate::codegen::ir::lower::{TABLE_ENTRY, lower_with};
 use crate::codegen::ir::opt::{Options, optimize_cached};
+use crate::codegen::ir::reach::remove_unreachable;
 use crate::codegen::ir::stats;
 use crate::codegen::ir::trig;
 use crate::codegen::ir::{Callee, Inst, Program};
@@ -683,6 +684,8 @@ impl Context {
         self.program = crate::timing::time("lower", || {
             lower_with(module, &self.analysis, os, self.gpu_launch, tests)
         })?;
+        // every function of the entry file is lowered, but only what main reaches is built
+        remove_unreachable(&mut self.program);
         crate::timing::time("inline", || {
             for function in &mut self.program.functions {
                 trig::share(function);

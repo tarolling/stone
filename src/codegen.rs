@@ -775,6 +775,23 @@ os.exit(0)
     }
 
     #[test]
+    fn functions_nothing_calls_are_not_built() {
+        let module = crate::driver::parse(
+            "fn shout(s: str) -> str:\n    ret s.upper()\n\n\
+             fn idle(n: int) -> int:\n    print(shout(\"x\"))\n    ret idle(n - 1)\n\n\
+             fn twice(n: int) -> int:\n    ret n * 2\n\n\
+             print(twice(3))\n",
+        )
+        .unwrap();
+        for target in [Target::X64_LINUX, Target::ARM64_LINUX] {
+            let assembly = target.generator().assemble(&module).unwrap();
+            for label in ["fn.idle:", "fn.shout:", "stone.str_upper:"] {
+                assert!(!assembly.contains(label), "{label} in\n{assembly}");
+            }
+        }
+    }
+
+    #[test]
     fn the_leak_check_reports_how_many_objects_were_never_freed() {
         let module = crate::driver::parse("xs = [\"a\"]\nprint(xs)\n").unwrap();
         let target = Target::host().unwrap();

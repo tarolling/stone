@@ -1085,8 +1085,17 @@ pub fn memory_runtime(r#gen: &mut dyn AssemblyGenerator, enums: bool) {
 /// closes first, through `net::free_handle`, before the tag becomes the queue's link.
 ///
 /// With `sockets` a handle may be a socket or listener, and with `tasks` a task (`thread_block::task::TAG`), which `.Lfree_task` joins.
-pub fn enum_runtime(r#gen: &mut dyn AssemblyGenerator, sockets: bool, tasks: bool) {
+pub fn enum_runtime(r#gen: &mut dyn AssemblyGenerator, sockets: bool, tasks: bool, unique: bool) {
     let handles = sockets || tasks;
+    // whether nothing but its holder refers to the value x0, 1 or 0, so a trait value's method
+    // can change it in place; a shared value's count is negative
+    if unique {
+        r#gen.emit("stone.enum_unique:");
+        r#gen.emit("\tldur\tx16, [x0, #-8]");
+        r#gen.emit("\tcmp\tx16, #1");
+        r#gen.emit("\tcset\tx0, eq");
+        r#gen.emit("\tret");
+    }
     // x19 holds the tag and x20 the kinds while stone.alloc runs
     r#gen.emit("stone.enum_new:");
     push_frame(r#gen, &["x19", "x20"]);

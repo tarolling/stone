@@ -638,8 +638,23 @@ pub fn memory_runtime(r#gen: &mut dyn AssemblyGenerator, enums: bool) {
 /// A value whose tag is negative is a handle, closed first, before the tag becomes the queue's
 /// link: with `sockets`, a socket or listener, whose descriptor `net::free_handle` closes, and
 /// with `windows`, a Windows window, which `gui_windows::free_handle` closes.
-pub fn enum_runtime(r#gen: &mut dyn AssemblyGenerator, sockets: bool, windows: bool, tasks: bool) {
+pub fn enum_runtime(
+    r#gen: &mut dyn AssemblyGenerator,
+    sockets: bool,
+    windows: bool,
+    tasks: bool,
+    unique: bool,
+) {
     let handles = sockets || windows || tasks;
+    // whether nothing but its holder refers to the value rdi, 1 or 0, so a trait value's method
+    // can change it in place; a shared value's count is negative
+    if unique {
+        r#gen.emit("stone.enum_unique:");
+        r#gen.emit("\txor\teax, eax");
+        r#gen.emit("\tcmp\tQWORD PTR [rdi - 8], 1");
+        r#gen.emit("\tsete\tal");
+        r#gen.emit("\tret");
+    }
     r#gen.emit("stone.enum_new:");
     r#gen.emit("\tpush\trdi");
     r#gen.emit("\tpush\trsi");

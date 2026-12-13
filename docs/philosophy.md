@@ -399,10 +399,17 @@ as lowered (with spans written as indices, so moving code changes nothing) and b
 function it calls promises its callers, and any later build of any program takes it from there.
 Editing one function optimizes it again, plus its callers only if its promises changed, so a
 large file costs no more than a small one, and a program that uses `json` spends 5 ms
-optimizing where it spent about 400, building in about 70 ms. The front end still checks the whole program each time,
-which is fast for a program's own code but is most of a build that uses `gui`, and every build
-emits and assembles its runtime again, about 20 ms; caching a library's checked form and each
-function's machine code are next steps.
+optimizing where it spent about 400, building in about 70 ms. The same cache keeps each file's parse, each
+library's checked form (what checking its function bodies found, which a later check merges
+in place of checking them, finding again which impls a call through a bound reaches in the
+program at hand), and the machine code of each function and runtime routine (with the labels
+the build numbers renamed, so an edit elsewhere keeps it). A rebuild after editing a program's
+own file parses and checks only that file and assembles only the functions that changed: for a
+program that uses `gui`, PHIL_NUMBERS. What every build still does whole is lowering,
+now the largest part of a rebuild, emitting assembly text, and the checker's passes over the
+whole program (declaring every file's types and functions, and the checks of every
+expression's type); caching lowered functions, and a faster parser for a program's own large
+files (it backtracks, at about 26 µs a line), are next steps.
 
 ## Errors like Rust
 

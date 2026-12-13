@@ -15,6 +15,7 @@ use super::{Assembler, Encoder, FixupKind, Item, LocalFixup, Section, encoder, i
 use crate::codegen::Architecture;
 use crate::codegen::cache::{Cache, key};
 use crate::codegen::ir::codec::{Reader, Spans, Writer};
+use std::collections::HashMap;
 
 /// The fewest lines a chunk has, so a run of short routines is looked up as one.
 const MIN_LINES: usize = 16;
@@ -119,54 +120,51 @@ fn chunks(lines: &[&str], comment: &str) -> Vec<std::ops::Range<usize>> {
 ///
 /// For example, `jmp .Lret_7` then `.Lret_7:` gives `jmp .L0` then `.L0:`, and `[".Lret_7"]`.
 fn canonical(lines: &[&str]) -> (String, Vec<String>) {
+    use std::fmt::Write;
     let mut text = String::with_capacity(lines.iter().map(|l| l.len() + 1).sum());
     let mut names: Vec<String> = vec![];
-    let symbol = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+    let mut index: HashMap<&str, usize> = HashMap::new();
+    // a byte of a letter outside ASCII counts as part of a name, as `is_symbol` takes them
+    let symbol = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b >= 0x80;
     for line in lines {
-        let mut quoted = false;
-        let mut escaped = false;
-        let mut rest = *line;
-        while let Some(c) = rest.chars().next() {
-            if quoted {
-                if escaped {
-                    escaped = false;
-                } else if c == '\\' {
-                    escaped = true;
-                } else if c == '"' {
-                    quoted = false;
-                }
-                text.push(c);
-                rest = &rest[c.len_utf8()..];
-                continue;
-            }
-            if c == '"' {
-                quoted = true;
-            }
-            let previous = text.chars().next_back();
-            if rest.starts_with(".L") && !previous.is_some_and(symbol) {
-                let end = rest.find(|c: char| !symbol(c)).unwrap_or(rest.len());
-                let name = &rest[..end];
-                let index = match names.iter().position(|n| n == name) {
-                    Some(index) => index,
-                    None => {
-                        names.push(name.to_string());
-                        names.len() - 1
-                    }
-                };
-                text.push_str(&format!(".L{index}"));
-                rest = &rest[end..];
-                continue;
-            }
-            // a name is copied whole, so `.L` inside one, as in `fn.Lx`, stays
-            if symbol(c) {
-                let end = rest.find(|c: char| !symbol(c)).unwrap_or(rest.len());
-                text.push_str(&rest[..end]);
-                rest = &rest[end..];
-                continue;
-            }
-            text.push(c);
-            rest = &rest[c.len_utf8()..];
+        if !line.contains(".L") {
+            text.push_str(line);
+            text.push('\n');
+            continue;
         }
+        let bytes = line.as_bytes();
+        let (mut i, mut copied, mut quoted) = (0, 0, false);
+        while i < bytes.len() {
+            let b = bytes[i];
+            if quoted {
+                match b {
+                    b'\\' => i += 1,
+                    b'"' => quoted = false,
+                    _ => {}
+                }
+                i += 1;
+                continue;
+            }
+            // only a name's start counts, so `.L` inside one, as in `fn.Lx`, stays
+            if b == b'.' && bytes.get(i + 1) == Some(&b'L') && (i == 0 || !symbol(bytes[i - 1])) {
+                let end = bytes[i..]
+                    .iter()
+                    .position(|&c| !symbol(c))
+                    .map_or(bytes.len(), |n| i + n);
+                let name = &line[i..end];
+                let n = *index.entry(name).or_insert_with(|| {
+                    names.push(name.to_string());
+                    names.len() - 1
+                });
+                text.push_str(&line[copied..i]);
+                let _ = write!(text, ".L{n}");
+                (i, copied) = (end, end);
+                continue;
+            }
+            quoted = b == b'"';
+            i += 1;
+        }
+        text.push_str(&line[copied..]);
         text.push('\n');
     }
     (text, names)

@@ -119,6 +119,8 @@ On 2026-11-07, timed against the same compiler with every enum kept as an object
 
 On 2026-12-03, timed against the previous binary in the same session, pinned to one core (median of 9): `json_records` took 496 ms rather than 650 ms, 1.31x faster, and every other benchmark stayed within the session's noise, as the C columns moved as much. The changes, all of which `json.parse` and `json.write` exercise: a byte read whose index a loop's test keeps below the length is not checked, since the facts now know a string's or bytes' length survives every call (130 checks in loops became 95); a float exact in at most 15 digits, as each record's score is, is written without big-number arithmetic; `float(s)` makes its result without an object; each value a variable holds gets its own interval, and only a value needed after a call needs a register calls keep; and a new map key is found once. `wordcount` did not change, since nearly every store there is to a key it already holds, which `get` finds first. `stone run` grows a string in place for `s = s + t` now: 100,000 such appends took 0.02 s rather than 3.2 s.
 
+On 2026-12-13, timed against the previous binary on Windows (7 runs each, twice): reserving room before `sieve`'s loop of appends, and making its list unique once before that loop rather than on every turn, made `sieve` about 1.25x faster (720 ms to 570 ms per run). The appends were already inline and stay so.
+
 ## Where the time goes
 
 The generated assembly for each benchmark is left at `bench/target/programs/<name>-stone.s`, and `STONE_DEBUG=1` with a debug build prints each function's IR and register assignment. Values live in registers, and loop tests compare and jump directly, so the remaining gap to C comes mostly from:

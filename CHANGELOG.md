@@ -74,6 +74,9 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
   left out unused library functions, along with any runtime routines only they needed.
 - A method that changes `self` through a trait value changes the value in place when nothing
   else holds it, instead of making a new object each call.
+- A loop whose test bounds how many times it turns, and that appends to a list on every turn,
+  gives the list room for all of it before it starts, in built programs, and checks once before
+  the loop, rather than on every turn, that nothing else holds the list.
 
 ### Removed
 

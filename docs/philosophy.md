@@ -387,11 +387,12 @@ index and an element's width, prove that two elements never share a slot (in
 `for j in range(i + 1, n)`, `j - i >= 1`), so a loop that changes one element in place keeps its
 slots in registers from start to end, as C compilers do. In `nbody`, which this was meant for, the
 time goes to its square roots and divisions rather than to memory: Rust computes two turns at
-once, which these proofs allow next. The other next steps: reserving room for appends a loop's
-count bounds,
-allocating values that never escape a statement from a region freed at once (`binary_trees`),
-and choosing smaller layouts, such as bytes for a list that only holds 0 and 1, from what the
-facts show.
+once, which these proofs allow next. A loop whose test bounds how many times it turns, and
+that appends to a list on every turn, gives the list room for all of it before it starts, so it
+is never reallocated as it fills, and appending to the list itself no longer stops the loop from
+making it unique once, before it, rather than on every turn. The other next steps: allocating
+values that never escape a statement from a region freed at once (`binary_trees`), and choosing
+smaller layouts, such as bytes for a list that only holds 0 and 1, from what the facts show.
 
 Proving all this costs time at build time, which the programmer should pay once. Status: every
 function the optimizer finishes is kept in a cache in stone's home directory, keyed by its code

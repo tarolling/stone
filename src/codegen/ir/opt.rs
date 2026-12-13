@@ -74,6 +74,7 @@ mod fold;
 mod licm;
 mod promote;
 mod ranges;
+mod reserve;
 mod rows;
 
 use super::codec::{self, Reader, Spans, Writer};
@@ -503,6 +504,9 @@ fn optimize_function(function: &mut Function, options: Options, callees: &facts:
             while forward_copies(function) {}
         }
         while hoist_unique(function) {}
+        if reserve::reserve_appends(function) {
+            while hoist_unique(function) {}
+        }
         while hoist_checks(function) {}
         eliminate(function);
         while forward_copies(function) {}
@@ -1556,7 +1560,8 @@ fn loops(function: &Function, preds: &[Vec<usize>]) -> Vec<Loop> {
 ///
 /// Inside such a loop, nothing but making the list unique writes the variable, and nothing calls
 /// out, retains a value (which may be the same list), or releases the variable, so once the list
-/// is unique it stays unique for the whole loop.
+/// is unique it stays unique for the whole loop. Appending to the list itself, or reserving room
+/// in it, keeps it unique, as long as the list is not also what is appended.
 fn hoist_unique(function: &mut Function) -> bool {
     let preds = predecessors(function);
     for l in loops(function, &preds) {
@@ -1564,6 +1569,14 @@ fn hoist_unique(function: &mut Function) -> bool {
             continue;
         };
         let shares = |inst: &Inst, list: VReg| match inst {
+            // appending to the list itself keeps it unique, if it is not also the value
+            Inst::Call {
+                callee: Callee::Runtime("stone.list_append" | "stone.list_reserve"),
+                args,
+                ..
+            } if args.first() == Some(&Operand::Reg(list)) => {
+                args[1..].contains(&Operand::Reg(list))
+            }
             Inst::Call { .. } | Inst::Retain { .. } => true,
             Inst::Release { src, .. } => *src == Operand::Reg(list),
             _ => false,
@@ -2281,8 +2294,11 @@ mod tests {
     }
 
     #[test]
-    fn a_loop_that_appends_or_shares_keeps_its_uniqueness_checks() {
-        for body in ["ps.append(ps[0])", "qs = ps\n        print(qs.len())"] {
+    fn a_loop_that_shares_its_list_keeps_its_uniqueness_checks() {
+        for body in [
+            "qs = ps\n        print(qs.len())",
+            "rows = [ps]\n        print(rows.len())",
+        ] {
             let f = optimized(
                 &format!(
                     "{POINT}fn f(ps: list[P], n: int) -> list[P]:\n    for i in range(n):\n        \
@@ -2291,6 +2307,83 @@ mod tests {
                 "f",
             );
             assert!(count(&f, is_unique).0 >= 1, "{f}");
+        }
+    }
+
+    #[test]
+    fn appending_to_the_list_itself_keeps_it_unique() {
+        let f = optimized(
+            &format!(
+                "{POINT}fn f(ps: list[P], n: int) -> list[P]:\n    for i in range(n):\n        \
+                 ps[0].x += 1.0\n        ps.append(ps[0])\n    ret ps\n"
+            ),
+            "f",
+        );
+        assert_eq!(count(&f, is_unique).0, 0, "{f}");
+    }
+
+    fn is_reserve(inst: &Inst) -> bool {
+        matches!(
+            inst,
+            Inst::Call {
+                callee: Callee::Runtime("stone.list_reserve"),
+                ..
+            }
+        )
+    }
+
+    #[test]
+    fn a_loop_that_appends_on_every_turn_reserves_room_before_it() {
+        for source in [
+            "fn f(n: int) -> list[int]:\n    xs = []\n    for i in range(n):\n        \
+             xs.append(i * 2)\n    ret xs\n",
+            "fn f(xs: list[int], n: int) -> list[int]:\n    for i in range(3, n):\n        \
+             xs.append(i)\n    ret xs\n",
+            "fn f(n: int) -> list[str]:\n    xs = []\n    i = 0\n    while i < n:\n        \
+             xs.append(\"a\")\n        i += 1\n    ret xs\n",
+        ] {
+            let f = optimized(source, "f");
+            assert_eq!(count(&f, is_reserve), (0, 1), "{source}\n{f}");
+            // a string appended is retained first, which may share any list
+            if !source.contains("str") {
+                assert_eq!(count(&f, is_unique).0, 0, "{f}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_element_of_several_values_reserves_room_for_each() {
+        let f = optimized(
+            "fn f(n: int) -> list[tuple[int, str]]:\n    xs = []\n    for i in range(n):\n        \
+             xs.append((i, \"a\"))\n    ret xs\n",
+            "f",
+        );
+        let text = f.to_string();
+        assert!(
+            text.contains("stone.list_reserve(") && text.contains(", 2)"),
+            "{f}"
+        );
+    }
+
+    #[test]
+    fn a_loop_that_may_append_less_reserves_nothing() {
+        for body in [
+            "if i % 2 == 0:\n            xs.append(i)",
+            "xs.append(i)\n        if i == 5:\n            break",
+            "xs.append(i)\n        if i == 5:\n            ret xs",
+            "for j in range(i):\n            xs.append(j)",
+        ] {
+            let f = optimized(
+                &format!(
+                    "fn f(n: int) -> list[int]:\n    xs = []\n    for i in range(n):\n        \
+                     {body}\n    ret xs\n"
+                ),
+                "f",
+            );
+            let (inside, outside) = count(&f, is_reserve);
+            assert_eq!(outside, 0, "{body}\n{f}");
+            // the inner loop may reserve for itself
+            assert!(inside <= 1, "{body}\n{f}");
         }
     }
 

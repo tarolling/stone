@@ -1449,6 +1449,7 @@ fn both_backends_present_frames_alike() {
 }
 
 /// Shows three frames, printing whether the window is open after each and any `failed` event.
+#[cfg(target_os = "linux")]
 const FAILING_PROGRAM: &str = r#"use gui
 
 match gui.open("fake", 40, 30):
@@ -1465,6 +1466,8 @@ match gui.open("fake", 40, 30):
         print(reason)
 "#;
 
+// macOS builds never draw on a GPU, so there is nothing there to fail
+#[cfg(target_os = "linux")]
 #[test]
 fn a_window_whose_gpu_fails_under_require_closes_with_failed() {
     let display = FakeDisplay {

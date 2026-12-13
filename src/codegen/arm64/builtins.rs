@@ -2442,6 +2442,9 @@ pub fn list_methods(r#gen: &mut dyn AssemblyGenerator, labels: &[&str], threaded
     if labels.contains(&"stone.list_extend") {
         list_extend(r#gen);
     }
+    if labels.contains(&"stone.list_reserve") {
+        list_reserve(r#gen);
+    }
     if labels.contains(&"stone.list_reuse") {
         r#gen.emit("stone.list_reuse:");
         r#gen.emit("\tldur\tx9, [x0, #-8]");
@@ -2554,6 +2557,45 @@ fn list_insert(r#gen: &mut dyn AssemblyGenerator) {
 }
 
 /// Emits `stone.list_extend` (see [`list_methods`]).
+/// Emits `stone.list_reserve`, which takes the list in `x0`, a number of turns in `x1`, and the
+/// slots each turn appends in `x2`, and returns the list in `x0`, unique, with room for that
+/// many more slots. A count that is not positive, or past 2^32, reserves nothing and leaves the
+/// list as it is, so a loop that never runs touches nothing.
+fn list_reserve(r#gen: &mut dyn AssemblyGenerator) {
+    r#gen.emit("stone.list_reserve:");
+    r#gen.emit("\tcmp\tx1, #0");
+    r#gen.emit("\tb.le\t.Llist_reserve_none");
+    r#gen.emit("\tlsr\tx16, x1, #32");
+    r#gen.emit("\tcbnz\tx16, .Llist_reserve_none");
+    // x19 holds the slots wanted and x20 the list
+    let saved = ["x19", "x20"];
+    push_frame(r#gen, &saved);
+    r#gen.emit("\tmul\tx19, x1, x2");
+    // made unique as a change would make it, by `stone.list_copy`, which takes and returns x9
+    r#gen.emit("\tmov\tx9, x0");
+    r#gen.emit("\tldur\tx16, [x9, #-8]");
+    r#gen.emit("\tcmp\tx16, #1");
+    r#gen.emit("\tb.eq\t.Llist_reserve_unique");
+    r#gen.emit("\tbl\tstone.list_copy");
+    r#gen.emit(".Llist_reserve_unique:");
+    r#gen.emit("\tmov\tx20, x9");
+    r#gen.emit("\tldr\tx10, [x20]");
+    r#gen.emit("\tadd\tx19, x19, x10");
+    r#gen.emit("\tldr\tx10, [x20, #8]");
+    r#gen.emit("\tcmp\tx19, x10");
+    r#gen.emit("\tb.le\t.Llist_reserve_kept");
+    r#gen.emit("\tstr\tx19, [x20, #8]");
+    r#gen.emit("\tldr\tx0, [x20, #16]");
+    r#gen.emit("\tlsl\tx1, x19, #3");
+    r#gen.emit("\tbl\tstone.mem_realloc");
+    r#gen.emit("\tstr\tx0, [x20, #16]");
+    r#gen.emit(".Llist_reserve_kept:");
+    r#gen.emit("\tmov\tx0, x20");
+    pop_frame(r#gen, &saved);
+    r#gen.emit(".Llist_reserve_none:");
+    r#gen.emit("\tret");
+}
+
 fn list_extend(r#gen: &mut dyn AssemblyGenerator) {
     // x19 holds the list, x20 the other list, and x21 how many elements it adds, read before
     // growing, since the other list may be this one

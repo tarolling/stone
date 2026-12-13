@@ -1,0 +1,45 @@
+// a loop that appends on every turn gets room for all of it first, which changes nothing a
+// program can see
+
+fn squares(n: int) -> list[int]:
+    xs = []
+    for i in range(n):
+        xs.append(i * i)
+    ret xs
+
+fn more(xs: list[int], start: int, stop: int) -> list[int]:
+    for i in range(start, stop):
+        xs.append(i)
+    ret xs
+
+fn pairs(n: int) -> list[tuple[int, str]]:
+    out = []
+    i = 0
+    while i < n:
+        out.append((i, "p{i}"))
+        i += 1
+    ret out
+
+fn grid(n: int) -> list[list[int]]:
+    rows = []
+    for i in range(n):
+        row = []
+        for j in range(n):
+            row.append(i * n + j)
+        rows.append(row)
+    ret rows
+
+print(squares(5), squares(0), squares(-3))
+print(more([9], 2, 6), more([9], 6, 2))
+
+// the list was shared before the loop, so the loop changes a copy of it
+a = [1, 2]
+b = a
+for i in range(3):
+    a.append(10 + i)
+print(a, b)
+
+print(pairs(3))
+print(grid(3))
+big = squares(100000)
+print(big.len(), big[99999])

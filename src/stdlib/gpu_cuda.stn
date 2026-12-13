@@ -219,7 +219,7 @@ fn pick_module(major: int, minor: int) -> int:
 // `libcuda.so.1` through the system's dynamic loader elsewhere. Gives its handle, or 0.
 fn cuda_library() -> int:
     if gpu_sys.on_windows():
-        ret gpu_sys.nvcuda()
+        ret gpu_sys.library("nvcuda.dll")
     else:
         ret gpu_load.load("libcuda.so.1")
 

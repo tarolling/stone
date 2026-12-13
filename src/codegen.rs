@@ -7,6 +7,7 @@ pub mod context;
 pub mod device;
 pub mod elf;
 pub mod gpu;
+pub mod gui;
 pub mod ir;
 pub mod macho;
 pub mod pe;

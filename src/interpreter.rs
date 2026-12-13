@@ -3692,6 +3692,15 @@ impl<'out> Interpreter<'out> {
                 window.borrow_mut().close();
                 return Ok(Value::Unit);
             }
+            // the interpreter draws on the processor alone: only compiled code calls `gpu_sys`
+            ("gui_sys.gpu", []) => return Ok(Value::Bool(false)),
+            ("gui_sys.window_handle", [Value::Window(window)]) => {
+                return Ok(Value::Int(window.borrow().handle()));
+            }
+            ("gui_sys.window_presenting", [Value::Window(window), Value::Bool(on)]) => {
+                window.borrow_mut().set_presenting(*on);
+                return Ok(Value::Unit);
+            }
             ("gui_sys.shm_create", [Value::Socket(socket), Value::Int(size)]) => {
                 return Ok(result(
                     socket.borrow_mut().shm_create(*size).map(Value::Int),
@@ -3757,7 +3766,7 @@ impl<'out> Interpreter<'out> {
                 return Ok(Value::Unit);
             }
             // only compiled code runs kernels, so only a build links the driver that calls these
-            (name, _) if name.starts_with("gpu_sys.") => {
+            (name, _) if name.starts_with("gpu_sys.") || name == "gui_sys.shaders" => {
                 return Err(format!("'{name}' runs only in a compiled program").into());
             }
             _ => {}

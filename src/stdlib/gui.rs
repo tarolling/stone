@@ -21,6 +21,10 @@ mod system;
 
 pub use system::{NativeWindow, open};
 
+#[cfg(test)]
+#[path = "gui/vk_tests.rs"]
+mod vk_tests;
+
 /// The name a program imports the module by, as in `use gui`.
 pub const MODULE: &str = "gui";
 
@@ -28,15 +32,16 @@ pub const MODULE: &str = "gui";
 pub const SOURCE: &str = include_str!("gui.stn");
 
 /// The modules written in stone that `gui.stn` uses and only stone's own modules may: X11,
-/// Wayland, and Win32 windows, keymaps and the keysym table, and the byte helpers the display
-/// protocols share.
-pub const INTERNAL_SOURCES: [(&str, &str); 6] = [
+/// Wayland, and Win32 windows, keymaps and the keysym table, the byte helpers the display
+/// protocols share, and drawing on a GPU through Vulkan.
+pub const INTERNAL_SOURCES: [(&str, &str); 7] = [
     ("gui_x11", include_str!("gui_x11.stn")),
     ("gui_wayland", include_str!("gui_wayland.stn")),
     ("gui_win32", include_str!("gui_win32.stn")),
     ("gui_keys", include_str!("gui_keys.stn")),
     ("gui_keysyms", include_str!("gui_keysyms.stn")),
     ("gui_wire", include_str!("gui_wire.stn")),
+    ("gui_vk", include_str!("gui_vk.stn")),
 ];
 
 /// The name of the internal module through which `gui.stn` reaches the system.
@@ -45,7 +50,7 @@ pub const SYS_MODULE: &str = "gui_sys";
 /// What the internal module is for.
 pub const SYS_MODULE_DOC: &str = "The native routines behind the builtin `gui` module.";
 
-pub static SYS_DOCS: [BuiltinDoc; 13] = [
+pub static SYS_DOCS: [BuiltinDoc; 17] = [
     BuiltinDoc {
         name: "gui_sys.pack",
         signature: "gui_sys.pack(pixels: list[int], start: int, count: int, format: int) -> \
@@ -92,6 +97,13 @@ pub static SYS_DOCS: [BuiltinDoc; 13] = [
                       as it is built, so an `if` on it keeps only the code for its system.",
     },
     BuiltinDoc {
+        name: "gui_sys.gpu",
+        signature: "gui_sys.gpu() -> bool",
+        description: "Returns whether `gui` may draw on a GPU: a constant, false under `stone \
+                      run`, for macOS, with `--no-gpu`, and in a program that starts tasks, so \
+                      an `if` on it keeps the GPU's code only where it can run.",
+    },
+    BuiltinDoc {
         name: "gui_sys.window_open",
         signature: "gui_sys.window_open(title: str, width: int, height: int, dpi: int) -> \
                     result[native_window, str]",
@@ -129,6 +141,27 @@ pub static SYS_DOCS: [BuiltinDoc; 13] = [
         name: "gui_sys.window_close",
         signature: "gui_sys.window_close(w: native_window)",
         description: "Closes `w`.",
+    },
+    BuiltinDoc {
+        name: "gui_sys.window_handle",
+        signature: "gui_sys.window_handle(w: native_window) -> int",
+        description: "Returns the Win32 window (`HWND`) of `w`, or the child window it has \
+                      while a GPU presents to it, which the GPU presents to, or 0 once `w` is \
+                      closed.",
+    },
+    BuiltinDoc {
+        name: "gui_sys.window_presenting",
+        signature: "gui_sys.window_presenting(w: native_window, on: bool)",
+        description: "Gives `w` a child window covering its inside for a GPU to present to, if \
+                      `on`, or takes the child away. While `w` has one, `w` paints nothing, so \
+                      it never covers what the GPU shows; `window_show` paints again once the \
+                      child is gone.",
+    },
+    BuiltinDoc {
+        name: "gui_sys.shaders",
+        signature: "gui_sys.shaders() -> int",
+        description: "Returns the address of the table of SPIR-V shaders that draw canvases on a \
+                      GPU (`codegen::gui::shaders`), which `gui_vk` loads.",
     },
 ];
 

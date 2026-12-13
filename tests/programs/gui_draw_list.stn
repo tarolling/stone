@@ -1,0 +1,77 @@
+// A canvas records what is drawn on it and draws it when its pixels are read. Every way of
+// reading must give the pixels drawing each shape at once would: `pixels()`, which replays the
+// whole list, and `get`, which finds the last shape over one pixel.
+use gui
+
+// Whether `get` agrees with `pixels()` at every pixel of `c`, and how many pixels are not
+// `background`.
+fn check(c: gui.canvas, background: int) -> tuple[bool, int]:
+    pixels = c.pixels()
+    agree = pixels.len() == c.width * c.height
+    drawn = 0
+    for y in range(c.height):
+        for x in range(c.width):
+            color = pixels[y * c.width + x]
+            if c.get(x, y) != some(color):
+                agree = false
+            if color != background:
+                drawn += 1
+    ret (agree, drawn)
+
+// A checksum of the pixels of `c`.
+fn sum(c: gui.canvas) -> int:
+    total = 0
+    for color in c.pixels():
+        total = (total * 31 + color) % 1000000007
+    ret total
+
+black = gui.rgb(0, 0, 0)
+red = gui.rgb(255, 0, 0)
+green = gui.rgb(0, 255, 0)
+blue = gui.rgb(0, 0, 255)
+
+// every kind of shape, over each other and over the edges
+c = gui.blank(40, 30, black)
+c.rect(-3, -2, 10, 6, red)
+c.outline(5, 5, 20, 12, green)
+c.line(0, 29, 39, 0, blue)
+c.circle(20, 15, 9, red)
+c.disc(35, 25, 7, green)
+c.disc(2, 2, 0, blue)
+c.text(1, 20, "Hi\né~", gui.rgb(255, 255, 0))
+c.text_scaled(24, 1, "A", blue, 2)
+c.set(39, 29, red)
+c.set(40, 0, red)
+print(check(c, black), sum(c))
+
+// a canvas blitted while its own shapes are still recorded, then drawn on again
+stamp = gui.blank(6, 4, green)
+stamp.disc(2, 2, 2, red)
+c.blit(stamp, 30, -1)
+stamp.fill(blue)
+c.blit(stamp, -2, 27)
+print(check(c, black), sum(c))
+
+// the same picture drawn again is equal, however its shapes were recorded
+same = gui.blank(40, 30, black)
+same.blit(c, 0, 0)
+print(same == c, same != c)
+same.set(0, 0, green)
+print(same == c)
+
+// filling, or a rectangle over all of it, leaves nothing earlier to draw
+c.rect(-1, -1, 50, 50, green)
+print(check(c, green), c == gui.blank(40, 30, green))
+
+// far more shapes than pixels stay right
+busy = gui.blank(8, 8, black)
+for i in range(3000):
+    busy.set(i % 8, i / 8 % 8, i)
+print(check(busy, black), sum(busy))
+
+// a canvas from pixels
+made = gui.from_pixels(2, 2, [1, 2, 3, 4]).unwrap()
+made.set(1, 0, 9)
+print(made.pixels(), made.get(1, 1), made.get(2, 0), made)
+print(gui.from_pixels(2, 2, [1, 2, 3]), gui.from_pixels(-1, 0, []))
+print(gui.blank(0, 5, red).pixels(), gui.blank(-2, 3, red))

@@ -553,7 +553,7 @@ fn label_offsets(items: &[Item]) -> HashMap<&str, u64> {
 /// Returns `line` up to any comment that starts with `comment` outside a string.
 ///
 /// For example, `strip_comment("\tmov\trax, 1 # one", "#")` is `"\tmov\trax, 1 "`.
-fn strip_comment<'a>(line: &'a str, comment: &str) -> &'a str {
+pub(crate) fn strip_comment<'a>(line: &'a str, comment: &str) -> &'a str {
     let mut quoted = false;
     let mut escaped = false;
     for (i, c) in line.char_indices() {
@@ -669,7 +669,7 @@ pub fn parse_sum(text: &str) -> Option<i64> {
 /// ones such as `\033`, returning its bytes.
 ///
 /// For example, `parse_string("\"a\\n\"")` is `Ok(b"a\n".to_vec())`.
-fn parse_string(text: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn parse_string(text: &str) -> Result<Vec<u8>, String> {
     let inner = text
         .strip_prefix('"')
         .and_then(|rest| rest.strip_suffix('"'))

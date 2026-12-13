@@ -164,6 +164,7 @@ pub const IMPORTS: [(&str, &[&str]); 8] = [
             "RegisterClassExW",
             "ReleaseCapture",
             "ReleaseDC",
+            "SendMessageW",
             "SetCapture",
             "SetProcessDpiAwarenessContext",
             "SetWindowLongPtrW",

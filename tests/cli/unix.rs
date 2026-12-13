@@ -959,10 +959,12 @@ fn run_crossed(dir: &Path, env: &[(&str, &str)]) -> Option<Output> {
         .output()
         .expect("stone should run");
     assert!(build.status.success(), "{build:?}");
+    // the other processor's Vulkan libraries are not installed, so it draws on the processor
     let output = Command::new(qemu)
         .arg(dir.join("crossed"))
         .current_dir(dir)
         .env("STONE_LEAK_CHECK", "1")
+        .env("STONE_GUI_GPU", "off")
         .envs(env.iter().copied())
         .output()
         .expect("qemu should run");
@@ -1444,6 +1446,90 @@ fn both_backends_present_frames_alike() {
     }
     assert!(serials.len() >= 3, "{serials:?}");
     assert_eq!(serials, (1..=serials.len() as u32).collect::<Vec<_>>());
+}
+
+/// Shows three frames, printing whether the window is open after each and any `failed` event.
+#[cfg(target_os = "linux")]
+const FAILING_PROGRAM: &str = r#"use gui
+
+match gui.open("fake", 40, 30):
+    case ok(w):
+        for i in range(3):
+            c = gui.blank(40, 30, gui.rgb(i, 2, 3))
+            c.disc(20, 15, 9, gui.rgb(250, 128, 7))
+            w.show(c)
+            for e in w.events():
+                if str(e).startswith("event.failed"):
+                    print(e)
+            print(w.is_open())
+    case err(reason):
+        print(reason)
+"#;
+
+// macOS builds never draw on a GPU, so there is nothing there to fail
+#[cfg(target_os = "linux")]
+#[test]
+fn a_window_whose_gpu_fails_under_require_closes_with_failed() {
+    let display = FakeDisplay {
+        msb: false,
+        depth: 24,
+        bits: 32,
+        max_request: 65535,
+        refuse: None,
+        script: FakeScript::All,
+        short: false,
+        shm: FakeShm::Absent,
+        present: false,
+        resources: "",
+    };
+    let name = "gui_gpu_fails";
+    let socket = format!("{}/{name}/X0:0", env!("CARGO_TARGET_TMPDIR"));
+    let mut connections = None;
+    let (_, [run, built]) = run_and_build_env(
+        name,
+        FAILING_PROGRAM,
+        |dir| connections = Some(fake_x_server(&dir.join("X0"), display)),
+        &[
+            ("DISPLAY", &socket),
+            ("WAYLAND_DISPLAY", ""),
+            ("XAUTHORITY", "missing"),
+            ("STONE_GUI_GPU", "require"),
+            ("STONE_GUI_GPU_FAIL", "2"),
+        ],
+    );
+    // `stone run` draws on the processor alone
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "true\ntrue\ntrue\n");
+    assert!(built.status.success(), "{built:?}");
+    let stdout = String::from_utf8_lossy(&built.stdout);
+    if stdout.starts_with("cannot draw on a GPU") {
+        assert!(
+            !std::env::var("STONE_GUI_GPU").is_ok_and(|v| v == "require"),
+            "STONE_GUI_GPU=require, but {stdout}"
+        );
+        eprintln!("skipped failing a GPU: {stdout}");
+        return;
+    }
+    assert_eq!(
+        stdout,
+        "true\n\
+         event.failed('the GPU failed: STONE_GUI_GPU_FAIL=2 made this frame fail')\n\
+         false\n\
+         false\n"
+    );
+    // the frame the GPU drew is the one the processor drew
+    let seen = closed_connections(&connections.unwrap());
+    let [interpreted, compiled] = &seen[..] else {
+        panic!("expected two connections, not {}", seen.len());
+    };
+    let first = |requests: &[Vec<u8>]| {
+        requests
+            .iter()
+            .find(|r| r[0] == 72)
+            .map(|r| r[24..].to_vec())
+            .unwrap()
+    };
+    assert_eq!(first(&compiled.requests), first(&interpreted.requests));
 }
 
 /// Starts `Xvfb` on a free display, if it is on PATH, returning it and the display's number.

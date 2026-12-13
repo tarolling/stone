@@ -27,7 +27,7 @@ print(gui.rgb(255, 128, 0))
 print(gui.rgb(300, -5, 1))
 
 c = gui.blank(24, 10, black)
-print("{c.width}x{c.height}, {c.pixels.len()} pixels")
+print("{c.width}x{c.height}, {c.pixels().len()} pixels")
 c.rect(1, 1, 5, 3, gui.rgb(255, 0, 0))
 c.rect(20, 8, 10, 10, gui.rgb(0, 255, 0))
 c.outline(8, 1, 6, 4, gui.rgb(0, 0, 255))

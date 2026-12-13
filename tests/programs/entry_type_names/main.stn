@@ -46,7 +46,7 @@ print(ks)
 print(order.Second(2), width(n=1), out.Done)
 
 c = gui.blank(2, 1, gui.rgb(1, 2, 3))
-print(c.pixels, pixels(count=c.pixels.len()), w.Wide)
+print(c.pixels(), pixels(count=c.pixels().len()), w.Wide)
 
 print(shades.sum(4), shades.mix([3, 1, 2]))
 print(color.Green(1), point(x=1, y=2))

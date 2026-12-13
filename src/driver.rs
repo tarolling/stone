@@ -1032,7 +1032,7 @@ fn f() -> result[output, str]:
     ret os.run(\"ls\", [])
 print(f().is_ok(), os.pid() > 0)
 s = net.connect(\"localhost\", 80)
-c = gui.canvas(width=1, height=1, pixels=[0])
+c = gui.blank(1, 1, 0)
 u = net.connect_unix(\"/tmp/x\")
 ";
         let (sources, checked) = load(Path::new("main.stn"), source, &MapSources::default());

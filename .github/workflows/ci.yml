@@ -24,11 +24,15 @@ jobs:
       run: cargo build --verbose
     # the golden programs are also built for aarch64 and run under qemu-user, the built-in
     # assembler is compared with GNU as for both processors, and gui windows open on Xvfb and
-    # a headless Weston
-    - name: Install qemu, the aarch64 binutils, Xvfb, and Weston
-      run: sudo apt-get update && sudo apt-get install -y qemu-user binutils-aarch64-linux-gnu xvfb weston
+    # a headless Weston; canvases draw on Mesa's software Vulkan device (lavapipe), which
+    # STONE_GUI_GPU=require makes the GPU tests use instead of skipping, under the validation
+    # layer, and spirv-val checks the shaders
+    - name: Install qemu, the aarch64 binutils, Xvfb, Weston, and Vulkan
+      run: sudo apt-get update && sudo apt-get install -y qemu-user binutils-aarch64-linux-gnu xvfb weston mesa-vulkan-drivers spirv-tools vulkan-validationlayers
     - name: Run tests
       run: cargo test --verbose
+      env:
+        STONE_GUI_GPU: require
     - name: Run self-update tests
       run: cargo test --verbose --features self-update --bin stone
     - name: Run package download tests
@@ -57,9 +61,9 @@ jobs:
         export PATH="$HOME/.cargo/bin:$PATH"
         cargo build --verbose
     # the golden programs are also built for x86-64 and run under qemu-user, and gui windows open
-    # on Xvfb and a headless Weston
-    - name: Install qemu, the x86-64 binutils, Xvfb, and Weston
-      run: sudo apt-get update && sudo apt-get install -y qemu-user binutils-x86-64-linux-gnu xvfb weston
+    # on Xvfb and a headless Weston; the GPU tests draw on lavapipe when it works here
+    - name: Install qemu, the x86-64 binutils, Xvfb, Weston, and Vulkan
+      run: sudo apt-get update && sudo apt-get install -y qemu-user binutils-x86-64-linux-gnu xvfb weston mesa-vulkan-drivers spirv-tools vulkan-validationlayers
     - name: Run tests
       run: |
         export PATH="$HOME/.cargo/bin:$PATH"

@@ -11,7 +11,6 @@
 // and our cursor are scaled up pixel by pixel, to the nearest of the screen's pixels.
 
 use gui
-use gui.canvas
 use gui.event
 use gui_keys
 use gui_sys
@@ -208,27 +207,53 @@ impl link:
         found = self.events()
         ret found
 
-    // Shows `c` as the window's content, its top left pixel at the content's. Where `c` does
-    // not reach, the content is black.
-    fn show(self, c: canvas):
+    // Shows the canvas `canvas_width` by `canvas_height` whose colors are `pixels` as the
+    // window's content, its top left pixel at the content's. Where it does not reach, the
+    // content is black.
+    fn show(self, pixels: list[int], canvas_width: int, canvas_height: int):
+        i = self.free_buffer()
+        if i >= 0:
+            self.show_in(i, pixels, canvas_width, canvas_height)
+
+    // The content buffer the next image goes into, once the compositor is done with it, or -1
+    // if the window shows nothing.
+    fn free_buffer(self) -> int:
         if not self.open or not self.configured():
-            ret
+            ret -1
         i = self.free(0)
         if not self.open:
-            ret
-        // the buffer's size, and the canvas's in the screen's pixels, which at 100% are the same
+            ret -1
+        ret i
+
+    // Shows the canvas of `show` in the content buffer `i` that `free_buffer` gave.
+    fn show_in(self, i: int, pixels: list[int], canvas_width: int, canvas_height: int):
+        size = self.image_size(canvas_width, canvas_height)
+        across = size[0]
+        down = size[1]
+        image = b""
+        if across == canvas_width and down == canvas_height:
+            rows = down.min(self.pixels(self.extent)[1])
+            image = gui_sys.pack(pixels, 0, canvas_width * rows, 0)
+        elif across > 0 and down > 0:
+            image = gui_sys.pack_scaled(pixels, canvas_width, canvas_height, across, down, 0)
+        self.show_image(i, image, across, down)
+
+    // The size of the image `show` puts in the content for a canvas `canvas_width` by
+    // `canvas_height`: the canvas in the screen's pixels, which at 100% is the canvas itself.
+    fn image_size(self, canvas_width: int, canvas_height: int) -> tuple[int, int]:
+        size = self.pixels(self.extent)
+        ret (reach(canvas_width, self.extent[0], size[0]), reach(canvas_height, self.extent[1], size[1]))
+
+    // Puts the image `across` by `down` that `image_size` gave, its pixels packed in format 0,
+    // in the content buffer `i` that `free_buffer` gave, black where it does not reach, and
+    // commits it.
+    fn show_image(self, i: int, image: bytes, across: int, down: int):
+        // the buffer's size, which at 100% is the content's
         size = self.pixels(self.extent)
         width = size[0]
         height = size[1]
-        across = reach(c.width, self.extent[0], width)
-        down = reach(c.height, self.extent[1], height)
         offset = i * width * height * 4
         rows = down.min(height)
-        image = b""
-        if across == c.width and down == c.height:
-            image = gui_sys.pack(c.pixels, 0, c.width * rows, 0)
-        elif across > 0 and down > 0:
-            image = gui_sys.pack_scaled(c.pixels, c.width, c.height, across, down, 0)
         if across == width:
             self.write(offset, image[:width * rows * 4])
         else:
@@ -750,9 +775,9 @@ impl link:
         rows = physical(b + bar, self.store.scale) - top
         data = b""
         if size[0] == whole[0] and rows == bar:
-            data = gui_sys.pack(strip.pixels, 0, whole[0] * bar, 3)
+            data = gui_sys.pack(strip.pixels(), 0, whole[0] * bar, 3)
         else:
-            data = gui_sys.pack_scaled(strip.pixels, whole[0], bar, size[0], rows, 3)
+            data = gui_sys.pack_scaled(strip.pixels(), whole[0], bar, size[0], rows, 3)
         extent = self.pixels(self.extent)
         content = extent[0] * extent[1] * 4
         start = 2 * content + (i - 2) * size[0] * size[1] * 4 + top * size[0] * 4

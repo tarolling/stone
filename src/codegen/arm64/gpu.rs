@@ -1,6 +1,7 @@
 //! [`gpu_sys_runtime`] emits the routines behind the internal `gpu_sys` module on Linux, as
 //! [`x64::gpu::gpu_sys_runtime`](crate::codegen::x64::gpu::gpu_sys_runtime) does.
 
+use super::{pop_frame, push_frame};
 use crate::codegen::AssemblyGenerator;
 
 /// Emits the `gpu_sys` routines among `labels`, each taking its arguments in `x0`-`x5` and giving
@@ -18,6 +19,19 @@ pub fn gpu_sys_runtime(r#gen: &mut dyn AssemblyGenerator, labels: &[&str], recor
         r#gen.emit("stone.gpu_slot:");
         r#gen.emit("\t.zero\t8");
         r#gen.emit("\t.text");
+    }
+    if uses("stone.gpu_get_gui_slot") || uses("stone.gpu_set_gui_slot") {
+        // the state of `gui_vk`, apart from the CUDA driver's, since a program may use both
+        r#gen.emit("\t.bss");
+        r#gen.emit("\t.p2align\t3");
+        r#gen.emit("stone.gpu_gui_slot:");
+        r#gen.emit("\t.zero\t8");
+        r#gen.emit("\t.text");
+    }
+    if uses("stone.gpu_gui_shaders_address") {
+        for line in crate::codegen::gui::shaders::assembly().lines() {
+            r#gen.emit(line);
+        }
     }
     if uses("stone.gpu_plan_address") {
         r#gen.emit("\t.bss");
@@ -42,6 +56,24 @@ pub fn gpu_sys_runtime(r#gen: &mut dyn AssemblyGenerator, labels: &[&str], recor
             "stone.gpu_peek64" | "stone.gpu_peek_float" => &["\tldr\tx0, [x0]"],
             "stone.gpu_poke32" => &["\tstr\tw1, [x0]"],
             "stone.gpu_poke64" | "stone.gpu_poke_float" => &["\tstr\tx1, [x0]"],
+            "stone.gpu_bytes_at" => {
+                // x0 is the address and x1 the count, which x19 and x20 keep across
+                // stone.str_new, and x21 the new bytes
+                let saved = ["x19", "x20", "x21", "x22"];
+                r#gen.emit(&format!("{label}:"));
+                push_frame(r#gen, &saved);
+                r#gen.emit("\tmov\tx19, x0");
+                r#gen.emit("\tcmp\tx1, #0");
+                r#gen.emit("\tcsel\tx20, x1, xzr, gt");
+                r#gen.emit("\tmov\tx0, x20");
+                r#gen.emit("\tbl\tstone.str_new");
+                r#gen.emit("\tmov\tx21, x0");
+                r#gen.emit("\tmov\tx9, x0");
+                super::builtins::copy_bytes(r#gen, "x9", "x19", "x20", ".Lgpu_bytes_at");
+                r#gen.emit("\tmov\tx0, x21");
+                pop_frame(r#gen, &saved);
+                continue;
+            }
             "stone.gpu_copy" => {
                 r#gen.emit(&format!("{label}:"));
                 super::builtins::copy_bytes(r#gen, "x0", "x1", "x2", ".Lgpu_copy");
@@ -56,9 +88,41 @@ pub fn gpu_sys_runtime(r#gen: &mut dyn AssemblyGenerator, labels: &[&str], recor
                 "\tadrp\tx16, stone.gpu_slot",
                 "\tstr\tx0, [x16, :lo12:stone.gpu_slot]",
             ],
+            "stone.gpu_get_gui_slot" => &[
+                "\tadrp\tx16, stone.gpu_gui_slot",
+                "\tldr\tx0, [x16, :lo12:stone.gpu_gui_slot]",
+            ],
+            "stone.gpu_set_gui_slot" => &[
+                "\tadrp\tx16, stone.gpu_gui_slot",
+                "\tstr\tx0, [x16, :lo12:stone.gpu_gui_slot]",
+            ],
+            // x0 is the address, x1 the list, x2 the first value, x3 how many, x4 the width
+            "stone.gpu_store_ints" => &[
+                "\tldr\tx9, [x1, #16]",
+                "\tadd\tx9, x9, x2, lsl #3",
+                "\tmov\tx10, #0",
+                ".Lgpu_store_ints:",
+                "\tcmp\tx10, x3",
+                "\tb.hs\t.Lgpu_store_ints_done",
+                "\tldr\tx11, [x9, x10, lsl #3]",
+                "\tcmp\tx4, #4",
+                "\tb.ne\t.Lgpu_store_ints_wide",
+                "\tstr\tw11, [x0, x10, lsl #2]",
+                "\tb\t.Lgpu_store_ints_next",
+                ".Lgpu_store_ints_wide:",
+                "\tstr\tx11, [x0, x10, lsl #3]",
+                ".Lgpu_store_ints_next:",
+                "\tadd\tx10, x10, #1",
+                "\tb\t.Lgpu_store_ints",
+                ".Lgpu_store_ints_done:",
+            ],
             "stone.gpu_image_address" => &[
                 "\tadrp\tx0, stone.gpu_image",
                 "\tadd\tx0, x0, :lo12:stone.gpu_image",
+            ],
+            "stone.gpu_gui_shaders_address" => &[
+                "\tadrp\tx0, stone.gui_shaders",
+                "\tadd\tx0, x0, :lo12:stone.gui_shaders",
             ],
             "stone.gpu_plan_address" => &[
                 "\tadrp\tx0, stone.gpu_plan",
@@ -82,8 +146,8 @@ pub fn gpu_sys_runtime(r#gen: &mut dyn AssemblyGenerator, labels: &[&str], recor
                 "\tadrp\tx16, stone.envp",
                 "\tldr\tx0, [x16, :lo12:stone.envp]",
             ],
-            // only an x86-64 Windows program reaches nvcuda.dll
-            "stone.gpu_nvcuda" => &["\tmov\tx0, #0"],
+            // only an x86-64 Windows program loads a library this way
+            "stone.gpu_library" => &["\tmov\tx0, #0"],
             _ if LOADER.contains(&label) => continue,
             _ => continue,
         };
@@ -319,7 +383,7 @@ mod tests {
             .map(|(_, label)| *label)
             .filter(|label| label.starts_with("stone.gpu_"))
             .collect::<Vec<_>>();
-        assert_eq!(labels.len(), 25);
+        assert_eq!(labels.len(), 30);
         gpu_sys_runtime(&mut generator, &labels, 2);
         let text = &generator.output;
         for piece in [
@@ -327,10 +391,18 @@ mod tests {
             "stone.gpu_munmap:\n\tmov\tx8, #215\n\tsvc\t#0\n\tret\n",
             "stone.gpu_close:\n\tmov\tx8, #57\n\tsvc\t#0\n\tret\n",
             "stone.gpu_peek32:\n\tldr\tw0, [x0]\n\tret\n",
+            "\tbl\tstone.str_new\n\tmov\tx21, x0\n\tmov\tx9, x0\n.Lgpu_bytes_at:\n",
             "stone.gpu_poke64:\n\tstr\tx1, [x0]\n\tret\n",
             "stone.gpu_get_slot:\n\tadrp\tx16, stone.gpu_slot\n",
+            "stone.gpu_get_gui_slot:\n\tadrp\tx16, stone.gpu_gui_slot\n",
             "stone.gpu_image_address:\n\tadrp\tx0, stone.gpu_image\n",
+            "stone.gpu_gui_shaders_address:\n\tadrp\tx0, stone.gui_shaders\n",
+            "\t.balign\t16\nstone.gui_shaders:\n\t.string \"STONEGUI",
             "stone.gpu_slot:\n\t.zero\t8\n",
+            "stone.gpu_gui_slot:\n\t.zero\t8\n",
+            // each value goes out as its low 4 bytes or all 8
+            "\tstr\tw11, [x0, x10, lsl #2]\n",
+            "\tstr\tx11, [x0, x10, lsl #3]\n",
         ] {
             assert!(text.contains(piece), "{piece} in {text}");
         }

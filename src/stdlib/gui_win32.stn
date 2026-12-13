@@ -6,13 +6,14 @@
 // `decode` turns into events here. Sizes and points are the screen's pixels there, and logical
 // ones here, 96 DPI being 100%.
 
-use gui.canvas
 use gui.event
 use gui_keys
 use gui_sys
+use gui_vk
 use gui_wire.get16
 use gui_wire.get16s
 use gui_wire.get32
+use os
 use time
 
 // A window on Windows, which `gui.window` holds there.
@@ -33,6 +34,8 @@ pub struct link:
     wheel: int
     // the dots per inch the window is drawn at, 96 at 100%
     dpi: int
+    // what `gui_vk` presents to the window with, or 0 if it does not
+    gpu: int
 
 // Opens a window titled `title` whose inside is `width` by `height` logical pixels, at the scale
 // `scale`, or its monitor's for 0.0.
@@ -40,9 +43,11 @@ pub fn open(title: str, width: int, height: int, scale: float) -> result[link, s
     dpi = int(scale * 96.0 + 0.5).unwrap_or(0)
     match gui_sys.window_open(title, width, height, dpi):
         case ok(win):
-            opened = link(win=win, open=true, extent=(width, height), pending=[], shown=false, surrogate=0, wheel=0, dpi=96)
+            opened = link(win=win, open=true, extent=(width, height), pending=[], shown=false, surrogate=0, wheel=0, dpi=96, gpu=0)
             // the first record says the window's size and DPI
             opened.take(0)
+            if gui_sys.gpu():
+                opened.attach()?
             ret ok(opened)
         case err(reason):
             ret err("cannot open a window: {reason}")
@@ -94,13 +99,13 @@ impl link:
             self.take(int(left * 1000.0 + 0.999).unwrap_or(0))
         ret self.events()
 
-    // Shows `c` in the window, its top left pixel at the window's. What the window has outside
-    // `c` is black.
-    fn show(self, c: canvas):
-        if not self.open or c.width <= 0 or c.height <= 0:
+    // Shows the canvas `canvas_width` by `canvas_height` whose colors are `pixels` in the
+    // window, its top left pixel at the window's. What the window has outside it is black.
+    fn show(self, pixels: list[int], canvas_width: int, canvas_height: int):
+        if not self.open or canvas_width <= 0 or canvas_height <= 0:
             ret
-        pixels = gui_sys.pack(c.pixels, 0, c.width * c.height, 0)
-        gui_sys.window_show(self.win, c.width, c.height, pixels)
+        image = gui_sys.pack(pixels, 0, canvas_width * canvas_height, 0)
+        gui_sys.window_show(self.win, canvas_width, canvas_height, image)
         self.shown = true
 
     // Sets the title the window's frame shows.
@@ -111,8 +116,56 @@ impl link:
     // Closes the window.
     fn close(self):
         if self.open:
+            if gui_sys.gpu():
+                self.detach()
             gui_sys.window_close(self.win)
             self.open = false
+
+    // Has the GPU present to the window from now on if it can, unless `STONE_GUI_GPU` says not
+    // to: to a child window covering its inside, which goes when the GPU stops. That it cannot
+    // is an error only under `STONE_GUI_GPU=require`, which closes the window.
+    fn attach(self) -> result[int, str]:
+        gui_sys.window_presenting(self.win, true)
+        match gui_vk.attach(gui_sys.window_handle(self.win)):
+            case ok(target):
+                self.gpu = target
+            case err(reason):
+                gui_sys.window_presenting(self.win, false)
+                if os.env("STONE_GUI_GPU").unwrap_or("") == "require":
+                    self.close()
+                    ret err("cannot draw on a GPU: {reason}")
+        ret ok(0)
+
+    // Shows the canvas `width` by `height` on the GPU, as `show` shows its pixels, and returns
+    // whether it did; if not, `show` must. The canvas is `color` everywhere or the colors
+    // `pixels`, with the operations `ops` drawn on it, whose blits draw the pictures starting at
+    // `starts` in `sources`, as `gui_vk.render` takes them. Once the GPU fails, or cannot draw a
+    // canvas this big, the window lets go of it for good; when it fails under
+    // `STONE_GUI_GPU=require`, the window also closes with a `failed` event.
+    fn present(self, width: int, height: int, color: int, pixels: list[int], ops: list[int], sources: list[int], starts: list[int]) -> bool:
+        if not self.open or self.gpu == 0 or width <= 0 or height <= 0:
+            ret false
+        match gui_vk.present(self.gpu, width, height, color, pixels, ops, sources, starts, self.dpi):
+            case ok(shown):
+                if shown < 0:
+                    self.detach()
+                    ret false
+                self.shown = true
+                ret true
+            case err(reason):
+                self.detach()
+                if os.env("STONE_GUI_GPU").unwrap_or("") == "require":
+                    self.close()
+                    self.pending.append(event.failed("the GPU failed: {reason}"))
+                    ret true
+                ret false
+
+    // Stops the GPU presenting to the window, which it then paints itself.
+    fn detach(self):
+        if self.gpu != 0:
+            gui_vk.detach(self.gpu)
+            self.gpu = 0
+            gui_sys.window_presenting(self.win, false)
 
     // Waits at most `timeout` milliseconds (forever if negative) for a message if none came,
     // and decodes every message since the last call.

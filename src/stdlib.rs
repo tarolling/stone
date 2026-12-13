@@ -97,13 +97,14 @@ pub static SOURCE_MODULES: [(&str, &str); 6] = [
 
 /// The modules written in stone that only stone's own modules may use, as they may use
 /// [`INTERNAL_MODULES`], by name with their source.
-pub static INTERNAL_SOURCE_MODULES: [(&str, &str); 17] = [
+pub static INTERNAL_SOURCE_MODULES: [(&str, &str); 18] = [
     gui::INTERNAL_SOURCES[0],
     gui::INTERNAL_SOURCES[1],
     gui::INTERNAL_SOURCES[2],
     gui::INTERNAL_SOURCES[3],
     gui::INTERNAL_SOURCES[4],
     gui::INTERNAL_SOURCES[5],
+    gui::INTERNAL_SOURCES[6],
     (gpu::CUDA_MODULE, gpu::CUDA_SOURCE),
     (gpu::PLAN_MODULE, gpu::PLAN_SOURCE),
     (gpu::SIM_MODULE, gpu::SIM_SOURCE),

@@ -43,7 +43,7 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
   the machine code of each function and runtime routine. A rebuild after editing only the entry
   file parses and checks only that file and assembles only the functions whose code changed;
   editing a library checks it and the files that use it again. A rebuild of a program that uses
-  `gui` now spends LINK_CHECK instead of LINK_CHECK_BEFORE parsing and checking. The
+  `gui` now spends about 80 ms parsing and checking where it spent about 145. The
   executable is still byte for byte what a build without the cache writes, `STONE_CACHE_VERIFY=1`
   checks the new kinds too, and `STONE_TIME=1` counts each kind's hits and misses.
 - `+=` on a string or bytes field of a struct, such as `self.data += more` in a method, grows

@@ -405,7 +405,10 @@ in place of checking them, finding again which impls a call through a bound reac
 program at hand), and the machine code of each function and runtime routine (with the labels
 the build numbers renamed, so an edit elsewhere keeps it). A rebuild after editing a program's
 own file parses and checks only that file and assembles only the functions that changed: for a
-program that uses `gui`, PHIL_NUMBERS. What every build still does whole is lowering,
+program that uses `gui` (`gui_draw_list`), parsing takes 25 ms instead of 75, checking 55
+instead of 70, and assembling 8 instead of 10, and its phases take about 155 ms where they took
+215. The checker's gain is smaller than its share of the work suggests, since a cached file's
+facts still go through its passes over the whole program. What every build still does whole is lowering,
 now the largest part of a rebuild, emitting assembly text, and the checker's passes over the
 whole program (declaring every file's types and functions, and the checks of every
 expression's type); caching lowered functions, and a faster parser for a program's own large

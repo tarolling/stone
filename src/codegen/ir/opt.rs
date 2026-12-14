@@ -72,6 +72,7 @@ mod dead;
 mod facts;
 mod fold;
 mod licm;
+mod pair;
 mod promote;
 mod ranges;
 mod reserve;
@@ -527,6 +528,7 @@ fn optimize_function(function: &mut Function, options: Options, callees: &facts:
         rotate_loops(function);
         hoist_data(function);
         expand_rows(function);
+        pair::pair_turns(function);
     }
 }
 
@@ -2385,6 +2387,101 @@ mod tests {
             // the inner loop may reserve for itself
             assert!(inside <= 1, "{body}\n{f}");
         }
+    }
+
+    /// Returns how many [`Inst::FloatPair`]s of square roots and of divisions `function` has.
+    fn pairs(function: &Function) -> (usize, usize) {
+        let of = |sqrt: bool| {
+            count(
+                function,
+                |inst| matches!(inst, Inst::FloatPair { op, .. } if op.is_none() == sqrt),
+            )
+            .0
+        };
+        (of(true), of(false))
+    }
+
+    #[test]
+    fn a_loop_of_independent_square_roots_and_divisions_runs_two_turns_at_once() {
+        for body in [
+            "t += 1.0 / math.sqrt(xs[j] * xs[j] + 1.0)",
+            "d = xs[j] - xs[0]\n        t += d / (d * d * math.sqrt(d * d) + 1.0)",
+        ] {
+            let source = format!(
+                "use math\nfn f(xs: list[float]) -> float:\n    t = 0.0\n    \
+                 for j in range(xs.len()):\n        {body}\n    ret t\n"
+            );
+            let f = optimized(&source, "f");
+            assert_eq!(pairs(&f), (1, 1), "{source}\n{f}");
+            // the original loop still runs the turn left over
+            let singles = count(&f, |inst| matches!(inst, Inst::FloatSqrt { .. })).0;
+            assert_eq!(singles, 1, "{f}");
+        }
+    }
+
+    #[test]
+    fn a_load_moves_above_a_store_only_to_other_fields() {
+        let body = |field: &str| {
+            format!(
+                "use math\n{POINT}fn f(ps: list[P]) -> list[P]:\n    \
+                 for j in range(ps.len()):\n        x = ps[j].x\n        ps[j].{field} = 1.0 / math.sqrt(x * x)\n    \
+                 ret ps\n"
+            )
+        };
+        // y is never read, so turn j + 1's x is the same before turn j's store as after it
+        let f = optimized(&body("y"), "f");
+        assert_eq!(pairs(&f), (1, 1), "{f}");
+        // with x the turns touch different elements, but the pass cannot see that
+        let f = optimized(&body("x"), "f");
+        assert_eq!(pairs(&f), (0, 0), "{f}");
+    }
+
+    #[test]
+    fn turns_that_depend_on_each_other_or_call_out_run_one_at_a_time() {
+        for body in [
+            // each square root needs the one before
+            "t = math.sqrt(t + xs[j])",
+            "print(1.0 / xs[j])\n        t += 1.0 / xs[j]",
+            // nothing slow to pair
+            "t += xs[j] * 2.0",
+        ] {
+            let source = format!(
+                "use math\nfn f(xs: list[float]) -> float:\n    t = 0.0\n    \
+                 for j in range(xs.len()):\n        {body}\n    ret t\n"
+            );
+            let f = optimized(&source, "f");
+            assert_eq!(pairs(&f), (0, 0), "{source}\n{f}");
+        }
+    }
+
+    #[test]
+    fn turns_with_more_floats_than_registers_run_one_at_a_time() {
+        // nbody's inner loop: two turns at once would hold 16 floats, and spilling costs more
+        let f = optimized(
+            "use math\nstruct B:\n    x: float\n    y: float\n    z: float\n    vx: float\n    \
+             vy: float\n    vz: float\n    m: float\n\
+             fn f(bs: list[B], dt: float) -> list[B]:\n    \
+             for i in range(bs.len()):\n        for j in range(i + 1, bs.len()):\n            \
+             dx = bs[i].x - bs[j].x\n            dy = bs[i].y - bs[j].y\n            \
+             dz = bs[i].z - bs[j].z\n            d2 = dx * dx + dy * dy + dz * dz\n            \
+             mag = dt / (d2 * math.sqrt(d2))\n            mj = bs[j].m * mag\n            \
+             bs[i].vx -= dx * mj\n            bs[i].vy -= dy * mj\n            bs[i].vz -= dz * mj\n            \
+             mi = bs[i].m * mag\n            bs[j].vx += dx * mi\n            bs[j].vy += dy * mi\n            \
+             bs[j].vz += dz * mi\n    ret bs\n",
+            "f",
+        );
+        assert_eq!(pairs(&f), (0, 0), "{f}");
+        // the same loop with one coordinate fits
+        let f = optimized(
+            "use math\nstruct B:\n    x: float\n    vx: float\n    m: float\n\
+             fn f(bs: list[B], dt: float) -> list[B]:\n    \
+             for i in range(bs.len()):\n        for j in range(i + 1, bs.len()):\n            \
+             dx = bs[i].x - bs[j].x\n            d2 = dx * dx\n            \
+             mag = dt / (d2 * math.sqrt(d2))\n            bs[i].vx -= dx * bs[j].m * mag\n            \
+             bs[j].vx += dx * bs[i].m * mag\n    ret bs\n",
+            "f",
+        );
+        assert_eq!(pairs(&f), (1, 1), "{f}");
     }
 
     #[test]

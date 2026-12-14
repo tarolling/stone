@@ -680,6 +680,19 @@ impl<'a> Writer<'a> {
                 self.callee(callee);
                 self.operands(args);
             }
+            Inst::FloatPair { op, dsts, lhs, rhs } => {
+                self.byte(46);
+                self.bool(op.is_some());
+                if let Some(op) = op {
+                    self.bin_op(*op);
+                }
+                for &dst in dsts {
+                    self.vreg(dst);
+                }
+                for &operand in lhs.iter().chain(rhs) {
+                    self.operand(operand);
+                }
+            }
         }
     }
 
@@ -1328,6 +1341,16 @@ impl<'a> Reader<'a> {
                 callee: self.callee()?,
                 args: self.operands()?,
             },
+            46 => {
+                let op = match self.bool()? {
+                    true => Some(self.bin_op()?),
+                    false => None,
+                };
+                let dsts = [self.vreg()?, self.vreg()?];
+                let lhs = [self.operand()?, self.operand()?];
+                let rhs = [self.operand()?, self.operand()?];
+                Inst::FloatPair { op, dsts, lhs, rhs }
+            }
             _ => return None,
         })
     }

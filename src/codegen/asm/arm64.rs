@@ -642,6 +642,23 @@ fn branch(word: u32, kind: FixupKind, target: &str) -> Result<Word> {
     Ok((word, Some((kind, label(target)?))))
 }
 
+/// Parses one of the two doubles of a vector register, returning the register and the index,
+/// such as 16 and 1 from `v16.d[1]`.
+fn lane(text: &str) -> Result<(u32, u32)> {
+    text.strip_prefix('v')
+        .and_then(|rest| rest.split_once(".d["))
+        .and_then(|(num, index)| {
+            let num = num.parse::<u32>().ok().filter(|num| *num < 32)?;
+            let index = index
+                .strip_suffix(']')?
+                .parse::<u32>()
+                .ok()
+                .filter(|i| *i < 2)?;
+            Some((num, index))
+        })
+        .ok_or_else(|| format!("bad register '{text}', expected a v register with .d[0] or .d[1]"))
+}
+
 /// Parses a vector register with the arrangement `arrangement`, such as `v16` from `v16.2d`.
 fn vreg(text: &str, arrangement: &str) -> Result<u32> {
     text.strip_prefix('v')
@@ -728,6 +745,18 @@ fn vector(mnemonic: &str, operands: &[&str]) -> Option<Result<u32>> {
         "add" => three(0x4ee08400),
         "sub" => three(0x6ee08400),
         "fneg" => two(0x6ee0f800),
+        "fsqrt" => two(0x6ee1f800),
+        "ins" => (|| {
+            count(2)?;
+            let (rd, i) = lane(operands[0])?;
+            let (rn, j) = lane(operands[1])?;
+            Ok(0x6e000400 | (i << 4 | 0b1000) << 16 | j << 14 | rn << 5 | rd)
+        })(),
+        "dup" if first.starts_with('d') => (|| {
+            count(2)?;
+            let (rn, i) = lane(operands[1])?;
+            Ok(0x5e000400 | (i << 4 | 0b1000) << 16 | rn << 5 | dreg(first)?.num)
+        })(),
         "neg" => two(0x6ee0b800),
         "and" => bytes(0x4e201c00),
         "orr" => bytes(0x4ea01c00),
@@ -1641,6 +1670,15 @@ mod tests {
             ("neg v16.2d, v17.2d", "6ee0ba30"),
             ("dup v16.2d, x0", "4e080c10"),
             ("dup v31.2d, x16", "4e080e1f"),
+            ("fsqrt v0.2d, v0.2d", "6ee1f800"),
+            ("fsqrt v5.2d, v6.2d", "6ee1f8c5"),
+            ("ins v0.d[1], v1.d[0]", "6e180420"),
+            ("ins v0.d[1], v31.d[0]", "6e1807e0"),
+            ("ins v1.d[1], v2.d[0]", "6e180441"),
+            ("ins v3.d[0], v4.d[1]", "6e084483"),
+            ("dup d0, v0.d[1]", "5e180400"),
+            ("dup d17, v0.d[1]", "5e180411"),
+            ("dup d1, v3.d[0]", "5e080461"),
             ("fcmeq v17.2d, v16.2d, #0.0", "4ee0da11"),
             ("addp d17, v17.2d", "5ef1ba31"),
             ("fmov x16, d17", "9e660230"),

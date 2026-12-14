@@ -125,6 +125,8 @@ Later the same day, timed against that binary the same way: computing two turns 
 
 Later again, timed against that binary the same way (best of 5, twice): a loop summing a list of 1,000 ints, run a million times, took 248 ms rather than 395 ms with SSE2 and 172 ms with AVX2 (`x86_64v3`), and comparing two equal lists of 1,000 ints and two of 1,000 floats, half a million times each, took 275 ms rather than 495 ms. About 85 ms of each is starting the program and building its lists, so the loops themselves are about 1.9x and 3.5x faster for the sum and 2.1x for the comparison. `sieve` stays at 161 ms, since its counting loop is a small part of it.
 
+Later again, timed against that binary the same way (5 runs each, with a run of no rounds subtracted for starting the program and building its text): searching a 1 MB text of numbers and commas 16 bytes at a time made 400 rounds of `count("4242")` and `find("99999")` about 2.1x faster (770 ms to 370 ms), even though the pattern's first byte appears about once in 11 bytes, and 200 rounds that also test `in` and run `split("777")` and `replace` about 1.7x faster (1.1 s to 0.67 s). `strings` stays the same, since it searches once a round and splits on whitespace, which never searches.
+
 ## Where the time goes
 
 The generated assembly for each benchmark is left at `bench/target/programs/<name>-stone.s`, and `STONE_DEBUG=1` with a debug build prints each function's IR and register assignment. Values live in registers, and loop tests compare and jump directly, so the remaining gap to C comes mostly from:

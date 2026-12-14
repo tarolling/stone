@@ -89,6 +89,8 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
   included, compare several slots at a time in built programs, stopping at the first group that
   differs.
   Floats still compare as floats, so a list holding nan is not equal to itself.
+- `find`, `in`, `count`, `replace`, and `split` with a separator search 16 bytes at a time in
+  built programs, comparing the rest of the pattern only where its first byte appears.
 
 ### Removed
 

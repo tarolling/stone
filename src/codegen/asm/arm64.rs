@@ -761,6 +761,14 @@ fn vector(mnemonic: &str, operands: &[&str]) -> Option<Result<u32>> {
         "and" => bytes(0x4e201c00),
         "orr" => bytes(0x4ea01c00),
         "eor" => bytes(0x6e201c00),
+        "dup" if first.ends_with(".16b") => (|| {
+            count(2)?;
+            let rn = gpr(operands[1])?;
+            if rn.kind != Kind::W {
+                return Err("dup of bytes takes a w register".to_string());
+            }
+            Ok(0x4e010c00 | rn.num << 5 | vreg(first, "16b")?)
+        })(),
         "dup" => (|| {
             count(2)?;
             let rd = d2(operands[0])?;
@@ -771,7 +779,26 @@ fn vector(mnemonic: &str, operands: &[&str]) -> Option<Result<u32>> {
             Ok(0x4e080c00 | rn.num << 5 | rd)
         })(),
         "fcmeq" if operands.get(2) != Some(&"#0.0") => three(0x4e60e400),
+        // bytes, for a scan of a string
+        "cmeq" if first.ends_with(".16b") => (|| {
+            count(3)?;
+            let b16 = |text: &str| vreg(text, "16b");
+            let (rd, rn) = (b16(operands[0])?, b16(operands[1])?);
+            match operands[2] {
+                "#0" => Ok(0x4e209800 | rn << 5 | rd),
+                rm => Ok(0x6e208c00 | b16(rm)? << 16 | rn << 5 | rd),
+            }
+        })(),
         "cmeq" => three(0x6ee08c00),
+        // the high half of each 16-bit lane, shifted by 4, which packs a byte comparison into a
+        // 64-bit mask of 4 bits a byte
+        "shrn" => (|| {
+            count(3)?;
+            if operands[2] != "#4" {
+                return Err("shrn shifts by #4".to_string());
+            }
+            Ok(0x0f0c8400 | vreg(operands[1], "8h")? << 5 | vreg(first, "8b")?)
+        })(),
         "fcmeq" => (|| {
             count(3)?;
             Ok(0x4ee0d800 | d2(operands[1])? << 5 | d2(operands[0])?)
@@ -1680,6 +1707,18 @@ mod tests {
             ("dup d1, v3.d[0]", "5e080461"),
             ("cmeq v16.2d, v16.2d, v17.2d", "6ef18e10"),
             ("cmeq v0.2d, v1.2d, v31.2d", "6eff8c20"),
+            ("dup v17.16b, w10", "4e010d51"),
+            ("dup v1.16b, w2", "4e010c41"),
+            ("cmeq v18.16b, v16.16b, #0", "4e209a12"),
+            ("cmeq v16.16b, v16.16b, v17.16b", "6e318e10"),
+            ("shrn v16.8b, v16.8h, #4", "0f0c8610"),
+            ("shrn v2.8b, v3.8h, #4", "0f0c8462"),
+            ("rbit x10, x10", "dac0014a"),
+            ("clz x10, x10", "dac0114a"),
+            ("lsr x10, x10, x11", "9acb254a"),
+            ("add x0, x9, x10, lsr #2", "8b4a0920"),
+            ("and x9, x0, #-16", "927cec09"),
+            ("orr v16.16b, v16.16b, v18.16b", "4eb21e10"),
             ("fcmeq v16.2d, v16.2d, v17.2d", "4e71e610"),
             ("fcmeq v3.2d, v4.2d, v5.2d", "4e65e483"),
             ("add x17, x11, x9, lsl #3", "8b090d71"),

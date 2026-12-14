@@ -1,0 +1,39 @@
+// sums of int lists, which a build adds a vector at a time before the loop adds the last few
+fn total(xs: list[int]) -> int:
+    t = 0
+    for x in xs:
+        t += x
+    ret t
+
+fn total_from(xs: list[int], start: int) -> int:
+    t = 100
+    for i in range(start, xs.len()):
+        t = xs[i] + t
+    ret t
+
+// every length from empty to a few whole vectors and a tail
+for n in range(10):
+    xs = []
+    for k in range(n):
+        xs.append(k * k - 7)
+    print(n, total(xs), total_from(xs, 1), total_from(xs, 3))
+
+// ints wrap in any order of adding
+big = 9223372036854775807
+print(total([big, 1, 1, big, -5, 3, 2]), total([big, big, big, big, big]))
+small = -9223372036854775807 - 1
+print(total([small, -1, small, small]))
+// a start past the end adds nothing
+print(total_from([1, 2, 3], 7), total_from([], 0))
+
+// a sieve's count of what it kept
+marks = []
+for i in range(1000):
+    marks.append(1)
+for p in range(2, 1000):
+    if marks[p] == 1:
+        m = p * p
+        while m < 1000:
+            marks[m] = 0
+            m += p
+print(total(marks) - 2)

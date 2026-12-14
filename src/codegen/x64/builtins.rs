@@ -3399,9 +3399,56 @@ pub fn string_methods(
     .iter()
     .any(|label| uses(label))
     {
-        // returns where the string in rsi first appears in the one in rdi, or 0, like strstr
+        // returns where the string in rsi first appears in the one in rdi, or 0, like strstr; it
+        // looks for the pattern's first byte, or the text's end, 16 bytes at a time, reading only
+        // aligned blocks so a read never crosses into a page the text does not reach, and checks
+        // the rest of the pattern at each such byte. It changes only rax, rcx, rdx, rdi, and xmm0
+        // to xmm3, so callers keep what they hold in r8 and r9
         r#gen.emit("stone.str_find:");
-        r#gen.emit("\txor\tecx, ecx");
+        r#gen.emit("\tmovzx\tedx, byte ptr [rsi]");
+        r#gen.emit("\ttest\tedx, edx");
+        r#gen.emit("\tjz\t.Lstr_find_found");
+        // xmm1 holds the first byte in every lane, xmm2 zeros
+        r#gen.emit("\tmov\trax, 72340172838076673"); // 0x0101010101010101
+        r#gen.emit("\timul\trdx, rax");
+        r#gen.emit("\tmovq\txmm1, rdx");
+        r#gen.emit("\tpunpcklqdq\txmm1, xmm1");
+        r#gen.emit("\tpxor\txmm2, xmm2");
+        r#gen.emit(".Lstr_find_scan:");
+        r#gen.emit("\tmov\trax, rdi");
+        r#gen.emit("\tand\trax, -16");
+        r#gen.emit("\tmovapd\txmm0, xmmword ptr [rax]");
+        r#gen.emit("\tmovapd\txmm3, xmm0");
+        r#gen.emit("\tpcmpeqb\txmm0, xmm1");
+        r#gen.emit("\tpcmpeqb\txmm3, xmm2");
+        r#gen.emit("\tpor\txmm0, xmm3");
+        r#gen.emit("\tpmovmskb\tedx, xmm0");
+        // drops the block's bytes before rdi
+        r#gen.emit("\tmov\tecx, edi");
+        r#gen.emit("\tand\tecx, 15");
+        r#gen.emit("\tshr\tedx, cl");
+        r#gen.emit("\ttest\tedx, edx");
+        r#gen.emit("\tjz\t.Lstr_find_block");
+        r#gen.emit("\tbsf\tedx, edx");
+        r#gen.emit("\tadd\trdi, rdx");
+        r#gen.emit("\tjmp\t.Lstr_find_candidate");
+        r#gen.emit(".Lstr_find_block:");
+        r#gen.emit("\tadd\trax, 16");
+        r#gen.emit("\tmovapd\txmm0, xmmword ptr [rax]");
+        r#gen.emit("\tmovapd\txmm3, xmm0");
+        r#gen.emit("\tpcmpeqb\txmm0, xmm1");
+        r#gen.emit("\tpcmpeqb\txmm3, xmm2");
+        r#gen.emit("\tpor\txmm0, xmm3");
+        r#gen.emit("\tpmovmskb\tedx, xmm0");
+        r#gen.emit("\ttest\tedx, edx");
+        r#gen.emit("\tjz\t.Lstr_find_block");
+        r#gen.emit("\tbsf\tedx, edx");
+        r#gen.emit("\tlea\trdi, [rax + rdx]");
+        // rdi is at the text's end, or at a byte equal to the pattern's first
+        r#gen.emit(".Lstr_find_candidate:");
+        r#gen.emit("\tcmp\tbyte ptr [rdi], 0");
+        r#gen.emit("\tje\t.Lstr_find_none");
+        r#gen.emit("\tmov\tecx, 1");
         r#gen.emit(".Lstr_find_compare:");
         r#gen.emit("\tmovzx\tedx, byte ptr [rsi + rcx]");
         r#gen.emit("\ttest\tedx, edx");
@@ -3411,10 +3458,8 @@ pub fn string_methods(
         r#gen.emit("\tinc\trcx");
         r#gen.emit("\tjmp\t.Lstr_find_compare");
         r#gen.emit(".Lstr_find_next:");
-        r#gen.emit("\tcmp\tbyte ptr [rdi], 0");
-        r#gen.emit("\tje\t.Lstr_find_none");
         r#gen.emit("\tinc\trdi");
-        r#gen.emit("\tjmp\tstone.str_find");
+        r#gen.emit("\tjmp\t.Lstr_find_scan");
         r#gen.emit(".Lstr_find_found:");
         r#gen.emit("\tmov\trax, rdi");
         r#gen.emit("\tret");
@@ -3859,7 +3904,7 @@ fn str_replace(r#gen: &mut dyn AssemblyGenerator) {
     r#gen.emit("\tpop\trbp");
     r#gen.emit("\tret");
     // returns the first match of r12 at or after rdi, or 0, changing only rax, rcx, rdx, rsi,
-    // and rdi; an empty text matches at the first byte that starts a character, or the end
+    // rdi, and xmm0 to xmm3; an empty text matches at the first byte that starts a character, or the end
     r#gen.emit(".Lstr_replace_next:");
     r#gen.emit("\ttest\tr15, r15");
     r#gen.emit("\tjz\t.Lstr_replace_boundary");

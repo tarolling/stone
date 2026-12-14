@@ -1642,6 +1642,44 @@ impl<'a> Lowerer<'a> {
             otherwise: differ,
         });
         self.start(same);
+        // values compared by their bits, or floats, compare a vector of slots at a time
+        let routine = match compared.as_slice() {
+            all if all
+                .iter()
+                .all(|c| matches!(c, Compared::Value(Type::Int | Type::Bool))) =>
+            {
+                Some("stone.slots_eq")
+            }
+            all if all
+                .iter()
+                .all(|c| matches!(c, Compared::Value(Type::Float))) =>
+            {
+                Some("stone.floats_eq")
+            }
+            _ => None,
+        };
+        if let Some(routine) = routine {
+            let result = self.fresh();
+            self.push(Inst::Call {
+                dsts: vec![result],
+                callee: Callee::Runtime(routine),
+                args: vec![Operand::Reg(a), Operand::Reg(b)],
+            });
+            self.terminate(Terminator::Return(vec![Operand::Reg(result)]));
+            self.start(equal);
+            self.terminate(Terminator::Return(vec![Operand::Imm(1)]));
+            self.start(differ);
+            self.terminate(Terminator::Return(vec![Operand::Imm(0)]));
+            return Ok(Function {
+                name: self.name.clone(),
+                params: vec![a, b, depth],
+                blocks: self.layout(),
+                vreg_count: self.vreg_count,
+                helper: true,
+                inlined: Vec::new(),
+                preconditions: Vec::new(),
+            });
+        }
         let next = self.fresh();
         self.push(Inst::Copy {
             dst: next,

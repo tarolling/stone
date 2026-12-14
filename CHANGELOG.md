@@ -82,6 +82,13 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
   fit in registers: both square roots in one instruction, then both divisions, each rounded on
   its own, so results stay the same bits and a division by zero still fails. A long loop of them
   runs about 1.4 times as fast. `nbody` is unchanged, since two of its turns need more registers.
+- A loop that sums a list of ints, such as `for x in xs: t += x`, adds two elements at a time in
+  built programs (four with AVX2), then the last few one at a time. Ints wrap, so the sum is the
+  same. A sum of floats still adds in order.
+- `==` and `!=` on lists of ints, bools, or floats, tuples and structs of ints and bools
+  included, compare several slots at a time in built programs, stopping at the first group that
+  differs.
+  Floats still compare as floats, so a list holding nan is not equal to itself.
 
 ### Removed
 

@@ -770,11 +770,10 @@ fn vector(mnemonic: &str, operands: &[&str]) -> Option<Result<u32>> {
             }
             Ok(0x4e080c00 | rn.num << 5 | rd)
         })(),
+        "fcmeq" if operands.get(2) != Some(&"#0.0") => three(0x4e60e400),
+        "cmeq" => three(0x6ee08c00),
         "fcmeq" => (|| {
             count(3)?;
-            if operands[2] != "#0.0" {
-                return Err("fcmeq compares with #0.0".to_string());
-            }
             Ok(0x4ee0d800 | d2(operands[1])? << 5 | d2(operands[0])?)
         })(),
         "addp" => (|| {
@@ -1679,6 +1678,16 @@ mod tests {
             ("dup d0, v0.d[1]", "5e180400"),
             ("dup d17, v0.d[1]", "5e180411"),
             ("dup d1, v3.d[0]", "5e080461"),
+            ("cmeq v16.2d, v16.2d, v17.2d", "6ef18e10"),
+            ("cmeq v0.2d, v1.2d, v31.2d", "6eff8c20"),
+            ("fcmeq v16.2d, v16.2d, v17.2d", "4e71e610"),
+            ("fcmeq v3.2d, v4.2d, v5.2d", "4e65e483"),
+            ("add x17, x11, x9, lsl #3", "8b090d71"),
+            ("and x16, x16, #-2", "927ffa10"),
+            ("cmn x11, #2", "b100097f"),
+            ("ands x10, x10, #-2", "f27ff94a"),
+            ("sub x10, x10, #1", "d100054a"),
+            ("eor v16.16b, v16.16b, v16.16b", "6e301e10"),
             ("fcmeq v17.2d, v16.2d, #0.0", "4ee0da11"),
             ("addp d17, v17.2d", "5ef1ba31"),
             ("fmov x16, d17", "9e660230"),

@@ -361,9 +361,12 @@ finds by the same liveness that moves values. One planner, written in stone (`gp
 these decisions on both systems. A program starts the GPU's driver only for arithmetic worth the
 GPU, which takes a fifth of a second the first time. A cheaper start, reaching the GPU from
 tasks, and AMD GPUs are future work.
-Vector code beyond arithmetic on lists (searching strings, comparing lists, summing them),
-splitting a value's live range around calls, and removing reference counts it can prove
-redundant beyond moves at last use are future work.
+A loop that sums a list of ints adds it a vector at a time, and `==` compares lists of ints,
+bools, or floats a vector of slots at a time: ints wrap, so a sum added in any order is the same
+to the last bit, while a sum of floats stays in order, since adding floats in another order
+rounds differently. Vector code for searching strings, splitting a value's live range around
+calls, and removing reference counts it can prove redundant beyond moves at last use are future
+work.
 
 Proofs are how stone means to reach C's speed without giving up a check: the facts that make an
 access safe are the same ones that let the compiler drop its check, so the language keeps every

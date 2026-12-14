@@ -77,6 +77,7 @@ mod promote;
 mod ranges;
 mod reserve;
 mod rows;
+mod sum;
 
 use super::codec::{self, Reader, Spans, Writer};
 use super::inline::{rename_inst, retarget};
@@ -527,6 +528,7 @@ fn optimize_function(function: &mut Function, options: Options, callees: &facts:
         while counters::coalesce_counters(function) {}
         rotate_loops(function);
         hoist_data(function);
+        sum::vector_sums(function);
         expand_rows(function);
         pair::pair_turns(function);
     }
@@ -1993,6 +1995,10 @@ pub fn never_negative(function: &Function) -> HashSet<VReg> {
                     Inst::ListLen { .. } | Inst::StrLen { .. } | Inst::BitCount { .. } => true,
                     // eight bytes may set the sign bit
                     Inst::StrByte { width, .. } => *width < 8,
+                    // a sum moves its counter on from `from`, never back
+                    Inst::IntSum {
+                        done, from: start, ..
+                    } => done == reg && from(start),
                     Inst::Binary {
                         op: BinOp::Add,
                         lhs,
@@ -2451,6 +2457,58 @@ mod tests {
             );
             let f = optimized(&source, "f");
             assert_eq!(pairs(&f), (0, 0), "{source}\n{f}");
+        }
+    }
+
+    fn is_int_sum(inst: &Inst) -> bool {
+        matches!(inst, Inst::IntSum { .. })
+    }
+
+    #[test]
+    fn a_loop_that_sums_a_list_of_ints_adds_vectors_before_it() {
+        for body in [
+            "for x in xs:\n        t += x",
+            "for i in range(xs.len()):\n        t += xs[i]",
+            "for i in range(xs.len()):\n        t = xs[i] + t",
+            "for i in range(2, xs.len()):\n        t += xs[i]",
+            // only the copy of the loop for a long enough ys, which checks nothing
+            "for i in range(xs.len()):\n        t += ys[i]",
+        ] {
+            let source = format!(
+                "fn f(xs: list[int], ys: list[int]) -> int:\n    t = 5\n    {body}\n    ret t\n"
+            );
+            let f = optimized(&source, "f");
+            // outside the loop, which still adds the last few
+            assert_eq!(count(&f, is_int_sum), (0, 1), "{source}\n{f}");
+            assert!(f.to_string().contains("data_get"), "{f}");
+        }
+    }
+
+    #[test]
+    fn a_loop_that_does_more_than_add_up_ints_sums_one_at_a_time() {
+        for (params, body) in [
+            // floats would round differently in another order
+            ("xs: list[float]", "for x in xs:\n        t += x"),
+            ("xs: list[int]", "for x in xs:\n        t += x * 2"),
+            (
+                "xs: list[int]",
+                "for x in xs:\n        t += x\n        if t > 9:\n            ret t",
+            ),
+            (
+                "xs: list[int]",
+                "for i in range(xs.len()):\n        t += xs[i]\n        xs[i] = 0",
+            ),
+        ] {
+            let ty = if params.contains("float") {
+                "float"
+            } else {
+                "int"
+            };
+            let zero = if ty == "float" { "0.0" } else { "0" };
+            let source =
+                format!("fn f({params}) -> {ty}:\n    t = {zero}\n    {body}\n    ret t\n");
+            let f = optimized(&source, "f");
+            assert_eq!(count(&f, is_int_sum), (0, 0), "{source}\n{f}");
         }
     }
 

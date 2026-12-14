@@ -28,6 +28,8 @@ pub const LIST_ROUTINES: &[&str] = &[
     "stone.list_insert",
     "stone.list_extend",
     "stone.list_reserve",
+    "stone.slots_eq",
+    "stone.floats_eq",
     "stone.list_reuse",
     "stone.list_sort_int",
     "stone.list_sort_float",

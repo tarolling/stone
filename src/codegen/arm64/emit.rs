@@ -1631,6 +1631,47 @@ impl Arm64Generator {
                 self.store(dst, "x9");
             }
 
+            Inst::IntSum {
+                sum,
+                done,
+                data,
+                from,
+                to,
+            } => {
+                // two slots at a time into v16, which holds no vreg; x9 counts the slots, x10
+                // holds where the whole pairs end, and x17 points at the next pair
+                let (sum, done) = (frame.reg(*sum)?, frame.reg(*done)?);
+                let (data, from, to) =
+                    (frame.value(*data)?, frame.value(*from)?, frame.value(*to)?);
+                let (top, end) = (self.ctx.new_label("sum"), self.ctx.new_label("sum_done"));
+                self.load("x9", from);
+                self.load("x10", to);
+                self.emit("\teor\tv16.16b, v16.16b, v16.16b");
+                // nothing when `to` is not past `from`, else whole pairs that leave at least one
+                // slot; a count too large to be one wraps negative and adds nothing
+                self.emit("\tcmp\tx9, x10");
+                self.emit(&format!("\tb.ge\t{end}"));
+                self.emit("\tsub\tx10, x10, x9");
+                self.emit("\tsub\tx10, x10, #1");
+                self.emit("\tands\tx10, x10, #-2");
+                self.emit(&format!("\tb.le\t{end}"));
+                self.emit("\tadd\tx10, x10, x9");
+                let base = self.base(data, "x11");
+                self.emit(&format!("\tadd\tx17, {base}, x9, lsl #3"));
+                self.emit(&format!("{top}:"));
+                self.emit("\tldr\tq17, [x17]");
+                self.emit("\tadd\tv16.2d, v16.2d, v17.2d");
+                self.emit("\tadd\tx17, x17, #16");
+                self.emit("\tadd\tx9, x9, #2");
+                self.emit("\tcmp\tx9, x10");
+                self.emit(&format!("\tb.lt\t{top}"));
+                self.emit(&format!("{end}:"));
+                self.emit("\taddp\td16, v16.2d");
+                self.emit("\tfmov\tx11, d16");
+                self.store(sum, "x11");
+                self.store(done, "x9");
+            }
+
             Inst::FloatPair { op, dsts, lhs, rhs } => {
                 let lhs = [frame.value(lhs[0])?, frame.value(lhs[1])?];
                 let rhs = [frame.value(rhs[0])?, frame.value(rhs[1])?];

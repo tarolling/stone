@@ -1,0 +1,41 @@
+// == on lists, which a build compares a vector of slots at a time when they hold ints, bools,
+// or floats
+struct Point:
+    x: int
+    y: int
+
+// how many of the lists that differ from xs in one place compare equal, which must be none
+fn differing(n: int) -> int:
+    same = 0
+    for at in range(n):
+        xs = []
+        ys = []
+        for k in range(n):
+            xs.append(k * 3)
+            if k == at:
+                ys.append(k * 3 + 1)
+            else:
+                ys.append(k * 3)
+        if xs == ys or ys == xs:
+            same += 1
+    ret same
+
+for n in range(10):
+    xs = []
+    for k in range(n):
+        xs.append(k - 4)
+    ys = xs[:]
+    longer = xs[:]
+    longer.append(0)
+    print(n, xs == ys, xs != ys, differing(n), xs == longer)
+
+inf = 1e308 * 10.0
+nan = inf - inf
+fs = [1.5, nan, 2.0]
+print(fs == fs, fs != fs, [nan] == [nan], [0.0, 1.0] == [-0.0, 1.0], [0.0, 1.0, 2.0] == [0.0, 1.0, -2.0])
+print([1.0, 2.0, 3.0] == [1.0, 2.0, 3.0], [inf, -inf] == [inf, -inf], [1.0, nan, 3.0] != [1.0, nan, 3.0])
+print([true, false, true] == [true, false, true], [true, false] == [true, true], [] == [true])
+print([(1, 2), (3, 4)] == [(1, 2), (3, 4)], [(1, 2), (3, 4)] == [(1, 2), (3, 5)])
+print([Point(x=1, y=2)] == [Point(x=1, y=2)], [Point(x=1, y=2)] == [Point(x=2, y=1)])
+print([[1, 2], [3]] == [[1, 2], [3]], [[1, 2], [3]] == [[1, 2], [4]], ["a", "b"] == ["a", "b"])
+print([(1, 2.5)] == [(1, 2.5)], [(1, nan)] == [(1, nan)])

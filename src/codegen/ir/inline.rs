@@ -312,6 +312,19 @@ pub(super) fn rename_inst(
             lhs: lhs.map(o),
             rhs: rhs.map(o),
         },
+        Inst::IntSum {
+            sum,
+            done,
+            data,
+            from,
+            to,
+        } => Inst::IntSum {
+            sum: reg(sum),
+            done: reg(done),
+            data: o(data),
+            from: o(from),
+            to: o(to),
+        },
         Inst::Trig { func, dst, args } => Inst::Trig {
             func,
             dst: reg(dst),

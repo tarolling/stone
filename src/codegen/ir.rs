@@ -413,6 +413,20 @@ pub enum Inst {
         lhs: [Operand; 2],
         rhs: [Operand; 2],
     },
+    /// The sum of the ints at slots `from` to below `done` of the list whose first element is at
+    /// `data`, added a vector at a time, which only the optimizer's `sum` pass writes: `done` is
+    /// `from` plus the most whole vectors that leave at least one slot below `to`, or `from` when
+    /// `to` is not past it, for the loop that follows, which always runs a turn, to add the rest
+    /// one at a time. Ints wrap, so adding them in any order
+    /// gives the same sum. It is not a call: it uses only scratch registers. For example,
+    /// `v7, v3 = int_sum v6, v3, v4` adds `data[v3]` up to below `v4` and moves `v3` on.
+    IntSum {
+        sum: VReg,
+        done: VReg,
+        data: Operand,
+        from: Operand,
+        to: Operand,
+    },
     /// A call of a trigonometric function of `math` on floats, as `v3 = sin v2` or
     /// `v5 = atan2 v1, v2`, which only lowering writes: [`trig::share`] computes each value once,
     /// and [`trig::expand`] then replaces each with inline code before inlining, so nothing
@@ -668,6 +682,7 @@ impl Inst {
             Inst::Call { dsts, .. } => dsts.clone(),
             Inst::ReducePio2 { n, hi, lo, .. } => vec![*n, *hi, *lo],
             Inst::FloatPair { dsts, .. } => dsts.to_vec(),
+            Inst::IntSum { sum, done, .. } => vec![*sum, *done],
             Inst::SinCos { sin, cos, .. } => vec![*sin, *cos],
             _ => self.def().into_iter().collect(),
         }
@@ -715,6 +730,7 @@ impl Inst {
             Inst::Trig { dst, .. } => Some(*dst),
             Inst::SinCos { sin, .. } => Some(*sin),
             Inst::FloatPair { dsts, .. } => Some(dsts[0]),
+            Inst::IntSum { sum, .. } => Some(*sum),
             Inst::ListStore { old: dst, .. } => *dst,
             Inst::StoreGlobal { .. }
             | Inst::ListInit { .. }
@@ -750,6 +766,7 @@ impl Inst {
             | Inst::ListUnique { src, .. } => vec![*src],
             Inst::FloatPair { op: None, lhs, .. } => lhs.to_vec(),
             Inst::FloatPair { lhs, rhs, .. } => vec![lhs[0], rhs[0], lhs[1], rhs[1]],
+            Inst::IntSum { data, from, to, .. } => vec![*data, *from, *to],
             Inst::EnumTag { value, .. } | Inst::FieldGet { value, .. } => vec![*value],
             Inst::FieldInit { value, src, .. } => vec![*value, *src],
             Inst::VariantStatic { .. }
@@ -1227,6 +1244,13 @@ impl fmt::Display for Inst {
             Inst::FloatNeg { dst, src } => write!(f, "{dst} = fneg {src}"),
             Inst::FloatAbs { dst, src } => write!(f, "{dst} = fabs {src}"),
             Inst::FloatSqrt { dst, src } => write!(f, "{dst} = fsqrt {src}"),
+            Inst::IntSum {
+                sum,
+                done,
+                data,
+                from,
+                to,
+            } => write!(f, "{sum}, {done} = int_sum {data}, {from}, {to}"),
             Inst::FloatPair { op, dsts, lhs, rhs } => {
                 let [a, b] = dsts;
                 match op {

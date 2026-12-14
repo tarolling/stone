@@ -306,6 +306,12 @@ pub(super) fn rename_inst(
             dst: reg(dst),
             src: o(src),
         },
+        Inst::FloatPair { op, dsts, lhs, rhs } => Inst::FloatPair {
+            op,
+            dsts: dsts.map(reg),
+            lhs: lhs.map(o),
+            rhs: rhs.map(o),
+        },
         Inst::Trig { func, dst, args } => Inst::Trig {
             func,
             dst: reg(dst),

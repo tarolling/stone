@@ -77,6 +77,11 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
 - A loop whose test bounds how many times it turns, and that appends to a list on every turn,
   gives the list room for all of it before it starts, in built programs, and checks once before
   the loop, rather than on every turn, that nothing else holds the list.
+- A loop whose turns each take a square root or divide floats, and whose next turn needs nothing
+  the turn before changes, computes two turns at once in built programs when both turns' floats
+  fit in registers: both square roots in one instruction, then both divisions, each rounded on
+  its own, so results stay the same bits and a division by zero still fails. A long loop of them
+  runs about 1.4 times as fast. `nbody` is unchanged, since two of its turns need more registers.
 
 ### Removed
 

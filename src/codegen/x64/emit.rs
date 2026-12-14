@@ -1407,6 +1407,37 @@ impl X64Generator {
                 self.store(dst, target);
             }
 
+            Inst::FloatPair { op, dsts, lhs, rhs } => {
+                let lhs = [frame.value(lhs[0])?, frame.value(lhs[1])?];
+                let rhs = [frame.value(rhs[0])?, frame.value(rhs[1])?];
+                let dsts = [frame.reg(dsts[0])?, frame.reg(dsts[1])?];
+                // lane 0's zero divisor fails first, as its turn came first
+                if *op == Some(BinOp::Div) {
+                    for divisor in rhs {
+                        self.load_xmm("xmm1", divisor);
+                        self.fail_on_float_zero("xmm1");
+                    }
+                }
+                // lane 0 in the low half and lane 1 in the high half of xmm0, and the right
+                // operands likewise in xmm1
+                self.load_xmm("xmm0", lhs[0]);
+                self.load_xmm("xmm1", lhs[1]);
+                self.emit("\tunpcklpd\txmm0, xmm1");
+                match op {
+                    None => self.emit("\tsqrtpd\txmm0, xmm0"),
+                    Some(BinOp::Div | BinOp::DivUnchecked) => {
+                        self.load_xmm("xmm1", rhs[0]);
+                        self.load_xmm("xmm2", rhs[1]);
+                        self.emit("\tunpcklpd\txmm1, xmm2");
+                        self.emit("\tdivpd\txmm0, xmm1");
+                    }
+                    Some(op) => return Err(format!("no pair of float {op:?}")),
+                }
+                self.store_xmm(dsts[0], "xmm0");
+                self.emit("\tunpckhpd\txmm0, xmm0");
+                self.store_xmm(dsts[1], "xmm0");
+            }
+
             Inst::FloatSqrt { dst, src } => {
                 let (dst, src) = (frame.reg(*dst)?, frame.value(*src)?);
                 let result = match dst {

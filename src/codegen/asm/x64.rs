@@ -780,7 +780,7 @@ const UNARY: [(&str, u8, u8, u8); 8] = [
 
 /// SSE instructions written `op xmm, xmm/mem`, with their prefix and opcode: scalar doubles, then
 /// packed doubles and quadwords.
-const SSE: [(&str, u8, u8); 20] = [
+const SSE: [(&str, u8, u8); 23] = [
     ("addsd", 0xf2, 0x58),
     ("mulsd", 0xf2, 0x59),
     ("subsd", 0xf2, 0x5c),
@@ -802,6 +802,9 @@ const SSE: [(&str, u8, u8); 20] = [
     ("pand", 0x66, 0xdb),
     ("por", 0x66, 0xeb),
     ("punpcklqdq", 0x66, 0x6c),
+    ("sqrtpd", 0x66, 0x51),
+    ("unpcklpd", 0x66, 0x14),
+    ("unpckhpd", 0x66, 0x15),
 ];
 
 fn encode(
@@ -2047,6 +2050,11 @@ mod tests {
             ("pxor xmm5, xmm5", "66 0f ef ed"),
             ("punpcklqdq xmm3, xmm3", "66 0f 6c db"),
             ("punpcklqdq xmm13, xmm13", "66 45 0f 6c ed"),
+            ("unpcklpd xmm0, xmm1", "66 0f 14 c1"),
+            ("unpcklpd xmm0, xmm15", "66 41 0f 14 c7"),
+            ("unpckhpd xmm9, xmm9", "66 45 0f 15 c9"),
+            ("sqrtpd xmm0, xmm0", "66 0f 51 c0"),
+            ("sqrtpd xmm8, xmm9", "66 45 0f 51 c1"),
             ("cmppd xmm5, xmm4, 0", "66 0f c2 ec 00"),
             ("cmppd xmm14, xmm9, 0", "66 45 0f c2 f1 00"),
             ("movmskpd eax, xmm5", "66 0f 50 c5"),

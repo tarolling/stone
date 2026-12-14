@@ -1631,6 +1631,37 @@ impl Arm64Generator {
                 self.store(dst, "x9");
             }
 
+            Inst::FloatPair { op, dsts, lhs, rhs } => {
+                let lhs = [frame.value(lhs[0])?, frame.value(lhs[1])?];
+                let rhs = [frame.value(rhs[0])?, frame.value(rhs[1])?];
+                let dsts = [frame.reg(dsts[0])?, frame.reg(dsts[1])?];
+                // lane 0's zero divisor fails first, as its turn came first
+                if *op == Some(BinOp::Div) {
+                    for divisor in rhs {
+                        self.load_float("d1", divisor);
+                        self.fail_on_float_zero("d1");
+                    }
+                }
+                // lane 0 in the low half and lane 1 in the high half of v0, and the right
+                // operands likewise in v1
+                self.load_float("d0", lhs[0]);
+                self.load_float("d2", lhs[1]);
+                self.emit("\tins\tv0.d[1], v2.d[0]");
+                match op {
+                    None => self.emit("\tfsqrt\tv0.2d, v0.2d"),
+                    Some(BinOp::Div | BinOp::DivUnchecked) => {
+                        self.load_float("d1", rhs[0]);
+                        self.load_float("d2", rhs[1]);
+                        self.emit("\tins\tv1.d[1], v2.d[0]");
+                        self.emit("\tfdiv\tv0.2d, v0.2d, v1.2d");
+                    }
+                    Some(op) => return Err(format!("no pair of float {op:?}")),
+                }
+                self.emit("\tdup\td1, v0.d[1]");
+                self.store_float(dsts[0], "d0");
+                self.store_float(dsts[1], "d1");
+            }
+
             Inst::FloatSqrt { dst, src } => {
                 let (dst, src) = (frame.reg(*dst)?, frame.value(*src)?);
                 let src = self.float_operand(src, "d0");

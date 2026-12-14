@@ -74,17 +74,15 @@ What stone already infers:
 - **Memory management.** Compiled programs count references, with no garbage collector. The
   compiler places every retain and release, decides which parameters are only borrowed, and
   skips counting where it can prove a count would not matter.
-- **What to include.** Imports run nothing, and runtime routines are compiled into a program
-  only if it calls them.
+- **What to include.** Imports run nothing, and a function is compiled into a program only if
+  the program can reach it, whether it comes from a library or from the program's own file, and
+  runtime routines are compiled in only if what is left calls them.
 
 What it should infer next:
 
 - **Where values live.** Values that never escape a function should live on its stack. An
   update to a value nothing else refers to already happens in place; see
   [value semantics](#value-semantics).
-- **Dead code.** A library's functions, and the runtime routines only they call, are already
-  left out unless the program reaches them; the entry file's own functions that are never
-  called should be left out too.
 
 Status: packages apply the same idea to versions. A `stone.toml` gives each dependency only the
 oldest version it works with, and stone uses the newest version anything in the program asks
@@ -319,9 +317,9 @@ the copy for `int`. A trait is also a type of values, as `dyn Shape` is in Rust 
 nothing to write: a value becomes a `Shape` wherever one is expected, and is then one counted
 object holding the value and the address of its type's table of methods, a table of jumps in
 the code so no executable needs its data relocated, and a call through it is an indirect call
-of the table's entry. A method that changes `self` through one makes a new object for now,
-where a uniquely held one could change in place, and `match` finds the type back by comparing
-the table's address.
+of the table's entry. A method that changes `self` through one changes the object in place when
+nothing else holds it, and otherwise makes a new one, as copy on write does for a list, and
+`match` finds the type back by comparing the table's address.
 A function value is the address of its function, so a call through one is an indirect call,
 but a call that passes a function by its name, as `xs.map(double)` does, compiles to a copy of
 the callee that calls that function directly, as a copy of a generic function does its bound's

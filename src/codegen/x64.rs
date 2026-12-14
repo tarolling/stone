@@ -153,7 +153,8 @@ impl AssemblyGenerator for X64Generator {
                         .uses(&["stone.net_connect", "stone.net_listen", "stone.net_accept"]);
                 let windows = self.ctx.uses(&["stone.win_open"]);
                 let tasks = self.ctx.uses(&["stone.task_spawn"]);
-                builtins::enum_runtime(self, sockets, windows, tasks);
+                let unique = self.ctx.uses(&["stone.enum_unique"]);
+                builtins::enum_runtime(self, sockets, windows, tasks, unique);
                 if tasks {
                     let features = thread::Features {
                         walks: self.ctx.walks_calls(),
@@ -1588,8 +1589,7 @@ mod tests {
 
     #[test]
     fn loop_tests_compare_and_jump_without_a_bool() {
-        let source =
-            "fn f(n: int) -> int:\n    i = 0\n    while i < n:\n        i = i + 1\n    ret i\n";
+        let source = "fn f(n: int) -> int:\n    i = 0\n    while i < n:\n        i = i + 1\n    ret i\nprint(f(3))\n";
         let f = function_text(&assemble(source).unwrap(), "f");
         assert!(f.contains("\tcmp\t"), "{f}");
         assert!(f.contains("\tjge\t") || f.contains("\tjl\t"), "{f}");

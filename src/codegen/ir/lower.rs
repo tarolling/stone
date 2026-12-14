@@ -9043,10 +9043,23 @@ impl<'a> Lowerer<'a> {
             dst: table,
             value: Operand::Reg(value),
         });
-        // the method owns the value it changes, so it gets a reference to each of its values
-        // before the trait value, which this owns, goes
         let kinds: Vec<Option<RcKind>> = self.leaves(ty).iter().map(RcKind::of).collect();
         let mut args = self.held_values(Operand::Reg(value), ty);
+        // a trait value nothing else holds is changed in place: the method takes its values
+        // moved out and its results go back into the same object
+        let unique = self.runtime_call("stone.enum_unique", vec![Operand::Reg(value)], None);
+        let (shared, moved, call) = (self.new_block(), self.new_block(), self.new_block());
+        self.terminate(Terminator::CmpBranch {
+            cond: Cond::Eq,
+            float: false,
+            lhs: unique,
+            rhs: Operand::Imm(0),
+            then: shared,
+            otherwise: moved,
+        });
+        // the method owns the value it changes, so it gets a reference to each of its values
+        // before the trait value, which this owns, goes
+        self.start(shared);
         for (&leaf, kind) in args.iter().zip(&kinds) {
             if kind.is_some() {
                 self.push(Inst::Retain { src: leaf });
@@ -9056,6 +9069,10 @@ impl<'a> Lowerer<'a> {
             src: Operand::Reg(value),
             kind: RcKind::Enum,
         });
+        self.terminate(Terminator::Jump(call));
+        self.start(moved);
+        self.terminate(Terminator::Jump(call));
+        self.start(call);
         for (k, param) in method.params.iter().enumerate() {
             let owns = owned.get(1 + k).copied().unwrap_or(false);
             for leaf in self.leaves(param) {
@@ -9080,12 +9097,34 @@ impl<'a> Lowerer<'a> {
             callee: Callee::User(label),
             args,
         });
+        let changed: Vec<Operand> = changed.into_iter().map(Operand::Reg).collect();
+        let results: Vec<Operand> = results.into_iter().map(Operand::Reg).collect();
+        let (rebuilt, stored) = (self.new_block(), self.new_block());
+        self.terminate(Terminator::CmpBranch {
+            cond: Cond::Eq,
+            float: false,
+            lhs: unique,
+            rhs: Operand::Imm(0),
+            then: rebuilt,
+            otherwise: stored,
+        });
+        self.start(rebuilt);
         let dst = self.fresh();
-        let changed = changed.into_iter().map(Operand::Reg).collect();
-        self.new_object(dst, Operand::Reg(table), changed, &kinds);
-        let mut returned: Vec<Operand> = results.into_iter().map(Operand::Reg).collect();
-        returned.push(Operand::Reg(dst));
-        self.terminate(Terminator::Return(returned));
+        self.new_object(dst, Operand::Reg(table), changed.clone(), &kinds);
+        self.terminate(Terminator::Return(
+            [results.clone(), vec![Operand::Reg(dst)]].concat(),
+        ));
+        self.start(stored);
+        for (slot, src) in changed.into_iter().enumerate() {
+            self.push(Inst::FieldInit {
+                value: Operand::Reg(value),
+                slot,
+                src,
+            });
+        }
+        self.terminate(Terminator::Return(
+            [results, vec![Operand::Reg(value)]].concat(),
+        ));
         Ok(Function {
             name: self.name.clone(),
             params: taken,

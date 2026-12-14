@@ -70,6 +70,10 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
   `gui.canvas(width=, height=, pixels=)`. A canvas now keeps the shapes drawn on it and draws
   them when its pixels are needed, so a GPU can draw them; every pixel comes out as before, and
   printing a canvas and `==` are unchanged.
+- A built program leaves out the functions of its own file that nothing calls, as it already
+  left out unused library functions, along with any runtime routines only they needed.
+- A method that changes `self` through a trait value changes the value in place when nothing
+  else holds it, instead of making a new object each call.
 
 ### Removed
 

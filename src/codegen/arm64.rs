@@ -155,7 +155,8 @@ impl AssemblyGenerator for Arm64Generator {
                     self.ctx
                         .uses(&["stone.net_connect", "stone.net_listen", "stone.net_accept"]);
                 let tasks = self.ctx.uses(&["stone.task_spawn"]);
-                builtins::enum_runtime(self, sockets, tasks);
+                let unique = self.ctx.uses(&["stone.enum_unique"]);
+                builtins::enum_runtime(self, sockets, tasks, unique);
                 if tasks {
                     let features = crate::codegen::x64::thread::Features {
                         walks: self.ctx.walks_calls(),

@@ -437,6 +437,26 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn a_reference_a_copy_hands_back_keeps_its_retain_through_the_optimizer() {
+        // `wrap` returns `b.name` as it came in, so its copy drops that result, and its retain
+        // gives the caller the reference the result was
+        let mut program = leaned(
+            "struct box:\n    name: str\n    n: int\n\nstruct wrapped:\n    items: list[int]\n    \
+             name: str\n\nfn wrap(b: box) -> wrapped:\n    ret wrapped(items=[b.n], name=b.name)\n\n\
+             w = wrap(box(name=\"x\", n=1))\nprint(w.name, w.items)\n",
+        );
+        crate::codegen::ir::opt::optimize(&mut program);
+        let copy = function(&program, Some("wrap..0lean")).unwrap();
+        let retains = copy
+            .blocks
+            .iter()
+            .flat_map(|block| &block.insts)
+            .filter(|inst| matches!(inst, Inst::Retain { .. }))
+            .count();
+        assert_eq!(retains, 1, "{copy}");
+    }
+
     const ACC: &str = "struct Acc:\n    a: int\n    b: int\n    c: str\n    items: list[int]\n\nimpl Acc:\n    fn bump(self, x: int):\n        self.a += x\n\n";
 
     #[test]

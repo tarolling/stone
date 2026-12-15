@@ -73,7 +73,9 @@ What stone already infers:
   it cannot stop a program by surprise.
 - **Memory management.** Compiled programs count references, with no garbage collector. The
   compiler places every retain and release, decides which parameters are only borrowed, and
-  skips counting where it can prove a count would not matter.
+  skips counting where it can prove a count would not matter: a variable that only reads an
+  element of a list, or a list the caller lends, holds it without a count of its own while
+  nothing could free it.
 - **What to include.** Imports run nothing, and a function is compiled into a program only if
   the program can reach it, whether it comes from a library or from the program's own file, and
   runtime routines are compiled in only if what is left calls them.
@@ -366,8 +368,11 @@ bools, or floats a vector of slots at a time: ints wrap, so a sum added in any o
 to the last bit, while a sum of floats stays in order, since adding floats in another order
 rounds differently. Searching a string (`find`, `in`, `count`, `replace`, and `split` with a
 separator) looks for the pattern's first byte 16 bytes at a time and compares the rest only where
-that byte appears. Splitting a value's live range around calls,
-and removing reference counts it can prove redundant beyond moves at last use, are future work.
+that byte appears. A variable that holds an element of a list it only reads, as a `for`
+loop's variable does, counts nothing while nothing runs that could free the element, and neither
+does a loop's hold on a list the function borrowed. Splitting a value's live range around calls,
+and counting less where calls happen, which needs to know what each callee could free, are
+future work.
 
 Proofs are how stone means to reach C's speed without giving up a check: the facts that make an
 access safe are the same ones that let the compiler drop its check, so the language keeps every

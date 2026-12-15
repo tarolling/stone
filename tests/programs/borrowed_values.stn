@@ -1,0 +1,104 @@
+// values a variable holds without counting them, while the list or global they came from keeps
+// them alive; built programs check that every object is freed exactly once
+struct pair:
+    name: str
+    tags: list[str]
+
+struct wrapped:
+    items: list[int]
+    name: str
+
+enum shape:
+    circle(float)
+    square(float)
+
+words = ["apple", "fig", "banana", "kiwi"]
+
+// returns a field of its parameter as it came in, so its result keeps a reference of its own
+fn wrap(p: pair) -> wrapped:
+    ret wrapped(items=[p.tags.len()], name=p.name)
+
+fn longest(ws: list[str]) -> int:
+    best = 0
+    for w in ws:
+        if w.len() > best:
+            best = w.len()
+    ret best
+
+fn rows_total(m: list[list[int]]) -> int:
+    t = 0
+    for i in range(m.len()):
+        row = m[i]
+        t += row.len() + row[0]
+    ret t
+
+fn pair_total(ps: list[pair]) -> int:
+    t = 0
+    for p in ps:
+        t += p.name.len() + p.tags.len()
+        for tag in p.tags:
+            t += tag.len()
+    ret t
+
+fn twice(ws: list[str]) -> int:
+    t = 0
+    for a in ws:
+        for b in ws:
+            t += a.len() * b.len()
+    ret t
+
+fn global_total() -> int:
+    t = 0
+    for w in words:
+        t += w.len()
+    ret t
+
+fn swap(ws: list[str]) -> str:
+    // the element outlives its place in the list
+    w = ws[0]
+    ws[0] = "changed"
+    ret w + "/" + ws[0]
+
+fn replaced(n: int) -> int:
+    xs = [str(n), "two"]
+    w = xs[0]
+    xs = ["other"]
+    ret w.len() + xs[0].len()
+
+fn kept(ws: list[str]) -> list[str]:
+    out = []
+    for w in ws:
+        if w.len() > 3:
+            out.append(w)
+    ret out
+
+fn areas(shapes: list[shape]) -> float:
+    t = 0.0
+    for s in shapes:
+        match s:
+            case shape.circle(r):
+                t += 3.0 * r * r
+            case shape.square(side):
+                t += side * side
+    ret t
+
+fn last_of(ws: list[str]) -> str:
+    last = ""
+    for w in ws:
+        last = w
+    ret last
+
+print(longest(words), longest([]), rows_total([[1, 2], [3], [4, 5, 6]]))
+ps = [pair(name="a", tags=["x", "yy"]), pair(name="bcd", tags=[])]
+print(pair_total(ps), twice(words), global_total())
+print(swap(["first", "second"]), replaced(12345))
+for _ in range(3):
+    made = wrap(ps[1])
+    print(made.name, made.items, ps[1].name)
+print(kept(words), areas([shape.circle(1.0), shape.square(2.0)]), last_of(words), last_of([]))
+// the list changes after a loop that only read it
+for w in words:
+    print(w.len())
+words.append("plum")
+words[0] = "pear"
+print(words, longest(words))

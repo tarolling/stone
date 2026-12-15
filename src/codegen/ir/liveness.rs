@@ -58,7 +58,7 @@ impl Set {
     }
 
     /// Adds every member of `other`, returning whether anything was new.
-    fn union(&mut self, other: &Set) -> bool {
+    pub(super) fn union(&mut self, other: &Set) -> bool {
         let mut changed = false;
         for (word, extra) in self.0.iter_mut().zip(&other.0) {
             let merged = *word | extra;
@@ -68,7 +68,14 @@ impl Set {
         changed
     }
 
-    fn iter(&self) -> impl Iterator<Item = VReg> + '_ {
+    /// Removes every member of `other`.
+    pub(super) fn subtract(&mut self, other: &Set) {
+        for (word, gone) in self.0.iter_mut().zip(&other.0) {
+            *word &= !gone;
+        }
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = VReg> + '_ {
         self.0.iter().enumerate().flat_map(|(i, &word)| {
             (0..64)
                 .filter(move |bit| word & (1 << bit) != 0)

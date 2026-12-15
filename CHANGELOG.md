@@ -91,6 +91,9 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
   Floats still compare as floats, so a list holding nan is not equal to itself.
 - `find`, `in`, `count`, `replace`, and `split` with a separator search 16 bytes at a time in
   built programs, comparing the rest of the pattern only where its first byte appears.
+- A variable that only reads elements of a list, such as a `for` loop's variable over a list of
+  strings, no longer counts references to them in built programs while nothing that could free
+  them runs, and neither does a loop over a list the function borrowed.
 
 ### Removed
 

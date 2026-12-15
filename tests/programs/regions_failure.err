@@ -1,0 +1,12 @@
+regions_failure.stn:8:23: error: division by zero
+  |
+8 |         ret Tree.Leaf(100 / (at - 14))
+  |                       ^^^^^^^^^^^^^^^
+regions_failure.stn:9:19: called from here (5 times)
+  |
+9 |     ret Tree.Node(make(depth - 1, at + 2), make(depth - 1, at + 1))
+  |                   ^^^^^^^^^^^^^^^^^^^^^^^
+regions_failure.stn:19:16: called from here
+   |
+19 |     print(size(make(5, 3 + i)))
+   |                ^^^^^^^^^^^^^^

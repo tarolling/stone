@@ -77,6 +77,7 @@ mod licm;
 mod pair;
 mod promote;
 mod ranges;
+mod regions;
 mod reserve;
 mod rows;
 mod split;
@@ -224,6 +225,7 @@ pub fn optimize_cached(
             }
         }
     }
+    retargeted.extend(regions::place(program));
     remove_uncalled(program, &retargeted);
     // each value a variable holds gets its own vreg, and so its own interval
     for function in &mut program.functions {
@@ -443,45 +445,74 @@ pub(crate) fn callees_first(program: &Program) -> Vec<usize> {
     order
 }
 
-/// Removes every copy that checks no precondition that no call calls, and every function of
-/// `retargeted` that nothing calls or names any more since its calls went to its copy.
+/// Removes every copy that checks no precondition, and every function of `retargeted`, since its
+/// calls went to a copy, that no function that stays calls or names, directly or through others
+/// that do. A function that only calls itself goes too.
 fn remove_uncalled(program: &mut Program, retargeted: &HashSet<String>) {
-    let mut named: HashSet<String> = HashSet::new();
-    for inst in program
+    let names = |function: &Function| -> Vec<String> {
+        let mut named = Vec::new();
+        for inst in function.blocks.iter().flat_map(|block| &block.insts) {
+            match inst {
+                Inst::Call {
+                    callee: Callee::User(label),
+                    ..
+                } => named.push(label.clone()),
+                Inst::Call {
+                    callee: Callee::Helper(label),
+                    ..
+                }
+                | Inst::FunctionAddress { label, .. }
+                | Inst::FunctionStatic { label, .. } => {
+                    let label = label
+                        .strip_prefix(crate::codegen::context::FUNCTION_PREFIX)
+                        .unwrap_or(label);
+                    named.push(label.to_string());
+                }
+                _ => {}
+            }
+        }
+        named
+    };
+    let suffix = proven_label("");
+    let position: HashMap<String, usize> = program
         .functions
         .iter()
-        .flat_map(|function| &function.blocks)
-        .flat_map(|block| &block.insts)
-    {
-        match inst {
-            Inst::Call {
-                callee: Callee::User(label),
-                ..
-            } => {
-                named.insert(label.clone());
+        .enumerate()
+        .filter_map(|(i, function)| Some((function.name.clone()?, i)))
+        .collect();
+    // what stays whatever calls it, and what a table of methods names
+    let mut pending: Vec<usize> = program
+        .functions
+        .iter()
+        .enumerate()
+        .filter(|(_, function)| {
+            function
+                .name
+                .as_ref()
+                .is_none_or(|name| !name.ends_with(&suffix) && !retargeted.contains(name))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    pending.extend(
+        program
+            .tables
+            .iter()
+            .flat_map(|(_, entries)| entries)
+            .filter_map(|label| position.get(label).copied()),
+    );
+    let mut kept = vec![false; program.functions.len()];
+    while let Some(i) = pending.pop() {
+        if std::mem::replace(&mut kept[i], true) {
+            continue;
+        }
+        for label in names(&program.functions[i]) {
+            if let Some(&j) = position.get(&label) {
+                pending.push(j);
             }
-            Inst::Call {
-                callee: Callee::Helper(label),
-                ..
-            }
-            | Inst::FunctionAddress { label, .. }
-            | Inst::FunctionStatic { label, .. } => {
-                let label = label
-                    .strip_prefix(crate::codegen::context::FUNCTION_PREFIX)
-                    .unwrap_or(label);
-                named.insert(label.to_string());
-            }
-            _ => {}
         }
     }
-    let suffix = proven_label("");
-    program.functions.retain(|function| {
-        let Some(name) = &function.name else {
-            return true;
-        };
-        let removable = name.ends_with(&suffix) || retargeted.contains(name);
-        !removable || named.contains(name)
-    });
+    let mut kept = kept.into_iter();
+    program.functions.retain(|_| kept.next().unwrap_or(true));
 }
 
 /// Removes every [`Inst::Never`] that stands for a precondition the callers proved, which a
@@ -3600,5 +3631,76 @@ mod tests {
         assert_eq!(count(&f, is_enum_new).0, 1, "{f}");
         // the first, made before the loop, is gone before the loop makes another
         assert_eq!(count(&f, is_stack_enum), (0, 1), "{f}");
+    }
+
+    const BUILD: &str = "enum tree:\n    leaf\n    node(tree, tree)\n\
+                         fn make(d: int) -> tree:\n    if d == 0:\n        \
+                         ret tree.node(tree.leaf, tree.leaf)\n    \
+                         ret tree.node(make(d - 1), make(d - 1))\n\
+                         fn check(t: tree) -> int:\n    match t:\n        case tree.leaf:\n            \
+                         ret 0\n        case tree.node(l, r):\n            \
+                         ret 1 + check(l) + check(r)\n";
+
+    fn calls_runtime(label: &'static str) -> impl Fn(&Inst) -> bool {
+        move |inst| matches!(inst, Inst::Call { callee: Callee::Runtime(found), .. } if *found == label)
+    }
+
+    fn total(counts: (usize, usize)) -> usize {
+        counts.0 + counts.1
+    }
+
+    #[test]
+    fn a_tree_made_for_one_statement_is_made_in_a_region() {
+        let source = format!(
+            "{BUILD}fn total(n: int) -> int:\n    t = 0\n    for i in range(n):\n        \
+             t += check(make(4))\n    ret t\n"
+        );
+        let program = optimized_program(&source, Options::default());
+        let f = &program["total"];
+        assert_eq!(called(f), ["make..0region", "check"], "{f}");
+        assert_eq!(count(f, calls_runtime("stone.region_begin")), (1, 0), "{f}");
+        assert_eq!(count(f, calls_runtime("stone.region_end")), (1, 0), "{f}");
+        assert_eq!(
+            total(count(f, |inst| matches!(inst, Inst::Release { .. }))),
+            0
+        );
+        // the copy makes its values in the region and counts none of them
+        let copy = &program["make..0region"];
+        assert!(called(copy).iter().all(|label| label == "make..0region"));
+        assert_eq!(total(count(copy, calls_runtime("stone.region_enum"))), 2);
+        assert_eq!(total(count(copy, is_enum_new)), 0);
+        let counting = |inst: &Inst| matches!(inst, Inst::Retain { .. } | Inst::Release { .. });
+        assert_eq!(total(count(copy, counting)), 0, "{copy}");
+        // nothing calls the original any more
+        assert!(!program.contains_key("make"));
+    }
+
+    #[test]
+    fn a_tree_that_outlives_its_statement_stays_on_the_heap() {
+        let cases = [
+            // the list keeps it
+            "fn keep(n: int) -> int:\n    xs = [make(1)]\n    xs.append(make(n))\n    \
+             ret xs.len()\n",
+            // what it returns is part of its argument
+            "fn first(t: tree) -> tree:\n    match t:\n        case tree.leaf:\n            \
+             ret t\n        case tree.node(l, _r):\n            ret l\n\
+             fn keep(n: int) -> int:\n    ret check(first(make(n)))\n",
+            // the tree it builds holds its argument
+            "fn grow(t: tree, d: int) -> tree:\n    if d == 0:\n        ret t\n    \
+             ret tree.node(grow(t, d - 1), tree.leaf)\n\
+             fn keep(n: int) -> int:\n    ret check(grow(make(1), n))\n",
+            // it lets go of a tree it made, which would stay in the region
+            "fn waste(d: int) -> tree:\n    _a = make(d)\n    ret make(d)\n\
+             fn keep(n: int) -> int:\n    ret check(waste(n))\n",
+        ];
+        for case in cases {
+            let program = optimized_program(&format!("{BUILD}{case}"), Options::default());
+            let f = &program["keep"];
+            assert_eq!(
+                total(count(f, calls_runtime("stone.region_begin"))),
+                0,
+                "{f}"
+            );
+        }
     }
 }

@@ -77,7 +77,8 @@ What stone already infers:
   element of a list, or a list the caller lends, holds it without a count of its own while
   nothing could free it. An enum value a function makes, reads, and lets go of, never storing
   it, passing it to a call, or returning it, lives in the function's frame rather than on the
-  heap.
+  heap. A tree that a call builds for one statement, which the rest of the statement only reads,
+  is made in a region that the statement's end gives back at once, rather than node by node.
 - **What to include.** Imports run nothing, and a function is compiled into a program only if
   the program can reach it, whether it comes from a library or from the program's own file, and
   runtime routines are compiled in only if what is left calls them.
@@ -85,8 +86,8 @@ What stone already infers:
 What it should infer next:
 
 - **Where values live.** Closures and trait values, which are passed to their own code, and
-  values passed to functions that only read them, should live on the stack too, which needs a
-  summary of what each function keeps of its arguments. An update to a value nothing else
+  values passed to functions that only read them, should live on the stack too. The summaries
+  regions use already say which parameters a function only reads. An update to a value nothing else
   refers to already happens in place; see [value semantics](#value-semantics).
 
 Status: packages apply the same idea to versions. A `stone.toml` gives each dependency only the
@@ -348,6 +349,15 @@ returned, lives in that function's frame instead: a loop that builds a tree node
 makes each turn's node in the same room, once the last turn's is gone, and its count and releases
 stay, so letting go of it still releases what it holds. Such a loop, whose node holds two leaves
 that are still allocated, runs about 1.25 times as fast.
+A call that builds a value from numbers alone, as `make(depth)` builds a tree in `binary_trees`,
+makes everything its result reaches, so when the statement that calls it only reads the result,
+through functions that let nothing of it outlive them, and then lets go of it, the call runs a
+copy of the function that takes each node from a region by moving a pointer along, and the
+statement's end gives the region back in one step. Each node there counts as a string literal
+does, so no release frees it, and nothing is counted while the tree is built. Regions nest, as
+calls do, and keep their memory for the next statement, so a loop that builds and checks a tree
+on each turn takes its memory once. `binary_trees` runs about 1.5 times as fast. The tuned Rust
+version is still faster, since checking a tree in stone still counts each node it reads.
 The same arithmetic on lists is the first code stone writes for GPUs: a build for Linux or
 Windows (`--no-gpu` opts out) turns each such expression into a kernel that computes every
 element exactly as the processor does, rounding each float operation on its own and flagging a
@@ -418,8 +428,7 @@ step of them two at a time, which stone could do next by packing whole turns int
 when it knows how many bodies there are. A loop whose test bounds how many times it turns, and
 that appends to a list on every turn, gives the list room for all of it before it starts, so it
 is never reallocated as it fills, and appending to the list itself no longer stops the loop from
-making it unique once, before it, rather than on every turn. The other next steps: allocating
-values that never escape a statement from a region freed at once (`binary_trees`), and choosing
+making it unique once, before it, rather than on every turn. The other next step: choosing
 smaller layouts, such as bytes for a list that only holds 0 and 1, from what the facts show.
 
 Proving all this costs time at build time, which the programmer should pay once. Status: every

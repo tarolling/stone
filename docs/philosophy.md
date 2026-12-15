@@ -75,16 +75,19 @@ What stone already infers:
   compiler places every retain and release, decides which parameters are only borrowed, and
   skips counting where it can prove a count would not matter: a variable that only reads an
   element of a list, or a list the caller lends, holds it without a count of its own while
-  nothing could free it.
+  nothing could free it. An enum value a function makes, reads, and lets go of, never storing
+  it, passing it to a call, or returning it, lives in the function's frame rather than on the
+  heap.
 - **What to include.** Imports run nothing, and a function is compiled into a program only if
   the program can reach it, whether it comes from a library or from the program's own file, and
   runtime routines are compiled in only if what is left calls them.
 
 What it should infer next:
 
-- **Where values live.** Values that never escape a function should live on its stack. An
-  update to a value nothing else refers to already happens in place; see
-  [value semantics](#value-semantics).
+- **Where values live.** Closures and trait values, which are passed to their own code, and
+  values passed to functions that only read them, should live on the stack too, which needs a
+  summary of what each function keeps of its arguments. An update to a value nothing else
+  refers to already happens in place; see [value semantics](#value-semantics).
 
 Status: packages apply the same idea to versions. A `stone.toml` gives each dependency only the
 oldest version it works with, and stone uses the newest version anything in the program asks
@@ -340,6 +343,11 @@ in registers as its tag and its values side by side, as a tuple is, once its typ
 known, so `some(x)` allocates nothing and a function returns an `option[int]` in two registers;
 the compiler decides this for each type, boxing one that would be wider than eight values or
 make a list's element or a boxed variant hold more than 32.
+A boxed value that never leaves the function that makes it, never stored, passed to a call, or
+returned, lives in that function's frame instead: a loop that builds a tree node and matches it
+makes each turn's node in the same room, once the last turn's is gone, and its count and releases
+stay, so letting go of it still releases what it holds. Such a loop, whose node holds two leaves
+that are still allocated, runs about 1.25 times as fast.
 The same arithmetic on lists is the first code stone writes for GPUs: a build for Linux or
 Windows (`--no-gpu` opts out) turns each such expression into a kernel that computes every
 element exactly as the processor does, rounding each float operation on its own and flagging a

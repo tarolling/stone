@@ -153,6 +153,9 @@ struct Frame {
     /// The bytes at the bottom of the frame for arguments past the eighth, and results past
     /// [`RESULT_REGS`], of the calls the function makes, below the spill slots.
     outgoing: i64,
+    /// Where the room for values made in the frame starts above `sp` (see [`Inst::StackEnum`]),
+    /// above the spill slots.
+    room: i64,
     blocks: Vec<String>,
     epilogue: String,
     /// How many parameters arrive on the stack, above which the caller has room for the results
@@ -224,7 +227,8 @@ impl Arm64Generator {
             .max()
             .unwrap_or(0);
         let outgoing = align16(8 * stack_args as i64);
-        let locals = outgoing + align16(8 * allocation.spill_slots as i64);
+        let room = outgoing + align16(8 * allocation.spill_slots as i64);
+        let locals = room + function.stack_room() as i64;
 
         let blocks = (0..function.blocks.len())
             .map(|_| self.ctx.new_label("block"))
@@ -232,6 +236,7 @@ impl Arm64Generator {
         let frame = Frame {
             locations: allocation.locations,
             outgoing,
+            room,
             blocks,
             epilogue: self.ctx.new_label("return"),
             stack_params: function.params.len().saturating_sub(ARG_REGS.len()),
@@ -1417,6 +1422,33 @@ impl Arm64Generator {
                 let reg = self.operand(src, "x16");
                 let offset = FIELDS_OFFSET + 8 * *slot as i64;
                 self.emit(&format!("\tstr\t{reg}, [{base}, #{offset}]"));
+            }
+
+            Inst::StackEnum {
+                dst,
+                tag,
+                kinds,
+                at,
+                ..
+            } => {
+                // the allocator header 0 says it is in a frame, then the count, tag, and kinds
+                let header = frame.room + *at as i64;
+                if fits_arith(header) {
+                    self.emit(&format!("\tadd\tx16, sp, #{header}"));
+                } else {
+                    self.mov_imm("x17", header);
+                    self.emit("\tadd\tx16, sp, x17");
+                }
+                self.emit("\tmov\tx17, #1");
+                self.emit("\tstp\txzr, x17, [x16]");
+                self.load("x17", frame.value(*tag)?);
+                self.emit("\tstr\tx17, [x16, #16]");
+                self.mov_imm("x17", *kinds);
+                self.emit("\tstr\tx17, [x16, #24]");
+                let dst = frame.reg(*dst)?;
+                let target = self.target(dst);
+                self.emit(&format!("\tadd\t{target}, x16, #{FIELDS_OFFSET}"));
+                self.store(dst, target);
             }
 
             Inst::VariantStatic { dst, tag } => {

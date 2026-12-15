@@ -707,6 +707,20 @@ impl<'a> Writer<'a> {
                     self.operand(*operand);
                 }
             }
+            Inst::StackEnum {
+                dst,
+                tag,
+                kinds,
+                slots,
+                at,
+            } => {
+                self.byte(48);
+                self.vreg(*dst);
+                self.operand(*tag);
+                self.operand(Operand::Imm(*kinds));
+                self.usize(*slots);
+                self.usize(*at);
+            }
         }
     }
 
@@ -1371,6 +1385,16 @@ impl<'a> Reader<'a> {
                 data: self.operand()?,
                 from: self.operand()?,
                 to: self.operand()?,
+            },
+            48 => Inst::StackEnum {
+                dst: self.vreg()?,
+                tag: self.operand()?,
+                kinds: match self.operand()? {
+                    Operand::Imm(kinds) => kinds,
+                    Operand::Reg(_) => return None,
+                },
+                slots: self.usize()?,
+                at: self.usize()?,
             },
             _ => return None,
         })

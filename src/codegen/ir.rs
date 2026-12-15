@@ -402,6 +402,17 @@ pub enum Inst {
     FloatAbs { dst: VReg, src: Operand },
     /// The correctly rounded square root of a float, which is nan for a negative one.
     FloatSqrt { dst: VReg, src: Operand },
+    /// Two float operations of one kind side by side in one vector register, which only the
+    /// optimizer's `pair` pass writes: the square roots of `lhs` when `op` is `None`, else
+    /// `lhs op rhs` for `Div` or `DivUnchecked`, lane 0 into `dsts[0]` and lane 1 into `dsts[1]`.
+    /// Each lane rounds on its own, as the scalar instruction would, and a checked division
+    /// fails for lane 0's zero divisor before lane 1's, as `v4, v9 = fdiv2 [v1, v1], [v3, v8]`.
+    FloatPair {
+        op: Option<BinOp>,
+        dsts: [VReg; 2],
+        lhs: [Operand; 2],
+        rhs: [Operand; 2],
+    },
     /// A call of a trigonometric function of `math` on floats, as `v3 = sin v2` or
     /// `v5 = atan2 v1, v2`, which only lowering writes: [`trig::share`] computes each value once,
     /// and [`trig::expand`] then replaces each with inline code before inlining, so nothing
@@ -656,6 +667,7 @@ impl Inst {
         match self {
             Inst::Call { dsts, .. } => dsts.clone(),
             Inst::ReducePio2 { n, hi, lo, .. } => vec![*n, *hi, *lo],
+            Inst::FloatPair { dsts, .. } => dsts.to_vec(),
             Inst::SinCos { sin, cos, .. } => vec![*sin, *cos],
             _ => self.def().into_iter().collect(),
         }
@@ -702,6 +714,7 @@ impl Inst {
             Inst::ReducePio2 { n, .. } => Some(*n),
             Inst::Trig { dst, .. } => Some(*dst),
             Inst::SinCos { sin, .. } => Some(*sin),
+            Inst::FloatPair { dsts, .. } => Some(dsts[0]),
             Inst::ListStore { old: dst, .. } => *dst,
             Inst::StoreGlobal { .. }
             | Inst::ListInit { .. }
@@ -735,6 +748,8 @@ impl Inst {
             | Inst::Retain { src }
             | Inst::Release { src, .. }
             | Inst::ListUnique { src, .. } => vec![*src],
+            Inst::FloatPair { op: None, lhs, .. } => lhs.to_vec(),
+            Inst::FloatPair { lhs, rhs, .. } => vec![lhs[0], rhs[0], lhs[1], rhs[1]],
             Inst::EnumTag { value, .. } | Inst::FieldGet { value, .. } => vec![*value],
             Inst::FieldInit { value, src, .. } => vec![*value, *src],
             Inst::VariantStatic { .. }
@@ -1212,6 +1227,19 @@ impl fmt::Display for Inst {
             Inst::FloatNeg { dst, src } => write!(f, "{dst} = fneg {src}"),
             Inst::FloatAbs { dst, src } => write!(f, "{dst} = fabs {src}"),
             Inst::FloatSqrt { dst, src } => write!(f, "{dst} = fsqrt {src}"),
+            Inst::FloatPair { op, dsts, lhs, rhs } => {
+                let [a, b] = dsts;
+                match op {
+                    None => write!(f, "{a}, {b} = fsqrt2 [{}]", list(lhs)),
+                    Some(op) => write!(
+                        f,
+                        "{a}, {b} = f{}2 [{}], [{}]",
+                        bin_name(*op),
+                        list(lhs),
+                        list(rhs)
+                    ),
+                }
+            }
             Inst::ReducePio2 { n, hi, lo, src } => write!(f, "{n}, {hi}, {lo} = reduce_pio2 {src}"),
             Inst::Trig { func, dst, args } => {
                 write!(f, "{dst} = {} {}", func.name(), list(args))

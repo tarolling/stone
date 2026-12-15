@@ -172,6 +172,15 @@ pub fn float_vregs(function: &Function) -> HashSet<VReg> {
                     float[dst.0 as usize] = true;
                     mark(&mut float, src);
                 }
+                Inst::FloatPair { dsts, .. } => {
+                    for dst in dsts {
+                        float[dst.0 as usize] = true;
+                    }
+                    // a square root reads no right operands
+                    for operand in inst.operands() {
+                        mark(&mut float, &operand);
+                    }
+                }
                 Inst::ReducePio2 { n, hi, lo, src } => {
                     for dst in [n, hi, lo] {
                         float[dst.0 as usize] = true;

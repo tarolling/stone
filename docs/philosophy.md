@@ -386,8 +386,16 @@ their lengths once before it and runs a copy with no checks. The same facts, wit
 index and an element's width, prove that two elements never share a slot (in
 `for j in range(i + 1, n)`, `j - i >= 1`), so a loop that changes one element in place keeps its
 slots in registers from start to end, as C compilers do. In `nbody`, which this was meant for, the
-time goes to its square roots and divisions rather than to memory: Rust computes two turns at
-once, which these proofs allow next. A loop whose test bounds how many times it turns, and
+time goes to its square roots and divisions rather than to memory. A loop of one block whose
+next turn needs nothing the turn before it changes computes two turns at once while two are
+left, when both turns' floats fit in registers: the next turn's work up to its square root moves
+above the stores of the turn before, which write other fields than it reads, and the two square
+roots run as one instruction, then the two divisions, each rounded on its own, so a long loop of
+them runs about 1.4 times as fast. `nbody` gains nothing from it: two of its turns hold more
+floats than there are registers, and its loops turn at most four times. Rust is faster there
+because its bodies are a fixed array of five, so it unrolls all ten pairs and computes every
+step of them two at a time, which stone could do next by packing whole turns into two lanes
+when it knows how many bodies there are. A loop whose test bounds how many times it turns, and
 that appends to a list on every turn, gives the list room for all of it before it starts, so it
 is never reallocated as it fills, and appending to the list itself no longer stops the loop from
 making it unique once, before it, rather than on every turn. The other next steps: allocating

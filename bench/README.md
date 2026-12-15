@@ -121,6 +121,8 @@ On 2026-12-03, timed against the previous binary in the same session, pinned to 
 
 On 2026-12-13, timed against the previous binary on Windows (7 runs each, twice): reserving room before `sieve`'s loop of appends, and making its list unique once before that loop rather than on every turn, made `sieve` about 1.25x faster (720 ms to 570 ms per run). The appends were already inline and stay so.
 
+Later the same day, timed against that binary the same way: computing two turns of a loop at once, both square roots in one `sqrtpd` and both divisions in one `divpd`, made a loop of `0.5 / (d * math.sqrt(d))` over 1,000 floats about 1.37x faster (170 ms to 123 ms for 20,000 passes). `nbody` stays at 167 ms. Pairing its inner loop made it 10% slower (185 ms): two turns hold 16 floats, more than the 13 registers, and the loop turns at most four times, so the pass now leaves it alone. Rust computes `nbody` two at a time because its bodies are a fixed array of five, which it unrolls completely.
+
 ## Where the time goes
 
 The generated assembly for each benchmark is left at `bench/target/programs/<name>-stone.s`, and `STONE_DEBUG=1` with a debug build prints each function's IR and register assignment. Values live in registers, and loop tests compare and jump directly, so the remaining gap to C comes mostly from:

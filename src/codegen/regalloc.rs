@@ -4,8 +4,10 @@
 //! Both are independent of the target: registers are any `Copy + Eq` type, such as the x64 or
 //! arm64 backend's register names.
 
-use crate::codegen::ir::liveness::Interval;
+use crate::codegen::ir::liveness::{Interval, Liveness, analyze};
+use crate::codegen::ir::opt::split_around_calls;
 use crate::codegen::ir::{BinOp, Callee, Function, Inst, Operand, Terminator, VReg};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 /// Where a vreg lives for its whole interval: a register, or a numbered spill slot in memory.
@@ -274,6 +276,76 @@ pub fn float_vregs(function: &Function) -> HashSet<VReg> {
         })
         .map(|i| VReg(i as u32))
         .collect()
+}
+
+/// How many times [`allocate`] splits values around loops and allocates again at most.
+const SPLIT_ROUNDS: usize = 3;
+
+/// Allocates registers for `function`, first giving loops that call nothing copies of their own
+/// of the values a first allocation left badly placed for them, and returns the function to
+/// emit, its liveness, and its allocation.
+///
+/// A value badly placed for such a loop is one in memory, or a float that crosses a call and so
+/// may not be in a `vector` register; see [`split_around_calls`]. When the first allocation has
+/// none that a loop reads or writes, it stands, and `function` is emitted as it is.
+///
+/// For example, a float read in a loop and again after a call gets a copy for the loop, which
+/// crosses no call, so it lives in a vector register while the loop runs.
+pub fn allocate<'a, R: Copy + Eq>(
+    function: &'a Function,
+    callee_saved: &[R],
+    caller_saved: &[R],
+    vector: &[R],
+    arg_regs: &[R],
+) -> (Cow<'a, Function>, Liveness, Allocation<R>) {
+    let run = |function: &Function| {
+        let liveness = analyze(function);
+        let floats = float_vregs(function);
+        let allocation = linear_scan(
+            &liveness.intervals,
+            callee_saved,
+            caller_saved,
+            vector,
+            &floats,
+            &hints(function, arg_regs),
+        );
+        let placed_badly: Vec<(VReg, f64)> = liveness
+            .intervals
+            .iter()
+            .filter(|interval| match allocation.locations.get(&interval.vreg) {
+                Some(Location::Stack(_)) => true,
+                Some(Location::Reg(reg)) => {
+                    floats.contains(&interval.vreg) && !vector.contains(reg)
+                }
+                None => false,
+            })
+            .map(|interval| (interval.vreg, interval.weight))
+            .collect();
+        (liveness, allocation, placed_badly)
+    };
+    let (liveness, allocation, placed_badly) = run(function);
+    // what each value placed badly costs, weighted by how often it runs
+    let cost = |placed_badly: &[(VReg, f64)]| placed_badly.iter().map(|(_, w)| w).sum::<f64>();
+    let mut best_cost = cost(&placed_badly);
+    let mut best = (Cow::Borrowed(function), liveness, allocation);
+    // copies take registers too, which can push other values a loop reads into memory, so those
+    // get copies in turn, for a few rounds, keeping the round whose values cost least
+    let mut current = function.clone();
+    let mut wanted: HashSet<VReg> = placed_badly.iter().map(|(reg, _)| *reg).collect();
+    for _ in 0..SPLIT_ROUNDS {
+        let Some(split) = split_around_calls(&current, &wanted) else {
+            break;
+        };
+        let (liveness, allocation, placed_badly) = run(&split);
+        let now = cost(&placed_badly);
+        wanted = placed_badly.iter().map(|(reg, _)| *reg).collect();
+        if now < best_cost {
+            best_cost = now;
+            best = (Cow::Owned(split.clone()), liveness, allocation);
+        }
+        current = split;
+    }
+    best
 }
 
 /// Assigns each interval a register or a spill slot, in the style of Poletto and Sarkar.

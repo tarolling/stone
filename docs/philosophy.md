@@ -370,8 +370,11 @@ rounds differently. Searching a string (`find`, `in`, `count`, `replace`, and `s
 separator) looks for the pattern's first byte 16 bytes at a time and compares the rest only where
 that byte appears. A variable that holds an element of a list it only reads, as a `for`
 loop's variable does, counts nothing while nothing runs that could free the element, and neither
-does a loop's hold on a list the function borrowed. Splitting a value's live range around calls,
-and counting less where calls happen, which needs to know what each callee could free, are
+does a loop's hold on a list the function borrowed. A value that lives across calls, and so
+keeps one of the few registers calls leave alone or goes to memory, gets a copy of its own in a
+loop that calls nothing, so the loop keeps it in any register, a float in a vector register;
+where the copies would push other values the loop reads into memory instead, it stays as it
+was. Counting less where calls happen, which needs to know what each callee could free, is
 future work.
 
 Proofs are how stone means to reach C's speed without giving up a check: the facts that make an

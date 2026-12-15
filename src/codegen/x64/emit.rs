@@ -11,13 +11,12 @@ use super::{ARG_REGS, X64Generator};
 use crate::codegen::context::{
     FALLIBLE_ROUTINES, REDUCE_PIO2, function_label, function_static, global_label, variant_label,
 };
-use crate::codegen::ir::liveness::analyze;
 use crate::codegen::ir::opt::never_negative;
 use crate::codegen::ir::{
     BinOp, BlockId, Callee, Cond, EarlyReturn, FIELDS_OFFSET, Function, Inst, Kernel, Operand,
     RcKind, Rounding, Terminator, VReg, variable_of,
 };
-use crate::codegen::regalloc::{Location, float_vregs, hints, linear_scan, parallel_moves};
+use crate::codegen::regalloc::{Location, allocate, parallel_moves};
 use crate::codegen::thread_block::{CALL_DEPTH, PROBE_FRAME, PROBE_STEP, STACK_SIZE};
 use crate::codegen::{AssemblyGenerator, magic_signed};
 use crate::stdlib::{INDEX_RANGE, MAX_CALL_DEPTH};
@@ -274,15 +273,9 @@ impl X64Generator {
 
     /// Allocates registers for `function` and emits it, from its label through its epilogue.
     pub(super) fn emit_function(&mut self, function: &Function) -> Result<(), String> {
-        let liveness = analyze(function);
-        let allocation = linear_scan(
-            &liveness.intervals,
-            &CALLEE_SAVED,
-            &CALLER_SAVED,
-            &VECTOR,
-            &float_vregs(function),
-            &hints(function, &ARG_REGS),
-        );
+        let (function, liveness, allocation) =
+            allocate(function, &CALLEE_SAVED, &CALLER_SAVED, &VECTOR, &ARG_REGS);
+        let function: &Function = &function;
         crate::debug!("{function}");
         crate::debug!("allocation: {:?}", allocation.locations);
 

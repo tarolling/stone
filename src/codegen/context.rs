@@ -27,6 +27,7 @@ pub const LIST_ROUTINES: &[&str] = &[
     "stone.list_pop",
     "stone.list_insert",
     "stone.list_extend",
+    "stone.list_reserve",
     "stone.list_reuse",
     "stone.list_sort_int",
     "stone.list_sort_float",

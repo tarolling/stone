@@ -2128,6 +2128,9 @@ pub fn list_methods(r#gen: &mut dyn AssemblyGenerator, labels: &[&str], threaded
     if labels.contains(&"stone.list_extend") {
         list_extend(r#gen);
     }
+    if labels.contains(&"stone.list_reserve") {
+        list_reserve(r#gen);
+    }
     if labels.contains(&"stone.list_reuse") {
         r#gen.emit("stone.list_reuse:");
         r#gen.emit("\tcmp\tQWORD PTR [rdi - 8], 1");
@@ -2237,6 +2240,50 @@ fn list_insert(r#gen: &mut dyn AssemblyGenerator) {
 }
 
 /// Emits `stone.list_extend` (see [`list_methods`]).
+/// Emits `stone.list_reserve`, which takes the list in `rdi`, a number of turns in `rsi`, and the
+/// slots each turn appends in `rdx`, and returns the list in `rax`, unique, with room for that
+/// many more slots. A count that is not positive, or past 2^32, reserves nothing and leaves the
+/// list as it is, so a loop that never runs touches nothing.
+fn list_reserve(r#gen: &mut dyn AssemblyGenerator) {
+    r#gen.emit("stone.list_reserve:");
+    r#gen.emit("\tmov\trax, rdi");
+    r#gen.emit("\ttest\trsi, rsi");
+    r#gen.emit("\tjle\t.Llist_reserve_done");
+    r#gen.emit("\tmov\trcx, rsi");
+    r#gen.emit("\tshr\trcx, 32");
+    r#gen.emit("\tjnz\t.Llist_reserve_done");
+    // made unique as a change would make it, by `stone.list_copy`, which takes and returns rax
+    r#gen.emit("\tcmp\tQWORD PTR [rax - 8], 1");
+    r#gen.emit("\tje\t.Llist_reserve_unique");
+    r#gen.emit("\tpush\trsi");
+    r#gen.emit("\tpush\trdx");
+    r#gen.emit("\tcall\tstone.list_copy");
+    r#gen.emit("\tpop\trdx");
+    r#gen.emit("\tpop\trsi");
+    r#gen.emit(".Llist_reserve_unique:");
+    r#gen.emit("\timul\trsi, rdx");
+    r#gen.emit("\tadd\trsi, QWORD PTR [rax]");
+    r#gen.emit("\tcmp\trsi, QWORD PTR [rax + 8]");
+    r#gen.emit("\tjle\t.Llist_reserve_done");
+    // rbx holds the list while its block grows to exactly the room asked for
+    r#gen.emit("\tpush\trbp");
+    r#gen.emit("\tmov\trbp, rsp");
+    r#gen.emit("\tpush\trbx");
+    r#gen.emit("\tand\trsp, -16");
+    r#gen.emit("\tmov\trbx, rax");
+    r#gen.emit("\tmov\tQWORD PTR [rbx + 8], rsi");
+    r#gen.emit("\tshl\trsi, 3");
+    r#gen.emit("\tmov\trdi, QWORD PTR [rbx + 16]");
+    r#gen.emit("\tcall\tstone.mem_realloc");
+    r#gen.emit("\tmov\tQWORD PTR [rbx + 16], rax");
+    r#gen.emit("\tmov\trax, rbx");
+    r#gen.emit("\tlea\trsp, [rbp - 8]");
+    r#gen.emit("\tpop\trbx");
+    r#gen.emit("\tpop\trbp");
+    r#gen.emit(".Llist_reserve_done:");
+    r#gen.emit("\tret");
+}
+
 fn list_extend(r#gen: &mut dyn AssemblyGenerator) {
     // rbx holds the list, r12 the other list, and r13 how many elements it adds, read before
     // growing, since the other list may be this one

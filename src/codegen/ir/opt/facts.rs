@@ -714,6 +714,12 @@ impl State {
                 src: Operand::Reg(src),
                 ..
             } if dst == src => {}
+            // so does a list given room for more, and reserving changes no other list
+            Inst::Call {
+                ref dsts,
+                callee: Callee::Runtime("stone.list_reserve"),
+                ref args,
+            } if dsts.len() == 1 && args.first() == Some(&Operand::Reg(dsts[0])) => {}
             // a new list has as many slots as asked for
             Inst::Call {
                 ref dsts,

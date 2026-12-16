@@ -82,6 +82,7 @@ pub(super) fn vector_sums(function: &mut Function) -> bool {
             data: sum.data,
             from: Operand::Reg(sum.counter),
             to,
+            bytes: false,
         });
         insts.push(Inst::Binary {
             op: BinOp::Add,
@@ -141,6 +142,7 @@ fn summed(function: &Function, header: usize) -> Option<Sum> {
                 data,
                 index: Operand::Reg(index),
                 offset: 0,
+                bytes: false,
             } if index == counter && !moved && element.is_none() => element = Some((dst, data)),
             Inst::Binary {
                 op: BinOp::Add,

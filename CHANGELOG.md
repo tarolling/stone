@@ -103,6 +103,9 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
 - A tree that a call builds from numbers alone for one statement, which the rest of the statement
   only reads, is made in a region in built programs and given back at once when the statement
   ends, rather than freed node by node, so `binary_trees` runs about 1.5 times as fast.
+- A list that never leaves its function and only ever holds numbers from 0 to 255, such as a
+  sieve's flags, keeps one byte for each element in built programs rather than eight, so
+  `sieve` uses an eighth of the memory and does its work about 4.5 times as fast.
 
 ### Removed
 

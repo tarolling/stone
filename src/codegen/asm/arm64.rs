@@ -674,8 +674,8 @@ fn vreg(text: &str, arrangement: &str) -> Result<u32> {
 ///
 /// These are `ldr`/`str` of a `q` register at `[xN]`, the `.2d` forms of `fadd`, `fsub`,
 /// `fmul`, `fdiv`, `add`, `sub`, `fneg`, `neg`, `dup` from an x register, and `fcmeq` with
-/// `#0.0`, `addp` into a d register, and `mov`, `and`, `orr`, and `eor` of whole `.16b`
-/// registers.
+/// `#0.0`, `addp` into a d register, `uaddlv` of `.16b` into an h register, and `mov`, `and`,
+/// `orr`, and `eor` of whole `.16b` registers.
 fn vector(mnemonic: &str, operands: &[&str]) -> Option<Result<u32>> {
     let first = operands.first()?;
     let q = first
@@ -683,7 +683,7 @@ fn vector(mnemonic: &str, operands: &[&str]) -> Option<Result<u32>> {
         .is_some_and(|num| num.parse::<u32>().is_ok());
     let is_vector = q || (first.starts_with('v') && first.contains('.'));
     // a scalar fneg takes d registers
-    let only_vector = matches!(mnemonic, "dup" | "fcmeq" | "addp")
+    let only_vector = matches!(mnemonic, "dup" | "fcmeq" | "addp" | "uaddlv")
         || (mnemonic == "fneg" && !first.starts_with('d'));
     if !is_vector && !only_vector {
         return None;
@@ -806,6 +806,16 @@ fn vector(mnemonic: &str, operands: &[&str]) -> Option<Result<u32>> {
         "addp" => (|| {
             count(2)?;
             Ok(0x5ef1b800 | d2(operands[1])? << 5 | dreg(operands[0])?.num)
+        })(),
+        // the sum of sixteen bytes, into the low lane of an h register
+        "uaddlv" => (|| {
+            count(2)?;
+            let rd = operands[0]
+                .strip_prefix('h')
+                .and_then(|num| num.parse::<u32>().ok())
+                .filter(|num| *num < 32)
+                .ok_or_else(|| format!("bad register '{}', expected an h register", operands[0]))?;
+            Ok(0x6e303800 | vreg(operands[1], "16b")? << 5 | rd)
         })(),
         "mov" => (|| {
             count(2)?;
@@ -1734,6 +1744,8 @@ mod tests {
             ("eor v16.16b, v16.16b, v16.16b", "6e301e10"),
             ("fcmeq v17.2d, v16.2d, #0.0", "4ee0da11"),
             ("addp d17, v17.2d", "5ef1ba31"),
+            ("uaddlv h17, v17.16b", "6e303a31"),
+            ("uaddlv h0, v31.16b", "6e303be0"),
             ("fmov x16, d17", "9e660230"),
             ("fneg d3, d17", "1e614223"),
             ("fabs d3, d16", "1e60c203"),

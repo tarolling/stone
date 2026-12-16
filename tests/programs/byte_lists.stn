@@ -1,0 +1,96 @@
+// lists that only ever hold values from 0 to 255 and never leave their function, which the
+// compiler keeps a byte for each element of
+use thread
+
+// a sieve, whose flags are 0 and 1
+fn primes(limit: int) -> int:
+    is_prime = []
+    for i in range(limit + 1):
+        is_prime.append(1)
+    is_prime[0] = 0
+    is_prime[1] = 0
+    p = 2
+    while p * p <= limit:
+        if is_prime[p] == 1:
+            m = p * p
+            while m <= limit:
+                is_prime[m] = 0
+                m += p
+        p += 1
+    count = 0
+    for i in range(limit + 1):
+        count += is_prime[i]
+    ret count
+
+// sums of every length up to past a few vectors, so every tail is added
+fn sums() -> int:
+    total = 0
+    for n in range(40):
+        xs = []
+        for i in range(n):
+            xs.append(255)
+        s = 0
+        for i in range(n):
+            s += xs[i]
+        total += s
+    ret total
+
+// bools, appended only on some turns so the list grows without room reserved
+fn evens(n: int) -> int:
+    seen = []
+    for i in range(n):
+        if i % 3 != 0:
+            seen.append(i % 2 == 0)
+    count = 0
+    for i in range(seen.len()):
+        if seen[i]:
+            count += 1
+    ret count + seen.len()
+
+// remainders and masks, which the facts bound, read from the end and from a literal
+fn mixed(n: int) -> int:
+    xs = [7, 0, 255]
+    for i in range(n):
+        xs.append(i % 251)
+    xs[1] = n & 255
+    total = xs[-1] + xs[-2] + xs[0]
+    for i in range(xs.len()):
+        total += xs[i]
+    ret total
+
+// a `for` loop holds a list nothing makes unique, so it may be bytes too, and one it holds
+// while appends make it unique keeps its slots
+fn walked(n: int) -> int:
+    flags = [1, 0, 1, 1]
+    total = 0
+    for f in flags:
+        total += f
+    grown = [1]
+    for i in range(n):
+        grown.append(i % 2)
+    for g in grown:
+        total += g
+    ret total
+
+// a value past a byte keeps the slots, as does a list printed or returned
+fn wide(n: int) -> int:
+    xs = [0, 1]
+    for i in range(n):
+        xs.append(i % 300)
+    ret xs[n]
+
+fn shown() -> list[int]:
+    xs = [0, 1]
+    xs.append(1)
+    print(xs)
+    ret xs
+
+print(primes(100), primes(1), primes(2), primes(100000))
+print(sums())
+print(evens(100), evens(0))
+print(mixed(1000), mixed(0))
+print(walked(10), walked(0))
+print(wide(299), wide(5))
+print(shown().len())
+tasks = [thread.spawn(|| primes(10000)), thread.spawn(|| primes(20000))]
+print(tasks[0].join(), tasks[1].join())

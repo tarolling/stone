@@ -999,6 +999,23 @@ impl Arm64Generator {
                 data,
                 index,
                 offset,
+                bytes: true,
+            } => {
+                let (dst, data, index) =
+                    (frame.reg(*dst)?, frame.value(*data)?, frame.value(*index)?);
+                let byte = self.byte_slot(data, index, *offset);
+                let target = self.target(dst);
+                // a byte load into the low half clears the rest
+                self.emit(&format!("\tldrb\tw{}, {byte}", &target[1..]));
+                self.store(dst, target);
+            }
+
+            Inst::DataGet {
+                dst,
+                data,
+                index,
+                offset,
+                bytes: false,
             } => {
                 let (dst, data, index) =
                     (frame.reg(*dst)?, frame.value(*data)?, frame.value(*index)?);
@@ -1016,6 +1033,27 @@ impl Arm64Generator {
                 index,
                 value,
                 offset,
+                bytes: true,
+            } => {
+                let (data, index, value) = (
+                    frame.value(*data)?,
+                    frame.value(*index)?,
+                    frame.value(*value)?,
+                );
+                let byte = self.byte_slot(data, index, *offset);
+                let reg = match self.operand(value, "x16") {
+                    "xzr" => "wzr".to_string(),
+                    reg => format!("w{}", &reg[1..]),
+                };
+                self.emit(&format!("\tstrb\t{reg}, {byte}"));
+            }
+
+            Inst::DataSet {
+                data,
+                index,
+                value,
+                offset,
+                bytes: false,
             } => {
                 let (data, index, value) = (
                     frame.value(*data)?,
@@ -1662,9 +1700,12 @@ impl Arm64Generator {
                 data,
                 from,
                 to,
+                bytes,
             } => {
                 // two slots at a time into v16, which holds no vreg; x9 counts the slots, x10
-                // holds where the whole pairs end, and x17 points at the next pair
+                // holds where the whole pairs end, and x17 points at the next pair; over bytes,
+                // sixteen at a time, which `uaddlv` adds into the low lane of v17
+                let (lanes, scale) = if *bytes { (16, "") } else { (2, ", lsl #3") };
                 let (sum, done) = (frame.reg(*sum)?, frame.reg(*done)?);
                 let (data, from, to) =
                     (frame.value(*data)?, frame.value(*from)?, frame.value(*to)?);
@@ -1678,16 +1719,20 @@ impl Arm64Generator {
                 self.emit(&format!("\tb.ge\t{end}"));
                 self.emit("\tsub\tx10, x10, x9");
                 self.emit("\tsub\tx10, x10, #1");
-                self.emit("\tands\tx10, x10, #-2");
+                self.emit(&format!("\tands\tx10, x10, #-{lanes}"));
                 self.emit(&format!("\tb.le\t{end}"));
                 self.emit("\tadd\tx10, x10, x9");
                 let base = self.base(data, "x11");
-                self.emit(&format!("\tadd\tx17, {base}, x9, lsl #3"));
+                self.emit(&format!("\tadd\tx17, {base}, x9{scale}"));
                 self.emit(&format!("{top}:"));
                 self.emit("\tldr\tq17, [x17]");
+                if *bytes {
+                    // writing the low lane clears the rest of the register
+                    self.emit("\tuaddlv\th17, v17.16b");
+                }
                 self.emit("\tadd\tv16.2d, v16.2d, v17.2d");
                 self.emit("\tadd\tx17, x17, #16");
-                self.emit("\tadd\tx9, x9, #2");
+                self.emit(&format!("\tadd\tx9, x9, #{lanes}"));
                 self.emit("\tcmp\tx9, x10");
                 self.emit(&format!("\tb.lt\t{top}"));
                 self.emit(&format!("{end}:"));
@@ -1836,7 +1881,10 @@ impl Arm64Generator {
                 match callee {
                     Callee::Value(_) => self.emit(&format!("\tblr\t{label}")),
                     Callee::Runtime("stone.list_append") if dsts.is_empty() => {
-                        self.append_inline();
+                        self.append_inline(false);
+                    }
+                    Callee::Runtime("stone.byte_list_append") if dsts.is_empty() => {
+                        self.append_inline(true);
                     }
                     _ => self.emit(&format!("\tbl\t{label}")),
                 }
@@ -1991,20 +2039,25 @@ impl Arm64Generator {
     }
 
     /// Appends the slot in `x1` to the list in `x0` without a call when it has room, and calls
-    /// `stone.list_append` to grow it otherwise. This uses `x9` and `x10`.
-    fn append_inline(&mut self) {
+    /// `stone.list_append` to grow it otherwise, or for a list of bytes (`bytes`) the low byte of
+    /// `x1` and `stone.byte_list_append`. This uses `x9` and `x10`.
+    fn append_inline(&mut self, bytes: bool) {
         let grow = self.ctx.new_label("append_grow");
         let done = self.ctx.new_label("appended");
         self.emit("\tldp\tx9, x10, [x0]"); // length and capacity
         self.emit("\tcmp\tx9, x10");
         self.emit(&format!("\tb.ge\t{grow}"));
         self.emit("\tldr\tx10, [x0, #16]");
-        self.emit("\tstr\tx1, [x10, x9, lsl #3]");
+        let (store, routine) = match bytes {
+            true => ("\tstrb\tw1, [x10, x9]", "stone.byte_list_append"),
+            false => ("\tstr\tx1, [x10, x9, lsl #3]", "stone.list_append"),
+        };
+        self.emit(store);
         self.emit("\tadd\tx9, x9, #1");
         self.emit("\tstr\tx9, [x0]");
         self.emit(&format!("\tb\t{done}"));
         self.emit(&format!("{grow}:"));
-        self.emit("\tbl\tstone.list_append");
+        self.emit(&format!("\tbl\t{routine}"));
         self.emit(&format!("{done}:"));
     }
 
@@ -2110,6 +2163,29 @@ impl Arm64Generator {
         }
         self.emit(&format!("\tadd\tx17, {base}, #{}", 8 * offset));
         format!("[x17, {index}, lsl #3]")
+    }
+
+    /// Returns the memory operand of byte `index + offset` of the list of bytes whose first
+    /// element is at `data`, loading a spilled `data` into `x17` and a spilled index into `x11`.
+    ///
+    /// For example, `data` in `x19` and `index` in `x20` give `[x19, x20]`.
+    fn byte_slot(&mut self, data: Value, index: Value, offset: usize) -> String {
+        let base = self.base(data, "x17");
+        let index = match index {
+            Value::Imm(n) if (0..4096).contains(&(n + offset as i64)) => {
+                return format!("[{base}, #{}]", n + offset as i64);
+            }
+            Value::Reg(reg) => reg,
+            _ => {
+                self.load("x11", index);
+                "x11"
+            }
+        };
+        if offset == 0 {
+            return format!("[{base}, {index}]");
+        }
+        self.emit(&format!("\tadd\tx17, {base}, #{offset}"));
+        format!("[x17, {index}]")
     }
 
     /// Jumps to the `division by zero` failure if the float divisor in `float` is 0.0 or -0.0, as

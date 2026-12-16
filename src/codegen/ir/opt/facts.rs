@@ -1303,6 +1303,9 @@ pub(super) enum Question {
         index: Operand,
         offset: i64,
     },
+    /// Whether `value` is from `low` to `high`, as an int a list of bytes can hold is from 0
+    /// to 255.
+    Between { value: Operand, low: i64, high: i64 },
 }
 
 /// Returns, for each `(block, at, question)`, whether the facts prove the question right before
@@ -1336,6 +1339,12 @@ pub(super) fn answer(function: &Function, questions: &[(usize, usize, Question)]
                     let (t, k) = Term::of(index);
                     let k = k + offset as i128;
                     state.holds(Term::Zero, t, k) && state.holds(t, Term::Len(list, 1), -1 - k)
+                }
+                Question::Between { value, low, high } => {
+                    // low <= t + k and t + k <= high
+                    let (t, k) = Term::of(value);
+                    state.holds(Term::Zero, t, k - low as i128)
+                        && state.holds(t, Term::Zero, high as i128 - k)
                 }
             }
         })

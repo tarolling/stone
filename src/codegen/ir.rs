@@ -419,13 +419,16 @@ pub enum Inst {
     /// `to` is not past it, for the loop that follows, which always runs a turn, to add the rest
     /// one at a time. Ints wrap, so adding them in any order
     /// gives the same sum. It is not a call: it uses only scratch registers. For example,
-    /// `v7, v3 = int_sum v6, v3, v4` adds `data[v3]` up to below `v4` and moves `v3` on.
+    /// `v7, v3 = int_sum v6, v3, v4` adds `data[v3]` up to below `v4` and moves `v3` on. Over a
+    /// list of bytes (`bytes`), as in `v7, v3 = byte_sum v6, v3, v4`, each element is a byte
+    /// from 0 to 255 and a vector holds sixteen.
     IntSum {
         sum: VReg,
         done: VReg,
         data: Operand,
         from: Operand,
         to: Operand,
+        bytes: bool,
     },
     /// A call of a trigonometric function of `math` on floats, as `v3 = sin v2` or
     /// `v5 = atan2 v1, v2`, which only lowering writes: [`trig::share`] computes each value once,
@@ -543,20 +546,25 @@ pub enum Inst {
     ListData { dst: VReg, list: Operand },
     /// `dst = data[index + offset]`, an element of the list whose first element is at `data`,
     /// from [`Inst::ListData`], at a slot already known to be in range. Only the optimizer makes
-    /// it, for a list a loop reads without changing where its elements are.
+    /// it, for a list a loop reads without changing where its elements are, and for a list of
+    /// bytes (`bytes`), whose elements are one byte each rather than a slot of eight, which it
+    /// reads from 0 to 255, as in `v4 = byte_get v2, v3`.
     DataGet {
         dst: VReg,
         data: Operand,
         index: Operand,
         offset: usize,
+        bytes: bool,
     },
     /// `data[index + offset] = value`, the store [`Inst::DataGet`] pairs with, into a list whose
-    /// elements are not counted.
+    /// elements are not counted. Into a list of bytes (`bytes`), it stores the low byte of a
+    /// value the optimizer proved is from 0 to 255, as in `byte_set v2, v3, 1`.
     DataSet {
         data: Operand,
         index: Operand,
         value: Operand,
         offset: usize,
+        bytes: bool,
     },
     /// Computes `kernel` for the elements of lists two at a time, with packed (SIMD) instructions,
     /// on floats if `float` and ints otherwise, writing each result to the same position of the
@@ -1292,7 +1300,11 @@ impl fmt::Display for Inst {
                 data,
                 from,
                 to,
-            } => write!(f, "{sum}, {done} = int_sum {data}, {from}, {to}"),
+                bytes,
+            } => {
+                let name = if *bytes { "byte_sum" } else { "int_sum" };
+                write!(f, "{sum}, {done} = {name} {data}, {from}, {to}")
+            }
             Inst::FloatPair { op, dsts, lhs, rhs } => {
                 let [a, b] = dsts;
                 match op {
@@ -1389,13 +1401,21 @@ impl fmt::Display for Inst {
                 data,
                 index,
                 offset,
-            } => write!(f, "{dst} = data_get {data}, {index}{}", plus(*offset)),
+                bytes,
+            } => {
+                let name = if *bytes { "byte_get" } else { "data_get" };
+                write!(f, "{dst} = {name} {data}, {index}{}", plus(*offset))
+            }
             Inst::DataSet {
                 data,
                 index,
                 value,
                 offset,
-            } => write!(f, "data_set {data}, {index}{}, {value}", plus(*offset)),
+                bytes,
+            } => {
+                let name = if *bytes { "byte_set" } else { "data_set" };
+                write!(f, "{name} {data}, {index}{}, {value}", plus(*offset))
+            }
             Inst::ElementSlot {
                 dst,
                 list,

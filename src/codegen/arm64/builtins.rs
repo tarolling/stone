@@ -2555,9 +2555,12 @@ pub fn map_runtime(r#gen: &mut dyn AssemblyGenerator, strings: bool, tasks: bool
 /// - `stone.list_reserve` gives list `x0` room for more appends (see [`list_reserve`]).
 /// - `stone.slots_eq` and `stone.floats_eq` compare the slots of lists `x0` and `x1`, of one
 ///   length, for `==` (see [`slots_eq`]).
+/// - `stone.byte_list_new`, `stone.byte_list_append`, and `stone.byte_list_reserve` make, grow,
+///   and give room to a list of bytes (see [`byte_lists`]).
 ///
 /// [`LIST_ROUTINES`]: crate::codegen::context::LIST_ROUTINES
 pub fn list_methods(r#gen: &mut dyn AssemblyGenerator, labels: &[&str], threaded: bool) {
+    byte_lists(r#gen, labels);
     sort_runtime(r#gen, labels);
     if labels.contains(&"stone.list_slice") {
         list_slice(r#gen);
@@ -2728,6 +2731,84 @@ fn list_reserve(r#gen: &mut dyn AssemblyGenerator) {
     pop_frame(r#gen, &saved);
     r#gen.emit(".Llist_reserve_none:");
     r#gen.emit("\tret");
+}
+
+/// Emits the routines of a list of bytes that `labels` names, as the x64 backend's
+/// `builtins::byte_lists` describes: a list whose `len` and `cap` count bytes, whose `data` holds
+/// one byte for each element, which the optimizer's `bytes` pass makes of a list that never
+/// leaves its function and only ever holds values from 0 to 255.
+///
+/// - `stone.byte_list_new` returns a list of `x0` bytes from `stone.list_new` (whose `x1` is the
+///   kinds, 0), with its room counted in bytes.
+/// - `stone.byte_list_append` appends the low byte of `x1` to list `x0`, doubling its room when
+///   full. Appending is generated inline, and calls this only to grow.
+/// - `stone.byte_list_reserve` takes the list in `x0`, a number of turns in `x1`, and the bytes
+///   each turn appends in `x2`, and returns the list in `x0` with room for that many more, like
+///   `stone.list_reserve` (see [`list_reserve`]), but without making it unique, since nothing
+///   else ever refers to it.
+fn byte_lists(r#gen: &mut dyn AssemblyGenerator, labels: &[&str]) {
+    if labels.contains(&"stone.byte_list_new") {
+        r#gen.emit("stone.byte_list_new:");
+        push_frame(r#gen, &[]);
+        r#gen.emit("\tbl\tstone.list_new");
+        r#gen.emit("\tldr\tx9, [x0, #8]");
+        r#gen.emit("\tlsl\tx9, x9, #3");
+        r#gen.emit("\tstr\tx9, [x0, #8]");
+        pop_frame(r#gen, &[]);
+    }
+    if labels.contains(&"stone.byte_list_append") {
+        // x19 holds the list and x20 the byte
+        let saved = ["x19", "x20"];
+        r#gen.emit("stone.byte_list_append:");
+        push_frame(r#gen, &saved);
+        r#gen.emit("\tmov\tx19, x0");
+        r#gen.emit("\tmov\tx20, x1");
+        r#gen.emit("\tldr\tx9, [x19]");
+        r#gen.emit("\tldr\tx10, [x19, #8]");
+        r#gen.emit("\tcmp\tx9, x10");
+        r#gen.emit("\tb.lt\t.Lbyte_list_append_store");
+        r#gen.emit("\tlsl\tx10, x10, #1");
+        r#gen.emit("\tstr\tx10, [x19, #8]");
+        r#gen.emit("\tldr\tx0, [x19, #16]");
+        r#gen.emit("\tmov\tx1, x10");
+        r#gen.emit("\tbl\tstone.mem_realloc");
+        r#gen.emit("\tstr\tx0, [x19, #16]");
+        r#gen.emit(".Lbyte_list_append_store:");
+        r#gen.emit("\tldr\tx9, [x19]");
+        r#gen.emit("\tldr\tx10, [x19, #16]");
+        r#gen.emit("\tstrb\tw20, [x10, x9]");
+        r#gen.emit("\tadd\tx9, x9, #1");
+        r#gen.emit("\tstr\tx9, [x19]");
+        r#gen.emit("\tmov\tx0, #0"); // append returns none
+        pop_frame(r#gen, &saved);
+    }
+    if labels.contains(&"stone.byte_list_reserve") {
+        r#gen.emit("stone.byte_list_reserve:");
+        r#gen.emit("\tcmp\tx1, #0");
+        r#gen.emit("\tb.le\t.Lbyte_list_reserve_none");
+        r#gen.emit("\tlsr\tx16, x1, #32");
+        r#gen.emit("\tcbnz\tx16, .Lbyte_list_reserve_none");
+        // x19 holds the bytes wanted and x20 the list
+        let saved = ["x19", "x20"];
+        push_frame(r#gen, &saved);
+        r#gen.emit("\tmov\tx20, x0");
+        r#gen.emit("\tmul\tx19, x1, x2");
+        r#gen.emit("\tldr\tx10, [x20]");
+        r#gen.emit("\tadd\tx19, x19, x10");
+        r#gen.emit("\tldr\tx10, [x20, #8]");
+        r#gen.emit("\tcmp\tx19, x10");
+        r#gen.emit("\tb.le\t.Lbyte_list_reserve_kept");
+        r#gen.emit("\tstr\tx19, [x20, #8]");
+        r#gen.emit("\tldr\tx0, [x20, #16]");
+        r#gen.emit("\tmov\tx1, x19");
+        r#gen.emit("\tbl\tstone.mem_realloc");
+        r#gen.emit("\tstr\tx0, [x20, #16]");
+        r#gen.emit(".Lbyte_list_reserve_kept:");
+        r#gen.emit("\tmov\tx0, x20");
+        pop_frame(r#gen, &saved);
+        r#gen.emit(".Lbyte_list_reserve_none:");
+        r#gen.emit("\tret");
+    }
 }
 
 /// Emits `stone.slots_eq`, or `stone.floats_eq` when `float`, which take two lists of the same

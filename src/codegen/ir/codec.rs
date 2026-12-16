@@ -693,6 +693,20 @@ impl<'a> Writer<'a> {
                     self.operand(operand);
                 }
             }
+            Inst::IntSum {
+                sum,
+                done,
+                data,
+                from,
+                to,
+            } => {
+                self.byte(47);
+                self.vreg(*sum);
+                self.vreg(*done);
+                for operand in [data, from, to] {
+                    self.operand(*operand);
+                }
+            }
         }
     }
 
@@ -1351,6 +1365,13 @@ impl<'a> Reader<'a> {
                 let rhs = [self.operand()?, self.operand()?];
                 Inst::FloatPair { op, dsts, lhs, rhs }
             }
+            47 => Inst::IntSum {
+                sum: self.vreg()?,
+                done: self.vreg()?,
+                data: self.operand()?,
+                from: self.operand()?,
+                to: self.operand()?,
+            },
             _ => return None,
         })
     }

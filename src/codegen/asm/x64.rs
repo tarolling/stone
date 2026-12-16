@@ -780,7 +780,7 @@ const UNARY: [(&str, u8, u8, u8); 8] = [
 
 /// SSE instructions written `op xmm, xmm/mem`, with their prefix and opcode: scalar doubles, then
 /// packed doubles and quadwords.
-const SSE: [(&str, u8, u8); 23] = [
+const SSE: [(&str, u8, u8); 24] = [
     ("addsd", 0xf2, 0x58),
     ("mulsd", 0xf2, 0x59),
     ("subsd", 0xf2, 0x5c),
@@ -802,6 +802,7 @@ const SSE: [(&str, u8, u8); 23] = [
     ("pand", 0x66, 0xdb),
     ("por", 0x66, 0xeb),
     ("punpcklqdq", 0x66, 0x6c),
+    ("pcmpeqb", 0x66, 0x74),
     ("sqrtpd", 0x66, 0x51),
     ("unpcklpd", 0x66, 0x14),
     ("unpckhpd", 0x66, 0x15),
@@ -934,6 +935,12 @@ fn encode(
         }
         ("movmskpd", [Reg(dst), Reg(src)]) if dst.size == 4 && src.kind == Kind::Xmm => {
             return Inst::new(&[0x0f, 0x50])
+                .prefix(0x66)
+                .reg(*dst, Rm::Reg(*src))
+                .finish();
+        }
+        ("pmovmskb", [Reg(dst), Reg(src)]) if dst.size == 4 && src.kind == Kind::Xmm => {
+            return Inst::new(&[0x0f, 0xd7])
                 .prefix(0x66)
                 .reg(*dst, Rm::Reg(*src))
                 .finish();
@@ -1405,6 +1412,22 @@ fn avx(mnemonic: &str, operands: &[Operand], decorations: Decorations) -> Result
                 .reg(*dst, src)
                 .finish()
         }
+        // the high 128 bits of a ymm register, into an xmm register
+        ("vextracti128", [Reg(dst), Reg(src), Imm(1)])
+            if dst.kind == Kind::Xmm
+                && dst.size == 16
+                && src.kind == Kind::Xmm
+                && src.size == 32 =>
+        {
+            Inst::new(&[0x39])
+                .vex(Vex {
+                    map: 3,
+                    ..packed(32, 0)
+                })
+                .reg(*src, Rm::Reg(*dst))
+                .imm(1, 1)
+                .finish()
+        }
         ("vzeroupper", []) => fixed(&[0xc5, 0xf8, 0x77]),
         _ if AVX.iter().any(|(name, _)| *name == mnemonic)
             || [
@@ -1412,6 +1435,7 @@ fn avx(mnemonic: &str, operands: &[Operand], decorations: Decorations) -> Result
                 "vcmppd",
                 "vmovmskpd",
                 "vpbroadcastq",
+                "vextracti128",
                 "vzeroupper",
             ]
             .contains(&mnemonic) =>
@@ -2059,6 +2083,15 @@ mod tests {
             ("cmppd xmm14, xmm9, 0", "66 45 0f c2 f1 00"),
             ("movmskpd eax, xmm5", "66 0f 50 c5"),
             ("movmskpd eax, xmm14", "66 41 0f 50 c6"),
+            ("pcmpeqb xmm0, xmm1", "66 0f 74 c1"),
+            ("pcmpeqb xmm8, xmm9", "66 45 0f 74 c1"),
+            ("pmovmskb eax, xmm0", "66 0f d7 c0"),
+            ("pmovmskb r8d, xmm9", "66 45 0f d7 c1"),
+            ("cmppd xmm0, xmm1, 4", "66 0f c2 c1 04"),
+            (
+                "movupd xmm1, XMMWORD PTR [r9 + rcx * 8]",
+                "66 41 0f 10 0c c9",
+            ),
             ("movq xmm13, rsi", "66 4c 0f 6e ee"),
             ("movq xmm3, r10", "66 49 0f 6e da"),
             ("movapd xmm4, xmm13", "66 41 0f 28 e5"),
@@ -2075,6 +2108,14 @@ mod tests {
     #[test]
     fn avx2_forms_match_gnu_as() {
         check(&[
+            ("vextracti128 xmm1, ymm0, 1", "c4 e3 7d 39 c1 01"),
+            ("vextracti128 xmm9, ymm12, 1", "c4 43 7d 39 e1 01"),
+            ("vpaddq xmm0, xmm0, xmm1", "c5 f9 d4 c1"),
+            ("vpaddq ymm0, ymm0, ymm1", "c5 fd d4 c1"),
+            (
+                "vmovupd ymm1, YMMWORD PTR [rdi + rcx * 8]",
+                "c5 fd 10 0c cf",
+            ),
             (
                 "vmovupd ymm3, YMMWORD PTR [rax + rcx * 8]",
                 "c5 fd 10 1c c8",

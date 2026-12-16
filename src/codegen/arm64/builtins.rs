@@ -2426,6 +2426,9 @@ pub fn map_runtime(r#gen: &mut dyn AssemblyGenerator, strings: bool, tasks: bool
 ///   it drops the reference and returns a new list of length `x1` from `stone.list_new`.
 /// - `stone.list_sort_int`, `stone.list_sort_float`, and `stone.list_sort_str` sort list `x0`
 ///   (see [`sort_runtime`]).
+/// - `stone.list_reserve` gives list `x0` room for more appends (see [`list_reserve`]).
+/// - `stone.slots_eq` and `stone.floats_eq` compare the slots of lists `x0` and `x1`, of one
+///   length, for `==` (see [`slots_eq`]).
 ///
 /// [`LIST_ROUTINES`]: crate::codegen::context::LIST_ROUTINES
 pub fn list_methods(r#gen: &mut dyn AssemblyGenerator, labels: &[&str], threaded: bool) {
@@ -2444,6 +2447,12 @@ pub fn list_methods(r#gen: &mut dyn AssemblyGenerator, labels: &[&str], threaded
     }
     if labels.contains(&"stone.list_reserve") {
         list_reserve(r#gen);
+    }
+    if labels.contains(&"stone.slots_eq") {
+        slots_eq(r#gen, false);
+    }
+    if labels.contains(&"stone.floats_eq") {
+        slots_eq(r#gen, true);
     }
     if labels.contains(&"stone.list_reuse") {
         r#gen.emit("stone.list_reuse:");
@@ -2556,7 +2565,6 @@ fn list_insert(r#gen: &mut dyn AssemblyGenerator) {
     pop_frame(r#gen, &saved);
 }
 
-/// Emits `stone.list_extend` (see [`list_methods`]).
 /// Emits `stone.list_reserve`, which takes the list in `x0`, a number of turns in `x1`, and the
 /// slots each turn appends in `x2`, and returns the list in `x0`, unique, with room for that
 /// many more slots. A count that is not positive, or past 2^32, reserves nothing and leaves the
@@ -2596,6 +2604,56 @@ fn list_reserve(r#gen: &mut dyn AssemblyGenerator) {
     r#gen.emit("\tret");
 }
 
+/// Emits `stone.slots_eq`, or `stone.floats_eq` when `float`, which take two lists of the same
+/// length in `x0` and `x1` and return in `x0` 1 if every slot of one equals the same slot of the
+/// other, else 0: compared by their bits, or as floats, so nan equals nothing and -0.0 equals
+/// 0.0. They compare two slots at a time (`cmeq` or `fcmeq`, whose lanes are all ones where
+/// equal, so the pair adds to -2 exactly when both are), then the last one alone, stopping at
+/// the first that differs, and clobber `x2` to `x5`, `v16`, and `v17`.
+fn slots_eq(r#gen: &mut dyn AssemblyGenerator, float: bool) {
+    let name = if float { "floats_eq" } else { "slots_eq" };
+    r#gen.emit(&format!("stone.{name}:"));
+    r#gen.emit("\tldr\tx2, [x0]");
+    r#gen.emit("\tldr\tx0, [x0, #16]");
+    r#gen.emit("\tldr\tx1, [x1, #16]");
+    r#gen.emit("\tand\tx3, x2, #-2");
+    r#gen.emit(&format!("\tcbz\tx3, .L{name}_last"));
+    r#gen.emit(&format!(".L{name}_pairs:"));
+    r#gen.emit("\tldr\tq16, [x0]");
+    r#gen.emit("\tldr\tq17, [x1]");
+    let compare = if float { "fcmeq" } else { "cmeq" };
+    r#gen.emit(&format!("\t{compare}\tv16.2d, v16.2d, v17.2d"));
+    r#gen.emit("\taddp\td16, v16.2d");
+    r#gen.emit("\tfmov\tx4, d16");
+    r#gen.emit("\tcmn\tx4, #2");
+    r#gen.emit(&format!("\tb.ne\t.L{name}_differ"));
+    r#gen.emit("\tadd\tx0, x0, #16");
+    r#gen.emit("\tadd\tx1, x1, #16");
+    r#gen.emit("\tsub\tx2, x2, #2");
+    r#gen.emit("\tsub\tx3, x3, #2");
+    r#gen.emit(&format!("\tcbnz\tx3, .L{name}_pairs"));
+    r#gen.emit(&format!(".L{name}_last:"));
+    r#gen.emit(&format!("\tcbz\tx2, .L{name}_equal"));
+    if float {
+        // unordered, as with a nan, is not equal
+        r#gen.emit("\tldr\td16, [x0]");
+        r#gen.emit("\tldr\td17, [x1]");
+        r#gen.emit("\tfcmp\td16, d17");
+    } else {
+        r#gen.emit("\tldr\tx4, [x0]");
+        r#gen.emit("\tldr\tx5, [x1]");
+        r#gen.emit("\tcmp\tx4, x5");
+    }
+    r#gen.emit(&format!("\tb.ne\t.L{name}_differ"));
+    r#gen.emit(&format!(".L{name}_equal:"));
+    r#gen.emit("\tmov\tx0, #1");
+    r#gen.emit("\tret");
+    r#gen.emit(&format!(".L{name}_differ:"));
+    r#gen.emit("\tmov\tx0, #0");
+    r#gen.emit("\tret");
+}
+
+/// Emits `stone.list_extend` (see [`list_methods`]).
 fn list_extend(r#gen: &mut dyn AssemblyGenerator) {
     // x19 holds the list, x20 the other list, and x21 how many elements it adds, read before
     // growing, since the other list may be this one

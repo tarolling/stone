@@ -2441,3 +2441,27 @@ print(length(n))
     }
     assert!(first.contains("release_str"), "{first}");
 }
+
+#[test]
+fn lists_of_numbers_compare_their_slots_in_one_call() {
+    for (element, routine) in [
+        ("int", Some("stone.slots_eq")),
+        ("bool", Some("stone.slots_eq")),
+        ("tuple[int, bool]", Some("stone.slots_eq")),
+        ("float", Some("stone.floats_eq")),
+        // a mix compares each value as its type does, and a string by its bytes
+        ("tuple[int, float]", None),
+        ("str", None),
+    ] {
+        let text = dump(&format!(
+            "fn same(a: list[{element}], b: list[{element}]) -> bool:\n    ret a == b\n"
+        ));
+        for name in ["stone.slots_eq", "stone.floats_eq"] {
+            assert_eq!(
+                text.contains(&format!("{name}(")),
+                routine == Some(name),
+                "{element}: {text}"
+            );
+        }
+    }
+}

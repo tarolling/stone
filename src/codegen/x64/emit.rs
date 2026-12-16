@@ -516,6 +516,66 @@ impl X64Generator {
         Ok(())
     }
 
+    /// Emits an [`Inst::IntSum`]: with SSE2, two slots at a time into `xmm0`; at x86-64 `v3` and
+    /// above, four at a time into `ymm0` (AVX-512 too, since the loop waits on its loads, not its
+    /// adds), then the halves added together. `rcx` counts the slots, `rdx` holds where the
+    /// whole vectors end, and `rax` holds a pointer that was spilled and then the sum.
+    fn int_sum(
+        &mut self,
+        frame: &Frame,
+        sum: VReg,
+        done: VReg,
+        data: Operand,
+        from: Operand,
+        to: Operand,
+    ) -> Result<(), String> {
+        let (sum, done) = (frame.reg(sum)?, frame.reg(done)?);
+        let (data, from, to) = (frame.value(data)?, frame.value(from)?, frame.value(to)?);
+        let wide = self.vectors() != Vectors::Sse2;
+        let lanes = if wide { 4 } else { 2 };
+        let (top, end) = (self.ctx.new_label("sum"), self.ctx.new_label("sum_done"));
+        self.load("rcx", from);
+        self.load("rdx", to);
+        self.emit(match wide {
+            true => "\tvpxor\tymm0, ymm0, ymm0",
+            false => "\tpxor\txmm0, xmm0",
+        });
+        // nothing when `to` is not past `from`, else whole vectors that leave at least one slot;
+        // a count too large to be one wraps negative and adds nothing
+        self.emit("\tcmp\trcx, rdx");
+        self.emit(&format!("\tjge\t{end}"));
+        self.emit("\tsub\trdx, rcx");
+        self.emit("\tsub\trdx, 1");
+        self.emit(&format!("\tand\trdx, -{lanes}"));
+        self.emit(&format!("\tjle\t{end}"));
+        self.emit("\tadd\trdx, rcx");
+        let base = self.base(data, "rax");
+        self.emit(&format!("{top}:"));
+        if wide {
+            self.emit(&format!("\tvmovupd\tymm1, YMMWORD PTR [{base} + rcx * 8]"));
+            self.emit("\tvpaddq\tymm0, ymm0, ymm1");
+        } else {
+            self.emit(&format!("\tmovupd\txmm1, XMMWORD PTR [{base} + rcx * 8]"));
+            self.emit("\tpaddq\txmm0, xmm1");
+        }
+        self.emit(&format!("\tadd\trcx, {lanes}"));
+        self.emit("\tcmp\trcx, rdx");
+        self.emit(&format!("\tjl\t{top}"));
+        self.emit(&format!("{end}:"));
+        if wide {
+            self.emit("\tvextracti128\txmm1, ymm0, 1");
+            self.emit("\tvpaddq\txmm0, xmm0, xmm1");
+            self.emit("\tvzeroupper");
+        }
+        self.emit("\tmovapd\txmm1, xmm0");
+        self.emit("\tunpckhpd\txmm1, xmm1");
+        self.emit("\tpaddq\txmm0, xmm1");
+        self.emit("\tmovq\trax, xmm0");
+        self.store(sum, "rax");
+        self.store(done, "rcx");
+        Ok(())
+    }
+
     /// Copies the low element of the vector register `reg` from the general register `gpr` to
     /// every element of `reg`.
     fn broadcast(&mut self, vectors: Vectors, reg: &'static str, gpr: &str) {
@@ -1406,6 +1466,14 @@ impl X64Generator {
                 }
                 self.store(dst, target);
             }
+
+            Inst::IntSum {
+                sum,
+                done,
+                data,
+                from,
+                to,
+            } => self.int_sum(frame, *sum, *done, *data, *from, *to)?,
 
             Inst::FloatPair { op, dsts, lhs, rhs } => {
                 let lhs = [frame.value(lhs[0])?, frame.value(lhs[1])?];

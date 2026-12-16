@@ -3536,9 +3536,41 @@ pub fn string_methods(
     .iter()
     .any(|label| uses(label))
     {
-        // returns where the string in x1 first appears in the one in x0, or 0, like strstr
+        // returns where the string in x1 first appears in the one in x0, or 0, like strstr; it
+        // looks for the pattern's first byte, or the text's end, 16 bytes at a time, reading only
+        // aligned blocks so a read never crosses into a page the text does not reach, and checks
+        // the rest of the pattern at each such byte. It changes only x0, x9 to x11, and v16 to
+        // v18, so callers keep what they hold in x12 and x13
         r#gen.emit("stone.str_find:");
-        r#gen.emit("\tmov\tx9, #0");
+        r#gen.emit("\tldrb\tw10, [x1]");
+        r#gen.emit("\tcbz\tw10, .Lstr_find_found");
+        r#gen.emit("\tdup\tv17.16b, w10");
+        r#gen.emit(".Lstr_find_scan:");
+        r#gen.emit("\tand\tx9, x0, #-16");
+        r#gen.emit("\tldr\tq16, [x9]");
+        str_find_mask(r#gen);
+        // drops the block's bytes before x0, 4 bits each
+        r#gen.emit("\tand\tx11, x0, #15");
+        r#gen.emit("\tlsl\tx11, x11, #2");
+        r#gen.emit("\tlsr\tx10, x10, x11");
+        r#gen.emit("\tcbz\tx10, .Lstr_find_block");
+        r#gen.emit("\trbit\tx10, x10");
+        r#gen.emit("\tclz\tx10, x10");
+        r#gen.emit("\tadd\tx0, x0, x10, lsr #2");
+        r#gen.emit("\tb\t.Lstr_find_candidate");
+        r#gen.emit(".Lstr_find_block:");
+        r#gen.emit("\tadd\tx9, x9, #16");
+        r#gen.emit("\tldr\tq16, [x9]");
+        str_find_mask(r#gen);
+        r#gen.emit("\tcbz\tx10, .Lstr_find_block");
+        r#gen.emit("\trbit\tx10, x10");
+        r#gen.emit("\tclz\tx10, x10");
+        r#gen.emit("\tadd\tx0, x9, x10, lsr #2");
+        // x0 is at the text's end, or at a byte equal to the pattern's first
+        r#gen.emit(".Lstr_find_candidate:");
+        r#gen.emit("\tldrb\tw11, [x0]");
+        r#gen.emit("\tcbz\tw11, .Lstr_find_none");
+        r#gen.emit("\tmov\tx9, #1");
         r#gen.emit(".Lstr_find_compare:");
         r#gen.emit("\tldrb\tw10, [x1, x9]");
         r#gen.emit("\tcbz\tw10, .Lstr_find_found");
@@ -3548,10 +3580,8 @@ pub fn string_methods(
         r#gen.emit("\tadd\tx9, x9, #1");
         r#gen.emit("\tb\t.Lstr_find_compare");
         r#gen.emit(".Lstr_find_next:");
-        r#gen.emit("\tldrb\tw11, [x0]");
-        r#gen.emit("\tcbz\tw11, .Lstr_find_none");
         r#gen.emit("\tadd\tx0, x0, #1");
-        r#gen.emit("\tb\tstone.str_find");
+        r#gen.emit("\tb\t.Lstr_find_scan");
         r#gen.emit(".Lstr_find_found:");
         r#gen.emit("\tret");
         r#gen.emit(".Lstr_find_none:");
@@ -3796,6 +3826,19 @@ fn str_case(r#gen: &mut dyn AssemblyGenerator, label: &str, first: char) {
 
 /// Emits `stone.str_rposition` (see [`string_methods`]), which tries each start from the last one
 /// that leaves room for the text down to the first, so an empty text is found at the end.
+/// Turns the 16 bytes in v16 into a mask in x10 with 4 bits a byte, set where the byte is the
+/// one in every lane of v17 or is zero, for `stone.str_find`.
+///
+/// For example, a block that starts `"ab\0..."` with `'b'` in v17 gives `0xff0`, so the first
+/// set bit, counted with `rbit` and `clz`, divided by 4 is the byte's place.
+fn str_find_mask(r#gen: &mut dyn AssemblyGenerator) {
+    r#gen.emit("\tcmeq\tv18.16b, v16.16b, #0");
+    r#gen.emit("\tcmeq\tv16.16b, v16.16b, v17.16b");
+    r#gen.emit("\torr\tv16.16b, v16.16b, v18.16b");
+    r#gen.emit("\tshrn\tv16.8b, v16.8h, #4");
+    r#gen.emit("\tfmov\tx10, d16");
+}
+
 fn str_rposition(r#gen: &mut dyn AssemblyGenerator) {
     // x12 points at the start being tried and x13 counts the bytes that matched
     r#gen.emit("stone.str_rposition:");
@@ -3934,8 +3977,8 @@ fn str_replace(r#gen: &mut dyn AssemblyGenerator) {
     copy_bytes(r#gen, "x14", "x12", "x10", ".Lstr_replace_tail");
     r#gen.emit("\tmov\tx0, x15");
     pop_frame(r#gen, &saved);
-    // returns the first match of x20 at or after x0, or 0, changing only x0, x1, and x9 to x11;
-    // an empty text matches at the first byte that starts a character, or the end
+    // returns the first match of x20 at or after x0, or 0, changing only x0, x1, x9 to x11, and v16
+    // to v18; an empty text matches at the first byte that starts a character, or the end
     r#gen.emit(".Lstr_replace_next:");
     r#gen.emit("\tcbz\tx23, .Lstr_replace_boundary");
     r#gen.emit("\tmov\tx1, x20");

@@ -77,7 +77,9 @@ pub(super) fn place(program: &mut Program) -> HashSet<String> {
         .enumerate()
         .filter_map(|(i, function)| Some((function.name.clone()?, i)))
         .collect();
+    // sorted, so the copies come in the same order every build and the assembly is the same
     let mut pending: Vec<String> = moved.iter().cloned().collect();
+    pending.sort_unstable_by(|a, b| b.cmp(a));
     let mut copied = HashSet::new();
     while let Some(label) = pending.pop() {
         if !copied.insert(label.clone()) {

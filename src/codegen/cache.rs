@@ -80,9 +80,11 @@ pub struct Store {
     root: PathBuf,
     dir: PathBuf,
     segments: Vec<Segment>,
-    /// Each segment's file, opened the first time an entry is read from it and kept open for
-    /// the build, since opening a file costs more than reading an entry.
-    files: Vec<Option<std::fs::File>>,
+    /// Each segment's file, kept open from reading its index until the build ends: opening a
+    /// file costs more than reading an entry, and a build that merges segments meanwhile may
+    /// delete one, which an open file still reads (Rust opens files with `FILE_SHARE_DELETE` on
+    /// Windows).
+    files: Vec<std::fs::File>,
     entries: HashMap<Key, (usize, Place)>,
     fresh: BTreeMap<Key, Vec<u8>>,
     cap: u64,
@@ -102,6 +104,7 @@ impl Store {
         segments.sort_by(|a, b| (a.modified, &a.path).cmp(&(b.modified, &b.path)));
         let mut entries = HashMap::new();
         let mut read = Vec::new();
+        let mut files = Vec::new();
         for segment in segments {
             let Ok(mut file) = std::fs::File::open(&segment.path) else {
                 continue;
@@ -116,11 +119,12 @@ impl Store {
                 entries.insert(key, (read.len(), place));
             }
             read.push(segment);
+            files.push(file);
         }
         Store {
             root: root.to_path_buf(),
             dir,
-            files: read.iter().map(|_| None).collect(),
+            files,
             segments: read,
             entries,
             fresh: BTreeMap::new(),
@@ -136,11 +140,7 @@ impl Store {
         }
         let &(i, place) = self.entries.get(key)?;
         let segment = &self.segments[i];
-        let file = match &mut self.files[i] {
-            Some(file) => file,
-            slot => slot.insert(std::fs::File::open(&segment.path).ok()?),
-        };
-        let bytes = segment::read_entry_from(file, place)?;
+        let bytes = segment::read_entry_from(&mut self.files[i], place)?;
         let age = self
             .now
             .duration_since(segment.modified)

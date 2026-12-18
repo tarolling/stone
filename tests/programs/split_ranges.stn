@@ -1,0 +1,58 @@
+// values that live across calls but are read and written in loops that call nothing, which
+// built programs give copies of their own; each way out of a loop must hand back what it wrote
+fn scale(xs: list[float], k: float, m: float) -> float:
+    print("scale")
+    t = 0.0
+    for x in xs:
+        t += x * k + m
+    print("scaled")
+    ret t * k + m
+
+// leaves its loop early, by break and by ret, with the accumulators changed
+fn first_over(xs: list[float], limit: float, bump: float) -> float:
+    print("first_over")
+    total = 0.0
+    for x in xs:
+        total += x + bump
+        if total > limit * 10.0:
+            ret total
+        if x > limit:
+            break
+    print("stopped")
+    ret total + bump
+
+// loops inside loops, the outer one calling
+fn rows(m: list[list[float]], w: float, a: int, b: int, c: int, d: int, e: int, f: int) -> float:
+    t = 0.0
+    n = 0
+    for row in m:
+        print(row.len())
+        for x in row:
+            t += x * w
+            n += a + b + c + d + e + f
+    ret t + float(n)
+
+// many ints across calls, read in a loop
+fn ints(xs: list[int], a: int, b: int, c: int, d: int, e: int, f: int, g: int) -> int:
+    print("ints")
+    t = 0
+    for x in xs:
+        t += x * a + b - c + (x ^ d) + (e & x) + f * g
+    print("summed")
+    ret t + a + b + c + d + e + f + g
+
+// a loop that may not run at all
+fn maybe(xs: list[float], k: float) -> float:
+    print("maybe")
+    t = k
+    for x in xs:
+        t = t * k + x
+    print("done")
+    ret t + k
+
+print(scale([1.0, 2.0, 3.5], 2.0, 0.5), scale([], 3.0, 1.0))
+print(first_over([1.0, 2.0, 9.0, 4.0], 5.0, 0.25), first_over([30.0, 40.0], 5.0, 30.0))
+print(first_over([1.0], 5.0, 1.0))
+print(rows([[1.0, 2.0], [], [3.0]], 0.5, 1, 2, 3, 4, 5, 6))
+print(ints([1, 2, 3, 40], 1, 2, 3, 4, 5, 6, 7), ints([], 1, 1, 1, 1, 1, 1, 1))
+print(maybe([], 2.0), maybe([1.0, -1.0], 2.0))

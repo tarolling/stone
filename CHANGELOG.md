@@ -94,6 +94,9 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
 - A variable that only reads elements of a list, such as a `for` loop's variable over a list of
   strings, no longer counts references to them in built programs while nothing that could free
   them runs, and neither does a loop over a list the function borrowed.
+- A loop that calls nothing keeps values that live across calls elsewhere in registers in built
+  programs, floats in vector registers, rather than reading them from memory or moving them into
+  vector registers on every turn.
 
 ### Removed
 

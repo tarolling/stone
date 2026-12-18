@@ -78,6 +78,7 @@ mod promote;
 mod ranges;
 mod reserve;
 mod rows;
+mod split;
 mod sum;
 
 use super::codec::{self, Reader, Spans, Writer};
@@ -90,6 +91,7 @@ use crate::codegen::cache::Cache;
 use crate::codegen::cache::segment::Key;
 use crate::codegen::sha256::sha256;
 use crate::span::Span;
+pub use split::split_around_calls;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 

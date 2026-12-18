@@ -17,6 +17,7 @@ use crate::interpreter::{Exit, Interpreter, Limits};
 use crate::lexer::Lexer;
 use crate::parser::Parser;
 use crate::project::{self, DEFAULT_ENTRY, Linked, MapSources, SourceMap, Sources};
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -99,10 +100,25 @@ pub fn load_with(
     sources: &dyn Sources,
     required: &[&str],
 ) -> (SourceMap, Result<Checked, Diagnostics>) {
+    load_cached(entry, source, sources, required, None)
+}
+
+/// Loads a program as [`load_with`] does, taking the parse of each file and the checked form of
+/// each library an earlier build made from `cache`, and keeping the ones it makes there.
+///
+/// For example, a second load of a program that uses `json` parses and checks only its entry
+/// file, and takes `json`'s parse and the facts its checker found from the cache.
+pub fn load_cached(
+    entry: &Path,
+    source: &str,
+    sources: &dyn Sources,
+    required: &[&str],
+    cache: Option<&codegen::cache::Cache>,
+) -> (SourceMap, Result<Checked, Diagnostics>) {
     let linked = crate::timing::time("link", || {
-        project::link_with(entry, source, sources, required)
+        project::link_cached(entry, source, sources, required, cache)
     });
-    check_linked(linked, sources)
+    check_linked_cached(linked, sources, cache)
 }
 
 /// Checks a program that linking gave, as [`load`] does, writing its `stone.lock` through
@@ -114,6 +130,21 @@ pub fn check_linked(
     linked: Linked,
     sources: &dyn Sources,
 ) -> (SourceMap, Result<Checked, Diagnostics>) {
+    check_linked_cached(linked, sources, None)
+}
+
+/// Checks a linked program as [`check_linked`] does, taking the checked form of each library an
+/// earlier build checked from `cache` rather than checking its functions' bodies again, and
+/// keeping the ones it checks there.
+pub fn check_linked_cached(
+    linked: Linked,
+    sources: &dyn Sources,
+    cache: Option<&codegen::cache::Cache>,
+) -> (SourceMap, Result<Checked, Diagnostics>) {
+    let keys = match cache {
+        Some(_) => crate::checker::facts::keys(&linked),
+        None => HashMap::new(),
+    };
     let lock_error = write_lock(&linked, sources);
     let Linked {
         module,
@@ -128,7 +159,10 @@ pub fn check_linked(
         return (sources, Err(Diagnostics(diagnostics)));
     }
     let mut analysis = crate::timing::time("check", || {
-        let mut analysis = TypeChecker::new().analyze(&module);
+        let mut analysis = match cache {
+            Some(cache) => check_with(&module, &sources, &keys, cache),
+            None => TypeChecker::new().analyze(&module),
+        };
         add_lints(&module, &mut analysis, &sources);
         analysis
     });
@@ -145,6 +179,78 @@ pub fn check_linked(
         tests,
     };
     (sources, Ok(checked))
+}
+
+/// Checks `module` with the facts `cache` holds for each library file whose key `keys` gives,
+/// checking the others' bodies and keeping the facts of each such file the check found no
+/// problem in. With the cache's `verify`, it checks the whole program again and fails if the
+/// two checks differ.
+fn check_with(
+    module: &Mod,
+    sources: &SourceMap,
+    keys: &HashMap<crate::span::FileId, [u8; 16]>,
+    cache: &codegen::cache::Cache,
+) -> Analysis {
+    use crate::checker::facts;
+    use crate::span::FileId;
+    let name = |id: FileId| -> Option<String> {
+        match id {
+            FileId::PRELUDE => Some("<prelude>".to_string()),
+            FileId::ENTRY => None,
+            id => Some(sources.file(id).module.clone()),
+        }
+    };
+    let ids: HashMap<&str, FileId> = sources
+        .files()
+        .filter(|(id, file)| *id != FileId::ENTRY && !file.is_package_file())
+        .map(|(id, file)| (file.module.as_str(), id))
+        .chain([("<prelude>", FileId::PRELUDE)])
+        .collect();
+    let id = |text: &str| ids.get(text).copied();
+    let mut cached = HashMap::new();
+    let mut missed = HashSet::new();
+    for (&file, key) in keys {
+        match cache
+            .get(key)
+            .and_then(|bytes| facts::decode(&bytes, file, &id))
+        {
+            Some(found) => {
+                cached.insert(file, found);
+            }
+            None => {
+                missed.insert(file);
+            }
+        }
+    }
+    if !cached.is_empty() {
+        crate::timing::count("check cache hits", cached.len() as u64);
+    }
+    if !missed.is_empty() {
+        crate::timing::count("check cache misses", missed.len() as u64);
+    }
+    let any_cached = !cached.is_empty();
+    let mut analysis = TypeChecker::new().analyze_cached(module, cached, missed);
+    for (file, found) in std::mem::take(&mut analysis.facts) {
+        // a file's warnings come from checking its bodies, which a hit skips
+        if analysis.diagnostics.iter().any(|d| d.span.file == file) {
+            continue;
+        }
+        if let Some(bytes) = facts::encode(&found, file, &name) {
+            cache.put(keys[&file], bytes);
+        }
+    }
+    if cache.verify && any_cached {
+        let full = TypeChecker::new().analyze(module);
+        if let Some(field) = facts::difference(&full, &analysis) {
+            let at = crate::span::Span::empty(crate::span::Pos::new(1, 1));
+            let message = format!("compiler bug: the checker's cache kept other facts ({field})");
+            let mut full = full;
+            full.diagnostics
+                .push(crate::explain::Code::Mismatch.error(at, message));
+            return full;
+        }
+    }
+    analysis
 }
 
 /// Writes the `stone.lock` that linking found should change, if the program linked without
@@ -442,8 +548,9 @@ pub fn compile_for_with(
     compile_for_cached(source, output, target, options, None)
 }
 
-/// Compiles source code as [`compile_for_with`] does, taking the functions an earlier build
-/// optimized from `cache` and keeping the ones it optimizes there.
+/// Compiles source code as [`compile_for_with`] does, taking what an earlier build parsed,
+/// checked, optimized, and assembled from `cache`, keeping what it does there, and writing the
+/// cache at the end.
 ///
 /// For example, compiling a program twice with the same cache optimizes each function once,
 /// and with [`codegen::cache::Cache::verify`] set, the second build also optimizes each again
@@ -455,9 +562,15 @@ pub fn compile_for_cached(
     options: Options,
     cache: Option<codegen::cache::Cache>,
 ) -> Result<(), Box<dyn Error>> {
-    let (sources, loaded) = load(Path::new(DEFAULT_ENTRY), source, &MapSources::default());
+    let (sources, loaded) = load_cached(
+        Path::new(DEFAULT_ENTRY),
+        source,
+        &MapSources::default(),
+        &[],
+        cache.as_ref(),
+    );
     let checked = loaded?;
-    compile_with(
+    let built = compile_with(
         &checked,
         &sources,
         output,
@@ -468,9 +581,13 @@ pub fn compile_for_cached(
             simulate: false,
             tests: None,
             options,
-            cache,
+            cache: cache.clone(),
         },
-    )
+    );
+    if let Some(cache) = cache {
+        cache.finish();
+    }
+    built
 }
 
 /// How [`compile_with`] builds a checked module.
@@ -485,8 +602,8 @@ struct Build<'a> {
     /// The test functions of a build for `stone test`, or `None` for a program.
     tests: Option<Vec<String>>,
     options: Options,
-    /// The optimizer's cache, from which the build takes the functions an earlier build
-    /// optimized, or `None` to optimize every function.
+    /// The cache, from which the build takes the functions an earlier build optimized and
+    /// assembled, or `None` to optimize and assemble every function.
     cache: Option<codegen::cache::Cache>,
 }
 
@@ -496,8 +613,8 @@ struct Build<'a> {
 /// [`detect::DEVICES_VARIABLE`] named, the build also writes each one's PTX and cubin beside the
 /// executable ([`ptx_path`], [`cubin_path`]).
 ///
-/// Unless `cache` is false, the build takes every function an earlier build already optimized
-/// from the optimizer's cache ([`codegen::cache`]).
+/// With a `cache`, the build takes every function an earlier build already optimized or
+/// assembled from it ([`codegen::cache`]). Whoever made the cache writes it once done.
 ///
 /// For example, compiling for [`Target::ARM64_MACOS`] on an x86-64 Linux machine writes an arm64
 /// macOS executable, with no cross toolchain installed.
@@ -508,7 +625,7 @@ pub fn compile_module(
     target: Target,
     subsystem: Subsystem,
     gpu: &Gpu,
-    cache: bool,
+    cache: Option<codegen::cache::Cache>,
 ) -> Result<(), Box<dyn Error>> {
     let build = Build {
         target,
@@ -517,7 +634,7 @@ pub fn compile_module(
         simulate: std::env::var_os(codegen::gpu::SIMULATE).is_some(),
         tests: None,
         options: Options::from_env(),
-        cache: cache.then(codegen::cache::Cache::from_env).flatten(),
+        cache,
     };
     compile_with(checked, sources, output, build)
 }
@@ -535,6 +652,7 @@ pub fn compile_tests(
     output: &Path,
     target: Target,
 ) -> Result<(), Box<dyn Error>> {
+    let cache = codegen::cache::Cache::from_env();
     let tests = checked.tests.iter().map(|t| t.function.clone()).collect();
     let build = Build {
         target,
@@ -543,9 +661,13 @@ pub fn compile_tests(
         simulate: false,
         tests: Some(tests),
         options: Options::from_env(),
-        cache: codegen::cache::Cache::from_env(),
+        cache: cache.clone(),
     };
-    compile_with(checked, sources, output, build)
+    let built = compile_with(checked, sources, output, build);
+    if let Some(cache) = cache {
+        cache.finish();
+    }
+    built
 }
 
 /// Compiles a checked module as [`compile_module`] does, as `build` says, into a build for
@@ -595,8 +717,8 @@ fn compile_with(
         generator.set_tests(tests);
     }
     generator.set_optimizer(options);
-    if let Some(cache) = cache {
-        generator.set_cache(cache);
+    if let Some(cache) = &cache {
+        generator.set_cache(cache.clone());
     }
     let mut assembly = generator.assemble(&checked.module)?;
     // a program with no arithmetic on lists has no kernels, and launches nothing
@@ -611,7 +733,7 @@ fn compile_with(
         )?;
         assembly.push_str(&image::assembly(&image));
     }
-    codegen::link(&assembly, output, target, subsystem)?;
+    codegen::link_cached(&assembly, output, target, subsystem, cache.as_ref())?;
     Ok(())
 }
 
@@ -1054,7 +1176,7 @@ u = net.connect_unix(\"/tmp/x\")
             Target::X64_WINDOWS,
             Subsystem::Console,
             &Gpu::default(),
-            false,
+            None,
         );
         assert!(built.is_err());
         assert!(!output.exists());

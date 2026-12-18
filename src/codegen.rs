@@ -339,7 +339,21 @@ pub fn executable_of(
     name: &str,
     subsystem: Subsystem,
 ) -> Result<Vec<u8>, String> {
-    let object = crate::timing::time("assemble", || asm::assemble(assembly, target.arch))?;
+    executable_cached(assembly, target, name, subsystem, None)
+}
+
+/// Assembles and links `assembly` as [`executable_of`] does, taking the machine code of each
+/// function an earlier build assembled from `cache` ([`asm::assemble_cached`]).
+pub fn executable_cached(
+    assembly: &str,
+    target: Target,
+    name: &str,
+    subsystem: Subsystem,
+    cache: Option<&cache::Cache>,
+) -> Result<Vec<u8>, String> {
+    let object = crate::timing::time("assemble", || {
+        asm::assemble_cached(assembly, target.arch, cache)
+    })?;
     crate::timing::time("link executable", || match target.os {
         Os::Linux => elf::link(&object, target.arch),
         Os::MacOs => macho::link(&object, name),
@@ -363,6 +377,18 @@ pub fn link(
     target: Target,
     subsystem: Subsystem,
 ) -> std::io::Result<()> {
+    link_cached(assembly, output, target, subsystem, None)
+}
+
+/// Writes, assembles, and links `assembly` as [`link`] does, taking the machine code of each
+/// function an earlier build assembled from `cache`.
+pub fn link_cached(
+    assembly: &str,
+    output: &Path,
+    target: Target,
+    subsystem: Subsystem,
+    cache: Option<&cache::Cache>,
+) -> std::io::Result<()> {
     let source = output.with_extension("s");
     if let Some(dir) = output.parent() {
         std::fs::create_dir_all(dir)?;
@@ -372,8 +398,8 @@ pub fn link(
     let name = output.file_name().ok_or_else(|| {
         std::io::Error::other(format!("'{}' is not a file name", output.display()))
     })?;
-    let executable =
-        executable_of(assembly, target, &name.to_string_lossy(), subsystem).map_err(|e| {
+    let executable = executable_cached(assembly, target, &name.to_string_lossy(), subsystem, cache)
+        .map_err(|e| {
             std::io::Error::other(format!(
                 "internal error: cannot assemble {}: {e}",
                 source.display()

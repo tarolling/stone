@@ -39,6 +39,7 @@ use crate::stdlib::{
     SET_METHODS, STR_METHODS, changes_receiver, is_builtin, is_reserved, prelude_method,
 };
 
+pub mod facts;
 mod tasks;
 #[cfg(test)]
 mod tests;
@@ -989,6 +990,9 @@ pub struct Analysis {
     /// The value of every constant with one, by its linked name, such as `net.dns_port`, which
     /// every read of the constant is. A constant whose value failed is left out.
     pub constants: HashMap<String, ConstValue>,
+    /// What checking the bodies of each file [`TypeChecker::analyze_cached`] was asked to record
+    /// added, its checked form, which a later check can take instead of checking them again.
+    pub facts: HashMap<FileId, facts::BodyFacts>,
 }
 
 /// A value that becomes a trait value, such as `Circle(r=1.0)` given to a parameter of type
@@ -1119,8 +1123,27 @@ impl TypeChecker {
     ///
     /// For example, analyzing `x = 1` gives a global symbol `x` of type `int` and no diagnostics.
     pub fn analyze(&mut self, ast: &Mod) -> Analysis {
+        self.analyze_cached(ast, HashMap::new(), HashSet::new())
+    }
+
+    /// Analyzes the module as [`TypeChecker::analyze`] does, but takes the checked form of each
+    /// file of `cached` rather than checking its functions' bodies, and records the checked form
+    /// of each file of `recording` in [`Analysis::facts`].
+    ///
+    /// For example, analyzing a program with the facts a first analysis recorded for its library
+    /// files gives what the first analysis gave, but for the references editors use.
+    pub fn analyze_cached(
+        &mut self,
+        ast: &Mod,
+        cached: HashMap<FileId, facts::BodyFacts>,
+        recording: HashSet<FileId>,
+    ) -> Analysis {
         let Mod::Module { body } = ast;
-        let mut inference = Inference::default();
+        let mut inference = Inference {
+            cached: cached.into_iter().collect(),
+            recording,
+            ..Inference::default()
+        };
         inference.check_module(body);
         let mut analysis = inference.finish();
         let (errors, task_globals) = tasks::check(body, &analysis);
@@ -1818,6 +1841,19 @@ struct Inference {
     /// The type each pattern of a trait value tests for, by the pattern's span, such as `Circle`
     /// for `Circle(r)`, for [`Analysis::type_patterns`].
     type_patterns: HashMap<Span, Ty>,
+    /// How long each list was when checking bodies started ([`facts`]).
+    marks: facts::Marks,
+    /// The checked form of each file whose functions' bodies are not checked, until checking
+    /// bodies starts.
+    cached: Vec<(FileId, facts::BodyFacts)>,
+    /// The files whose functions' bodies are not checked, their facts coming from `cached`.
+    skipped: HashSet<FileId>,
+    /// The facts of each skipped file, with the program's index of each type parameter they
+    /// name, which finishing adds.
+    ready: Vec<(FileId, facts::BodyFacts, Vec<usize>)>,
+    /// The files whose checked form finishing records.
+    recording: HashSet<FileId>,
+    recorded: HashMap<FileId, facts::BodyFacts>,
 }
 
 /// A value that becomes a trait value: the value's span, the trait, and the value's own type.
@@ -3102,6 +3138,7 @@ impl Inference {
         }
         self.check_constants();
 
+        self.start_bodies();
         for stmt in body {
             self.check_stmt(stmt);
         }
@@ -3119,7 +3156,9 @@ impl Inference {
             _ => &[],
         });
         for stmt in body.iter().chain(methods) {
-            if let StmtKind::FunctionDef { args, body, .. } = &stmt.kind {
+            if let StmtKind::FunctionDef { args, body, .. } = &stmt.kind
+                && !self.skipped.contains(&stmt.span.file)
+            {
                 let params: HashSet<String> = args.args.iter().map(|a| a.arg.clone()).collect();
                 let mut locals = params.clone();
                 let mut assigned = vec![];
@@ -5938,6 +5977,10 @@ impl Inference {
         args: &crate::ast::Arguments,
         body: &[Stmt],
     ) {
+        // a cached file's facts stand for its bodies, added as checking finishes
+        if self.skipped.contains(&name_span.file) {
+            return;
+        }
         let Some(info) = self.functions.get(name) else {
             return;
         };
@@ -7880,7 +7923,9 @@ impl Inference {
                 });
             }
         }
-        found.sort_by(|a, b| (&a.ty, &a.function).cmp(&(&b.ty, &b.function)));
+        // a type implementing the trait once per set of arguments shares a default method across
+        // them, so the arguments break the tie and keep the order from following the hash map
+        found.sort_by_cached_key(|i| (i.ty.clone(), i.function.clone(), format!("{:?}", i.args)));
         found
     }
 
@@ -11520,6 +11565,7 @@ impl Inference {
     }
 
     fn finish(mut self) -> Analysis {
+        self.add_cached();
         for deferred in std::mem::take(&mut self.deferred_indexes) {
             self.settle_index(deferred);
         }
@@ -11596,6 +11642,7 @@ impl Inference {
         for (ty, span, what) in std::mem::take(&mut self.equalities) {
             self.check_equality(&ty, span, what);
         }
+        self.record();
         self.check_instances();
         self.check_variant_widths();
         self.check_captured_params();
@@ -11864,6 +11911,7 @@ impl Inference {
         self.diagnostics
             .sort_by_key(|d| (d.span.file, d.span.start));
         analysis.diagnostics = self.diagnostics;
+        analysis.facts = self.recorded;
         analysis
     }
 

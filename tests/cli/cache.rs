@@ -1,8 +1,9 @@
-//! The tests of `cli.rs` for the optimizer's cache: which functions a build takes from it after
-//! an edit, that it is shared between programs and between builds that run at once, and that it
-//! stays under its cap.
+//! The tests of `cli.rs` for the build cache: which functions a build takes from it after an
+//! edit, which files it parses, checks, and assembles again, that it is shared between programs
+//! and between builds that run at once, and that it stays under its cap.
 
 use super::*;
+use std::collections::HashMap;
 
 /// Returns an empty directory for the cache of the test `name`.
 fn cache_dir(name: &str) -> PathBuf {
@@ -262,4 +263,165 @@ fn clean_empties_the_cache_and_no_cache_leaves_it_alone() {
         format!("Emptied {}\n", cache.display())
     );
     assert!(!cache.exists());
+}
+
+/// Writes `files`, each a path and its text, into the directory `name` beside `cache`, builds its
+/// `main.stn` with its cache in `cache` and every cached result checked against a fresh one, and
+/// returns what the built program printed and the counts `STONE_TIME` gave, by name, such as
+/// `check cache misses`.
+fn build_files(cache: &Path, name: &str, files: &[(&str, &str)]) -> (String, HashMap<String, u64>) {
+    let dir = cache.parent().unwrap().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (path, text) in files {
+        std::fs::write(dir.join(path), text).unwrap();
+    }
+    let exe = dir.join("main-exe");
+    let output = Command::new(env!("CARGO_BIN_EXE_stone"))
+        .args(["build", "--no-gpu", "-o"])
+        .arg(&exe)
+        .arg(dir.join("main.stn"))
+        .env("STONE_CACHE_DIR", cache)
+        .env("STONE_CACHE", "on")
+        .env("STONE_CACHE_VERIFY", "1")
+        .env("STONE_TIME", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let counts = stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("stone time: "))
+        .filter_map(|line| {
+            let (what, n) = line.rsplit_once(' ')?;
+            Some((what.to_string(), n.parse().ok()?))
+        })
+        .collect();
+    let ran = Command::new(&exe).output().unwrap();
+    (String::from_utf8_lossy(&ran.stdout).into_owned(), counts)
+}
+
+/// Returns the count `what` of `counts`, or 0 if the build did not give it.
+fn count(counts: &HashMap<String, u64>, what: &str) -> u64 {
+    counts.get(what).copied().unwrap_or(0)
+}
+
+const UTIL: &str = "pub struct Point:\n    x: int\n    y: int\n\npub fn sum(p: Point) -> int:\n    ret p.x + p.y\n";
+
+const SHAPES: &str = "use util\n\npub fn grow(p: util.Point) -> util.Point:\n    ret util.Point(x=p.x * 2, y=p.y * 2)\n";
+
+const MAIN: &str = "use json\nuse shapes\nuse util\n\np = shapes.grow(util.Point(x=1, y=2))\nprint(util.sum(p), json.write(json.parse(\"[1]\").unwrap()))\n";
+
+#[test]
+fn a_second_build_parses_checks_and_assembles_only_what_changed() {
+    let cache = cache_dir("libraries");
+    let files = [
+        ("util.stn", UTIL),
+        ("shapes.stn", SHAPES),
+        ("main.stn", MAIN),
+    ];
+    let (printed, first) = build_files(&cache, "libraries", &files);
+    assert_eq!(printed, "6 [1]\n");
+    assert!(count(&first, "check cache misses") >= 4, "{first:?}");
+    assert!(count(&first, "asm cache misses") > 20, "{first:?}");
+    let (printed, again) = build_files(&cache, "libraries", &files);
+    assert_eq!(printed, "6 [1]\n");
+    for what in ["parse", "check", "asm"] {
+        assert_eq!(
+            count(&again, &format!("{what} cache misses")),
+            0,
+            "{again:?}"
+        );
+    }
+    assert_eq!(
+        count(&again, "check cache hits"),
+        count(&first, "check cache misses")
+    );
+
+    // the entry file is parsed again, and no library is checked again
+    let main = MAIN.replace("[1]", "[1, 2]");
+    let files = [
+        ("util.stn", UTIL),
+        ("shapes.stn", SHAPES),
+        ("main.stn", main.as_str()),
+    ];
+    let (printed, counts) = build_files(&cache, "libraries", &files);
+    assert_eq!(printed, "6 [1,2]\n");
+    assert_eq!(count(&counts, "parse cache misses"), 1, "{counts:?}");
+    assert_eq!(count(&counts, "check cache misses"), 0, "{counts:?}");
+    assert!(count(&counts, "asm cache misses") <= 6, "{counts:?}");
+
+    // util and shapes, which uses it, are checked again, and json is not
+    let util = UTIL.replace("p.x + p.y", "p.x + p.y + 1");
+    let files = [
+        ("util.stn", util.as_str()),
+        ("shapes.stn", SHAPES),
+        ("main.stn", main.as_str()),
+    ];
+    let (printed, counts) = build_files(&cache, "libraries", &files);
+    assert_eq!(printed, "7 [1,2]\n");
+    assert_eq!(count(&counts, "parse cache misses"), 1, "{counts:?}");
+    assert_eq!(count(&counts, "check cache misses"), 2, "{counts:?}");
+}
+
+const SHAPE: &str = "pub trait Shape:\n    fn area(self) -> int\n    fn twice(self) -> int:\n        ret self.area() * 2\n\npub fn total[T: Shape](xs: list[T]) -> int:\n    sum = 0\n    for x in xs:\n        sum += x.twice()\n    ret sum\n";
+
+#[test]
+fn a_cached_library_calls_the_impls_of_each_program_built_with_it() {
+    let cache = cache_dir("impls");
+    let square = "use shape\nstruct Square:\n    side: int\nimpl shape.Shape for Square:\n    fn area(self) -> int:\n        ret self.side * self.side\nprint(shape.total([Square(side=3)]))\n";
+    let (printed, _) = build_files(
+        &cache,
+        "impls",
+        &[("shape.stn", SHAPE), ("main.stn", square)],
+    );
+    assert_eq!(printed, "18\n");
+    let circle = "use shape\nstruct Circle:\n    r: int\nimpl shape.Shape for Circle:\n    fn area(self) -> int:\n        ret 3 * self.r * self.r\nprint(shape.total([Circle(r=1), Circle(r=2)]))\n";
+    let (printed, counts) = build_files(
+        &cache,
+        "impls",
+        &[("shape.stn", SHAPE), ("main.stn", circle)],
+    );
+    assert_eq!(printed, "30\n");
+    assert_eq!(count(&counts, "check cache misses"), 0, "{counts:?}");
+}
+
+#[test]
+fn an_impl_for_a_library_type_elsewhere_has_the_library_checked_again() {
+    let cache = cache_dir("foreign");
+    let main = "use util\nuse util.Point\ntrait Named:\n    fn name(self) -> str\nimpl Named for Point:\n    fn name(self) -> str:\n        ret \"point\"\nprint(util.Point(x=1, y=2).name(), util.sum(util.Point(x=1, y=2)))\n";
+    let (printed, _) = build_files(&cache, "foreign", &[("util.stn", UTIL), ("main.stn", main)]);
+    assert_eq!(printed, "point 3\n");
+    let edited = main.replace("\"point\"", "\"spot\"");
+    let (printed, counts) = build_files(
+        &cache,
+        "foreign",
+        &[("util.stn", UTIL), ("main.stn", &edited)],
+    );
+    assert_eq!(printed, "spot 3\n");
+    assert_eq!(count(&counts, "check cache misses"), 1, "{counts:?}");
+    // an edit elsewhere in the entry file leaves util's facts in the cache
+    let edited = edited.replace("x=1, y=2).name()", "x=5, y=2).name()");
+    let (_, counts) = build_files(
+        &cache,
+        "foreign",
+        &[("util.stn", UTIL), ("main.stn", &edited)],
+    );
+    assert_eq!(count(&counts, "check cache misses"), 0, "{counts:?}");
+}
+
+#[test]
+fn a_cache_turned_off_is_never_written() {
+    let cache = cache_dir("off");
+    let file = cache.parent().unwrap().join("off.stn");
+    std::fs::write(&file, format!("use math\n{MAGNITUDES}")).unwrap();
+    let built = Command::new(env!("CARGO_BIN_EXE_stone"))
+        .args(["build", "--no-gpu", "-o"])
+        .arg(cache.parent().unwrap().join("off-exe"))
+        .arg(&file)
+        .env("STONE_CACHE_DIR", &cache)
+        .env("STONE_CACHE", "off")
+        .output()
+        .unwrap();
+    assert!(built.status.success());
+    assert_eq!(size_of(&cache), 0);
 }

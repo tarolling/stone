@@ -660,8 +660,8 @@ pub struct Context {
     pub tests: Option<Vec<String>>,
     /// What optimizing does beyond optimizing, such as keeping removed checks to verify them.
     pub optimizer: Options,
-    /// The optimizer's cache, from which a build takes the functions an earlier build already
-    /// optimized, written once optimizing is done.
+    /// The build's cache, from which it takes the functions an earlier build already optimized.
+    /// Whoever made the cache writes it once the build is done.
     pub cache: Option<crate::codegen::cache::Cache>,
     /// Whether the program may run on several threads, so each thread keeps its own runtime
     /// state in a block at the bottom of its stack ([`crate::codegen::thread_block`]).
@@ -709,13 +709,9 @@ impl Context {
             crate::codegen::ir::lean::lean(&mut self.program);
             inline(&mut self.program);
         });
-        let mut cache = self.cache.take();
         crate::timing::time("optimize", || {
-            optimize_cached(&mut self.program, self.optimizer, cache.as_mut())
+            optimize_cached(&mut self.program, self.optimizer, self.cache.as_mut())
         })?;
-        if let Some(cache) = cache {
-            crate::timing::time("cache write", || cache.finish());
-        }
         if stats::enabled() {
             for line in stats::report(&self.program) {
                 eprintln!("{line}");

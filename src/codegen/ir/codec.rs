@@ -159,15 +159,15 @@ impl<'a> Writer<'a> {
         }
     }
 
-    fn usize(&mut self, n: usize) {
+    pub(crate) fn usize(&mut self, n: usize) {
         self.unsigned(n as u64);
     }
 
-    fn byte(&mut self, b: u8) {
+    pub(crate) fn byte(&mut self, b: u8) {
         self.body.push(b);
     }
 
-    fn bool(&mut self, b: bool) {
+    pub(crate) fn bool(&mut self, b: bool) {
         self.byte(u8::from(b));
     }
 
@@ -181,12 +181,12 @@ impl<'a> Writer<'a> {
         self.unsigned(i);
     }
 
-    fn bytes(&mut self, bytes: &[u8]) {
+    pub(crate) fn bytes(&mut self, bytes: &[u8]) {
         self.usize(bytes.len());
         self.body.extend_from_slice(bytes);
     }
 
-    fn span(&mut self, span: Span) -> Option<()> {
+    pub(crate) fn span(&mut self, span: Span) -> Option<()> {
         let i = self.spans.find(span)?;
         self.unsigned(u64::from(i));
         Some(())
@@ -276,7 +276,7 @@ impl<'a> Writer<'a> {
         }
     }
 
-    fn ty(&mut self, ty: &Type) {
+    pub(crate) fn ty(&mut self, ty: &Type) {
         match ty {
             Type::Int => self.byte(0),
             Type::Float => self.byte(1),
@@ -332,7 +332,7 @@ impl<'a> Writer<'a> {
         }
     }
 
-    fn types(&mut self, types: &[Type]) {
+    pub(crate) fn types(&mut self, types: &[Type]) {
         self.usize(types.len());
         for ty in types {
             self.ty(ty);
@@ -909,13 +909,13 @@ impl<'a> Reader<'a> {
         Some(taken)
     }
 
-    fn byte(&mut self) -> Option<u8> {
+    pub(crate) fn byte(&mut self) -> Option<u8> {
         let byte = *self.bytes.get(self.at)?;
         self.at += 1;
         Some(byte)
     }
 
-    fn bool(&mut self) -> Option<bool> {
+    pub(crate) fn bool(&mut self) -> Option<bool> {
         match self.byte()? {
             0 => Some(false),
             1 => Some(true),
@@ -955,7 +955,7 @@ impl<'a> Reader<'a> {
         None
     }
 
-    fn usize(&mut self) -> Option<usize> {
+    pub(crate) fn usize(&mut self) -> Option<usize> {
         usize::try_from(self.unsigned()?).ok()
     }
 
@@ -969,16 +969,16 @@ impl<'a> Reader<'a> {
         self.strings.get(i).copied()
     }
 
-    fn string(&mut self) -> Option<String> {
+    pub(crate) fn string(&mut self) -> Option<String> {
         self.text().map(str::to_string)
     }
 
-    fn bytes(&mut self) -> Option<Vec<u8>> {
+    pub(crate) fn bytes(&mut self) -> Option<Vec<u8>> {
         let len = self.usize()?;
         self.take(len).map(<[u8]>::to_vec)
     }
 
-    fn span(&mut self) -> Option<Span> {
+    pub(crate) fn span(&mut self) -> Option<Span> {
         let i = self.usize()?;
         self.spans.get(i).copied()
     }
@@ -1043,7 +1043,7 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn nested<T>(&mut self, read: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+    pub(crate) fn nested<T>(&mut self, read: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
         if self.depth >= MAX_DEPTH {
             return None;
         }
@@ -1068,7 +1068,7 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn ty(&mut self) -> Option<Type> {
+    pub(crate) fn ty(&mut self) -> Option<Type> {
         self.nested(|r| {
             Some(match r.byte()? {
                 0 => Type::Int,
@@ -1106,7 +1106,7 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn types(&mut self) -> Option<Vec<Type>> {
+    pub(crate) fn types(&mut self) -> Option<Vec<Type>> {
         let count = self.usize()?;
         (0..count).map(|_| self.ty()).collect()
     }

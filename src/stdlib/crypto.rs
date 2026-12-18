@@ -93,7 +93,7 @@ mod tests {
             target,
             crate::codegen::pe::Subsystem::Console,
             &crate::driver::Gpu::default(),
-            false,
+            None,
         )
         .unwrap();
         let mut command = match qemu {
@@ -216,7 +216,7 @@ mod tests {
             crate::codegen::Target::X64_WINDOWS,
             crate::codegen::pe::Subsystem::Console,
             &crate::driver::Gpu::default(),
-            false,
+            None,
         )
         .unwrap();
         if runs_windows_programs() {

@@ -38,6 +38,14 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
 
 ### Changed
 
+- Builds reuse more of what earlier builds did, through the same cache as optimized functions:
+  each file's parse, each library's checked form (what checking its function bodies found), and
+  the machine code of each function and runtime routine. A rebuild after editing only the entry
+  file parses and checks only that file and assembles only the functions whose code changed;
+  editing a library checks it and the files that use it again. A rebuild of a program that uses
+  `gui` now spends about 80 ms parsing and checking where it spent about 145. The
+  executable is still byte for byte what a build without the cache writes, `STONE_CACHE_VERIFY=1`
+  checks the new kinds too, and `STONE_TIME=1` counts each kind's hits and misses.
 - `+=` on a string or bytes field of a struct, such as `self.data += more` in a method, grows
   the field in place instead of copying it, in both backends, so building a body record by
   record takes time in proportion to its length; so does `+=` on a bytes variable under
@@ -113,6 +121,9 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
 
 ### Fixed
 
+- A type that implements a generic trait more than once, such as `combine[int]` and
+  `combine[V]`, no longer makes calls through a bound list its impls in an order that could
+  change from one build to the next.
 - Building for AArch64 a program with more than 1 MiB of code no longer fails with `'.Lfail_N'
   is too far away to reach`: a check whose error is out of a conditional branch's reach jumps
   through a nearby branch island instead.

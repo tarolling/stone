@@ -11,7 +11,8 @@
 //! used it ([`identity`]), each holding segment files ([`segment`]), never changed once written:
 //!
 //! - A build reads every segment's index of its identity's directory, the newest segment winning
-//!   a key two hold, and reads an entry's bytes only when it needs them, closing the file at once.
+//!   a key two hold, and reads an entry's bytes only when it needs them, keeping each segment it reads open
+//!   until the build ends.
 //! - At its end, a build that optimized anything writes one new segment of what it optimized,
 //!   through a `.partial` file renamed into place, so builds that run at once never write the
 //!   same file. An entry it found in a segment last written more than [`PROMOTE_AGE`] ago is
@@ -79,6 +80,9 @@ pub struct Store {
     root: PathBuf,
     dir: PathBuf,
     segments: Vec<Segment>,
+    /// Each segment's file, opened the first time an entry is read from it and kept open for
+    /// the build, since opening a file costs more than reading an entry.
+    files: Vec<Option<std::fs::File>>,
     entries: HashMap<Key, (usize, Place)>,
     fresh: BTreeMap<Key, Vec<u8>>,
     cap: u64,
@@ -116,6 +120,7 @@ impl Store {
         Store {
             root: root.to_path_buf(),
             dir,
+            files: read.iter().map(|_| None).collect(),
             segments: read,
             entries,
             fresh: BTreeMap::new(),
@@ -131,7 +136,11 @@ impl Store {
         }
         let &(i, place) = self.entries.get(key)?;
         let segment = &self.segments[i];
-        let bytes = segment::read_entry(&segment.path, place)?;
+        let file = match &mut self.files[i] {
+            Some(file) => file,
+            slot => slot.insert(std::fs::File::open(&segment.path).ok()?),
+        };
+        let bytes = segment::read_entry_from(file, place)?;
         let age = self
             .now
             .duration_since(segment.modified)
@@ -149,7 +158,9 @@ impl Store {
 
     /// Writes the entries this build added as a new segment, then deletes and merges segments if
     /// the store is over its cap or holds too many.
-    pub fn finish(self) -> std::io::Result<()> {
+    pub fn finish(mut self) -> std::io::Result<()> {
+        // close every segment first, so deleting and merging below can remove any of them
+        self.files.clear();
         if self.fresh.is_empty() {
             return Ok(());
         }
@@ -327,6 +338,24 @@ pub fn identity() -> String {
     hex(&sha256(text.as_bytes())[..8])
 }
 
+/// Returns the key of an entry of `kind`, such as `parse`, made from `parts`: the first 16 bytes of
+/// a SHA-256 of the kind and each part with its length, so entries of different kinds, or whose
+/// parts split differently, never share a key.
+///
+/// For example, `key("parse", &[b"x = 1\n"])` and `key("check", &[b"x = 1\n"])` differ.
+pub fn key(kind: &str, parts: &[&[u8]]) -> Key {
+    let mut bytes = Vec::with_capacity(16 + parts.iter().map(|p| p.len() + 8).sum::<usize>());
+    bytes.extend_from_slice(kind.as_bytes());
+    bytes.push(0);
+    for part in parts {
+        bytes.extend_from_slice(&(part.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(part);
+    }
+    let mut key = [0; 16];
+    key.copy_from_slice(&sha256(&bytes)[..16]);
+    key
+}
+
 /// Returns the number of bytes `text` names, a number with an optional `K`, `M`, or `G` (powers
 /// of 1024, either case), or `None` if it names none.
 ///
@@ -364,11 +393,15 @@ pub fn clean(root: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The optimizer cache a build uses: its store, and whether to optimize what the cache serves
-/// again to test it.
-#[derive(Debug)]
+/// The cache a build uses: its store, and whether to check what the cache serves by doing the
+/// work again.
+///
+/// A cache is a handle: its clones share one store, so linking, checking, optimizing, and
+/// assembling a program all use the same one, and [`Cache::finish`] on the last handle writes
+/// what they added.
+#[derive(Debug, Clone)]
 pub struct Cache {
-    store: Store,
+    store: std::sync::Arc<std::sync::Mutex<Store>>,
     /// Whether every function the cache serves is optimized again and compared with it, as
     /// `STONE_CACHE_VERIFY` asks.
     pub verify: bool,
@@ -378,7 +411,7 @@ impl Cache {
     /// Returns a cache over the store at `root`, capped at `cap` bytes, for this build of stone.
     pub fn open(root: &Path, cap: u64, verify: bool) -> Cache {
         Cache {
-            store: Store::open(root, &identity(), cap),
+            store: std::sync::Arc::new(std::sync::Mutex::new(Store::open(root, &identity(), cap))),
             verify,
         }
     }
@@ -402,19 +435,31 @@ impl Cache {
     }
 
     /// Returns the bytes kept under `key`, if any.
-    pub fn get(&mut self, key: &Key) -> Option<Vec<u8>> {
-        self.store.get(key)
+    pub fn get(&self, key: &Key) -> Option<Vec<u8>> {
+        self.store().get(key)
     }
 
     /// Keeps `bytes` under `key`.
-    pub fn put(&mut self, key: Key, bytes: Vec<u8>) {
-        self.store.put(key, bytes);
+    pub fn put(&self, key: Key, bytes: Vec<u8>) {
+        self.store().put(key, bytes);
     }
 
-    /// Writes what the build added, ignoring any failure, since a cache that cannot be written
-    /// only makes the next build slower.
+    fn store(&self) -> std::sync::MutexGuard<'_, Store> {
+        self.store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Writes what the build added if this is the last handle to its store, ignoring any failure,
+    /// since a cache that cannot be written only makes the next build slower. Any other handle
+    /// only goes away.
     pub fn finish(self) {
-        let _ = self.store.finish();
+        if let Ok(store) = std::sync::Arc::try_unwrap(self.store) {
+            let store = store
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = crate::timing::time("cache write", || store.finish());
+        }
     }
 }
 

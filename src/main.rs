@@ -584,6 +584,8 @@ fn build(
         true => &[stone::stdlib::gpu::PLAN_MODULE],
         false => &[],
     };
+    // one cache for every file and target, written once they are all built
+    let cache = cache.then(stone::codegen::cache::Cache::from_env).flatten();
     let mut status = ExitCode::SUCCESS;
     let named: Vec<Option<&str>> = match files.is_empty() {
         true => vec![None],
@@ -598,31 +600,43 @@ fn build(
             }
         };
         let file = &file;
-        let code = with_program_requiring(file, offline, required, |checked, sources| {
-            let targets = if unique.is_empty() {
-                vec![Target::host()?]
-            } else {
-                unique.clone()
-            };
-            let entry = Path::new(file);
-            for target in targets {
-                let path = match output {
-                    Some(output) => output.to_path_buf(),
-                    None => {
-                        driver::prepare_build_dir(&driver::build_dir(entry))?;
-                        driver::output_path(entry, target)
-                    }
+        let handle = cache.clone();
+        let code = with_program_cached(
+            file,
+            offline,
+            required,
+            handle,
+            |checked, sources, cache| {
+                let targets = if unique.is_empty() {
+                    vec![Target::host()?]
+                } else {
+                    unique.clone()
                 };
-                let gpu = gpu_of(target);
-                driver::compile_module(checked, sources, &path, target, subsystem, gpu, cache)?;
-                stone::timing::print();
-                println!("Compiled {}", path.display());
-            }
-            Ok(())
-        });
+                let entry = Path::new(file);
+                for target in targets {
+                    let path = match output {
+                        Some(output) => output.to_path_buf(),
+                        None => {
+                            driver::prepare_build_dir(&driver::build_dir(entry))?;
+                            driver::output_path(entry, target)
+                        }
+                    };
+                    let gpu = gpu_of(target);
+                    let cache = cache.clone();
+                    driver::compile_module(checked, sources, &path, target, subsystem, gpu, cache)?;
+                    stone::timing::print();
+                    println!("Compiled {}", path.display());
+                }
+                Ok(())
+            },
+        );
         if code != ExitCode::SUCCESS {
             status = code;
         }
+    }
+    if let Some(cache) = cache {
+        cache.finish();
+        stone::timing::print();
     }
     status
 }
@@ -630,7 +644,12 @@ fn build(
 /// Runs `stone run`, interpreting the program whose entry file is `file` with `args` as its
 /// arguments, after downloading the packages it uses unless `offline`.
 fn run(file: &str, args: &[String], offline: bool) -> ExitCode {
-    with_program(file, offline, |checked, sources| {
+    let cache = stone::codegen::cache::Cache::from_env();
+    with_program_cached(file, offline, &[], cache, |checked, sources, cache| {
+        // written before the program runs, which may run until it is stopped
+        if let Some(cache) = cache {
+            cache.finish();
+        }
         // the interpreter runs only what the machine it runs on can
         if let Ok(host) = Target::host() {
             let unsupported = driver::unsupported(&checked.module, sources, host.os);
@@ -925,39 +944,42 @@ fn read(file: &str) -> Option<String> {
     }
 }
 
-/// Loads, links, and checks the program whose entry file is `file`, then runs `action` on its
-/// module, printing any error to stderr and returning the exit code.
+/// Loads, links, and checks the program whose entry file is `file`, linked with the modules
+/// written in stone named in `required` too, then runs `action` on its module, printing any
+/// error to stderr and returning the exit code. Loading takes the parse and checked form of each
+/// file an earlier build kept from `cache`, which `action` is then given.
 ///
 /// Diagnostics are rendered with the path of the file they are in, the line, and a caret under
 /// the problem, while other errors, such as runtime errors, are printed as `file: error: message`.
 /// A program that ended with `os.exit` prints nothing more and exits with its status. The
 /// packages it uses are downloaded first, unless `offline`.
-fn with_program(
-    file: &str,
-    offline: bool,
-    action: impl FnOnce(&Checked, &SourceMap) -> Result<(), Box<dyn Error>>,
-) -> ExitCode {
-    with_program_requiring(file, offline, &[], action)
-}
-
-/// Runs `action` as [`with_program`] does, on the program linked with the modules written in
-/// stone named in `required` too.
-fn with_program_requiring(
+fn with_program_cached(
     file: &str,
     offline: bool,
     required: &[&str],
-    action: impl FnOnce(&Checked, &SourceMap) -> Result<(), Box<dyn Error>>,
+    cache: Option<stone::codegen::cache::Cache>,
+    action: impl FnOnce(
+        &Checked,
+        &SourceMap,
+        Option<stone::codegen::cache::Cache>,
+    ) -> Result<(), Box<dyn Error>>,
 ) -> ExitCode {
     let Some(source) = read(file) else {
         return ExitCode::FAILURE;
     };
     deps::prepare(Path::new(file), offline);
-    let (sources, result) = driver::load_with(Path::new(file), &source, &FsSources, required);
+    let (sources, result) = driver::load_cached(
+        Path::new(file),
+        &source,
+        &FsSources,
+        required,
+        cache.as_ref(),
+    );
     let err = match result {
         Ok(checked) => {
             let rendered: String = checked.warnings.iter().map(|d| sources.render(d)).collect();
             eprint!("{rendered}");
-            match action(&checked, &sources) {
+            match action(&checked, &sources, cache) {
                 Ok(()) => return ExitCode::SUCCESS,
                 Err(err) => err,
             }

@@ -10,6 +10,8 @@
 // built-in types from the asdl
 ////////////////////////////////////////////////////////////////
 
+pub mod codec;
+
 use std::{error::Error, fmt::Display};
 
 use crate::span::Span;

@@ -10,6 +10,7 @@
 //! assembling `main:\n\tret` for x86-64 gives an `.text` of `[0xc3]` and the symbol `main` at 0.
 
 pub mod arm64;
+mod cache;
 pub mod x64;
 
 use std::collections::{HashMap, HashSet};
@@ -187,8 +188,21 @@ pub fn assemble(text: &str, arch: Architecture) -> Result<Object, String> {
     assembler.finish(encoder.as_ref())
 }
 
+/// Assembles `text` as [`assemble`] does, taking the machine code of each function an earlier
+/// build assembled from `cache`.
+pub fn assemble_cached(
+    text: &str,
+    arch: Architecture,
+    cache: Option<&crate::codegen::cache::Cache>,
+) -> Result<Object, String> {
+    match cache {
+        Some(cache) => self::cache::assemble(text, arch, cache),
+        None => assemble(text, arch),
+    }
+}
+
 /// Something placed in a section, in order.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 enum Item {
     Bytes(Vec<u8>, Vec<LocalFixup>),
     Branch {

@@ -30,6 +30,7 @@ use crate::ast::{
 use crate::checker::{
     DISPLAY, EQ, FROM, OPERATOR_TRAITS, OPTION, ORD, RESULT, TRY_FROM, collect_assigned,
 };
+use crate::codegen::cache::Cache;
 use crate::diagnostic::{Diagnostic, excerpt, location};
 use crate::explain::Code;
 use crate::lexer::Lexer;
@@ -360,6 +361,9 @@ pub struct Linked {
     pub tests: Vec<Test>,
     /// The level of each lint, from the `[lints]` table of the program's `stone.toml`.
     pub lints: crate::lint::Levels,
+    /// The files each file's `use` statements load, by file, such as `[util]` for an entry file
+    /// that has `use util.pad`. The prelude, which every file uses, is not among them.
+    pub file_uses: Vec<Vec<FileId>>,
 }
 
 /// A test block of a file, such as `test "adds one":`, which linking makes a function of
@@ -458,7 +462,7 @@ pub fn link(entry: &Path, source: &str, sources: &dyn Sources) -> Linked {
 /// For example, with `p` as the root, the entry file `p/geometry/shapes.stn` can use
 /// `geometry.vec`, and is itself the module `geometry.shapes`.
 pub fn link_in(root: &Path, entry: &Path, source: &str, sources: &dyn Sources) -> Linked {
-    link_requiring(root, entry, source, sources, &[], false)
+    link_requiring(root, entry, source, sources, &[], false, None)
 }
 
 /// Links like [`link`], loading the modules written in stone named in `required` as well, used
@@ -467,8 +471,23 @@ pub fn link_in(root: &Path, entry: &Path, source: &str, sources: &dyn Sources) -
 /// For example, `link_with(entry, "print(1)", sources, &["gpu_cuda"])` links `gpu_cuda` with a
 /// program that never names it.
 pub fn link_with(entry: &Path, source: &str, sources: &dyn Sources, required: &[&str]) -> Linked {
+    link_cached(entry, source, sources, required, None)
+}
+
+/// Links like [`link_with`], taking the parse of each file whose text an earlier build parsed
+/// from `cache` ([`parse_key`]), and keeping the parse of each other file there.
+///
+/// For example, linking a program that uses `json` a second time with the same cache parses only
+/// the files whose text changed.
+pub fn link_cached(
+    entry: &Path,
+    source: &str,
+    sources: &dyn Sources,
+    required: &[&str],
+    cache: Option<&Cache>,
+) -> Linked {
     let root = entry.parent().unwrap_or(Path::new(""));
-    link_requiring(root, entry, source, sources, required, false)
+    link_requiring(root, entry, source, sources, required, false, cache)
 }
 
 /// Links like [`link_with`] a program that stone writes itself, such as the one `stone build`
@@ -484,7 +503,7 @@ pub fn link_internal(
     required: &[&str],
 ) -> Linked {
     let root = entry.parent().unwrap_or(Path::new(""));
-    link_requiring(root, entry, source, sources, required, true)
+    link_requiring(root, entry, source, sources, required, true, None)
 }
 
 fn link_requiring(
@@ -494,6 +513,7 @@ fn link_requiring(
     sources: &dyn Sources,
     required: &[&str],
     internal: bool,
+    cache: Option<&Cache>,
 ) -> Linked {
     let relative = entry.strip_prefix(root).unwrap_or(entry).with_extension("");
     let entry_names = relative
@@ -502,12 +522,15 @@ fn link_requiring(
         .collect();
     let mut loader = Loader {
         sources,
+        cache,
         root: root.to_path_buf(),
         entry_names,
         files: vec![],
         modules: vec![],
         by_name: HashMap::new(),
         uses: vec![],
+        file_uses: vec![],
+        found: vec![],
         own: HashSet::new(),
         packages: vec![Package {
             root: root.to_path_buf(),
@@ -621,6 +644,8 @@ struct Node {
 /// State for loading every file a program uses.
 struct Loader<'a> {
     sources: &'a dyn Sources,
+    /// The cache the parse of each file comes from, if it holds one for the file's text.
+    cache: Option<&'a Cache>,
     root: PathBuf,
     /// The module path that would refer to the entry file, such as `["main"]`.
     entry_names: Vec<String>,
@@ -630,6 +655,10 @@ struct Loader<'a> {
     by_name: HashMap<String, FileId>,
     /// Each file's `use` statements, in order.
     uses: Vec<Vec<Use>>,
+    /// The files each file's `use` statements load, by file.
+    file_uses: Vec<Vec<FileId>>,
+    /// The files [`Loader::module`] returned since [`Loader::resolve_uses`] began.
+    found: Vec<FileId>,
     /// The files that are part of stone, written in stone, such as `net`'s, which alone may use
     /// the internal builtin modules.
     own: HashSet<FileId>,
@@ -663,8 +692,7 @@ impl Loader<'_> {
     /// errors.
     fn add(&mut self, path: PathBuf, module: String, source: String, package: usize) -> FileId {
         let id = FileId(self.files.len() as u32);
-        let (tokens, lex_errors) = Lexer::with_file(&source, id).lex_recovering();
-        let (mut parsed, parse_errors) = Parser::new(&tokens).parse_recovering();
+        let (mut parsed, lex_errors, parse_errors) = parse_cached(&source, id, self.cache);
         // a line the lexer cut short fails to parse too, which says nothing more
         let cut: HashSet<usize> = lex_errors.iter().map(|e| e.span.start.line).collect();
         let mut errors: Vec<Diagnostic> = lex_errors.into_iter().map(Diagnostic::from).collect();
@@ -694,6 +722,7 @@ impl Loader<'_> {
         });
         self.modules.push(parsed);
         self.uses.push(vec![]);
+        self.file_uses.push(vec![]);
         self.file_package.push(package);
         id
     }
@@ -711,6 +740,7 @@ impl Loader<'_> {
         });
         self.modules.push(Mod::Module { body: vec![] });
         self.uses.push(vec![]);
+        self.file_uses.push(vec![]);
         self.file_package.push(0);
         id
     }
@@ -1024,6 +1054,13 @@ impl Loader<'_> {
     ///
     /// For example, `["geometry", "shapes"]` loads `<root>/geometry/shapes.stn`.
     fn module(&mut self, package: usize, names: &[String], builtin: bool) -> Option<FileId> {
+        let found = self.load_module(package, names, builtin)?;
+        self.found.push(found);
+        Some(found)
+    }
+
+    /// Does what [`Loader::module`] does, without noting the file it returns.
+    fn load_module(&mut self, package: usize, names: &[String], builtin: bool) -> Option<FileId> {
         // a module written in stone has no file of the program, and no modules inside it
         if builtin && let Some(source) = crate::stdlib::source_module(&names[0]) {
             if names.len() != 1 {
@@ -1066,6 +1103,7 @@ impl Loader<'_> {
 
     /// Resolves the `use` statements at the top level of `file`, loading the modules they name.
     fn resolve_uses(&mut self, file: FileId) {
+        self.found.clear();
         let Mod::Module { body } = &self.modules[file.0 as usize];
         let uses: Vec<Stmt> = body
             .iter()
@@ -1112,6 +1150,11 @@ impl Loader<'_> {
                 target,
             });
         }
+        let mut found = std::mem::take(&mut self.found);
+        found.sort();
+        found.dedup();
+        found.retain(|&id| id != file);
+        self.file_uses[file.0 as usize] = found;
     }
 
     /// Finds what a `use` path in `file` names: a module file if there is one, otherwise a public
@@ -1639,7 +1682,7 @@ impl Loader<'_> {
                 }
             })
             .collect();
-        let mut body = prelude(&mut self.diagnostics);
+        let mut body = prelude(&mut self.diagnostics, self.cache);
         let public = functions
             .iter()
             .zip(&module_names)
@@ -1669,6 +1712,7 @@ impl Loader<'_> {
             lints: self.lints,
             packages,
             tests: self.tests,
+            file_uses: self.file_uses,
         }
     }
 }
@@ -1677,14 +1721,69 @@ impl Loader<'_> {
 /// may have.
 pub const PRELUDE_MODULE: &str = "prelude";
 
+/// Returns the key the cache keeps the parse of a file holding `source` under, which is the same
+/// wherever the file loads among a program's files.
+pub fn parse_key(source: &str) -> crate::codegen::cache::segment::Key {
+    crate::codegen::cache::key("parse", &[source.as_bytes()])
+}
+
+/// Lexes and parses `source`, the text of the file `file`, returning its parse, lex errors, and
+/// syntax errors, or takes the parse from `cache` if an earlier build kept one for the same text.
+/// A parse with no errors is kept there. With [`Cache::verify`], a parse the cache gives is
+/// parsed again and compared, a difference being an error that names the file's first line.
+pub fn parse_cached(
+    source: &str,
+    file: FileId,
+    cache: Option<&Cache>,
+) -> (Mod, Vec<crate::lexer::LexError>, Vec<Diagnostic>) {
+    let Some(cache) = cache else {
+        return parse_source(source, file);
+    };
+    let key = parse_key(source);
+    if let Some(cached) = cache
+        .get(&key)
+        .and_then(|bytes| crate::ast::codec::decode(&bytes, file))
+    {
+        crate::timing::count("parse cache hits", 1);
+        if !cache.verify {
+            return (cached, vec![], vec![]);
+        }
+        let parsed = parse_source(source, file);
+        if parsed.0 != cached {
+            let at = Span::empty(Pos::new(1, 1)).in_file(file);
+            let message = "compiler bug: the parse cache kept another parse of this file";
+            return (parsed.0, parsed.1, vec![Code::Syntax.error(at, message)]);
+        }
+        return parsed;
+    }
+    crate::timing::count("parse cache misses", 1);
+    let parsed = parse_source(source, file);
+    if parsed.1.is_empty() && parsed.2.is_empty() {
+        cache.put(key, crate::ast::codec::encode(&parsed.0, file));
+    }
+    parsed
+}
+
+/// Lexes and parses `source`, the text of the file `file`, recovering from errors.
+fn parse_source(source: &str, file: FileId) -> (Mod, Vec<crate::lexer::LexError>, Vec<Diagnostic>) {
+    let (tokens, lex_errors) = Lexer::with_file(source, file).lex_recovering();
+    let (parsed, parse_errors) = Parser::new(&tokens).parse_recovering();
+    (parsed, lex_errors, parse_errors)
+}
+
 /// Parses the prelude, whose definitions every program is linked with and which keep their own
 /// names, such as `option`, except its functions, which are named as if in a module `prelude`. It always parses, so an error in it is a bug in the compiler, but one
 /// is still reported rather than lost.
-fn prelude(diagnostics: &mut Vec<Diagnostic>) -> Vec<Stmt> {
-    let parsed = Lexer::with_file(PRELUDE, FileId::PRELUDE)
-        .lex()
-        .map_err(Diagnostic::from)
-        .and_then(|tokens| Parser::new(&tokens).parse());
+fn prelude(diagnostics: &mut Vec<Diagnostic>, cache: Option<&Cache>) -> Vec<Stmt> {
+    let parsed = match parse_cached(PRELUDE, FileId::PRELUDE, cache) {
+        (module, lex, parse) if lex.is_empty() && parse.is_empty() => Ok(module),
+        (_, lex, parse) => Err(lex
+            .into_iter()
+            .map(Diagnostic::from)
+            .chain(parse)
+            .next()
+            .expect("an error")),
+    };
     match parsed {
         Ok(Mod::Module { mut body }) => {
             // a function calls no other of the prelude's, so only its name changes, and its

@@ -85,11 +85,14 @@ fn a_damaged_or_vanished_segment_is_no_segment() {
     std::fs::write(dir.join("junk.seg"), b"not a segment").unwrap();
     let mut store = Store::open(&root, "a", DEFAULT_CAP);
     assert_eq!(store.get(&key(1)), Some(b"one".to_vec()));
+    let mut unread = Store::open(&root, "a", DEFAULT_CAP);
     // another build deletes it between reading the index and reading an entry
     for (path, _, _) in segment_files(&dir) {
         std::fs::remove_file(path).unwrap();
     }
-    assert_eq!(store.get(&key(2)), None);
+    // a segment already open still reads, its bytes being what they were
+    assert_eq!(store.get(&key(2)), Some(b"two".to_vec()));
+    assert_eq!(unread.get(&key(2)), None);
 }
 
 #[test]

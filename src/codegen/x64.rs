@@ -1422,14 +1422,16 @@ mod tests {
 
     #[test]
     fn releasing_is_not_a_call_so_a_loop_keeps_caller_saved_registers() {
-        let source = "fn count(xs: list[str]) -> int:\n    n = 0\n    for x in xs:\n        n = n + 1\n    ret n\n\
+        // `last` is returned, so it holds a reference of its own to each element
+        let source = "fn count(xs: list[str]) -> str:\n    last = \"\"\n    for x in xs:\n        last = x\n    \
+                      ret last\n\
                       print(count([\"a\", \"b\"]))\n";
         let count = function_text(&assemble(source).unwrap(), "count");
-        // each element is retained for x, and x's old value released, freeing it if it was last
+        // each element is retained for last, and last's old value released, freeing it if it was
+        // the last reference
         assert!(count.contains("\tinc\tQWORD PTR ["), "{count}");
         assert!(count.contains("\tdec\tQWORD PTR ["), "{count}");
         assert!(count.contains("\tcall\tstone.free_str"), "{count}");
-        assert!(count.contains("\tcall\tstone.free_list"), "{count}");
         // so nothing needs a callee-saved register or a spill slot
         for reg in ["rbx", "r12", "r13", "r14", "r15"] {
             assert!(!count.contains(&format!("\tpush\t{reg}")), "{count}");

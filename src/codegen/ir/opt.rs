@@ -68,6 +68,7 @@
 
 mod cfg;
 mod counters;
+mod counts;
 mod dead;
 mod facts;
 mod fold;
@@ -512,6 +513,7 @@ fn optimize_function(function: &mut Function, options: Options, callees: &facts:
         while hoist_checks(function) {}
         eliminate(function);
         while forward_copies(function) {}
+        counts::borrow_values(function);
         fold_offsets(function);
         while dead::remove_dead(function)
             | dead::remove_dead_loops(function)
@@ -3488,5 +3490,47 @@ mod tests {
         let functions = optimized_program(source, Options::default());
         let show = &functions["show"];
         assert_eq!(count(show, is_checked_read), (0, 0), "{show}");
+    }
+
+    fn is_count(inst: &Inst) -> bool {
+        matches!(inst, Inst::Retain { .. } | Inst::Release { .. })
+    }
+
+    #[test]
+    fn a_loop_over_strings_it_only_reads_counts_nothing() {
+        let source = "fn longest(words: list[str]) -> int:\n    best = 0\n    for w in words:\n        \
+                      if w.len() > best:\n            best = w.len()\n    ret best\n\
+                      fn total(xs: list[list[int]]) -> int:\n    t = 0\n    \
+                      for i in range(xs.len()):\n        row = xs[i]\n        t += row.len() + row[0]\n    \
+                      ret t\n";
+        for name in ["longest", "total"] {
+            let f = optimized(source, name);
+            assert_eq!(count(&f, is_count), (0, 0), "{f}");
+        }
+    }
+
+    #[test]
+    fn an_element_held_while_anything_could_free_it_keeps_its_count() {
+        // a call, a change of the list, and the end of the list it came from
+        let source = "fn show(words: list[str]) -> int:\n    t = 0\n    for w in words:\n        \
+                      print(w)\n        t += w.len()\n    ret t\n\
+                      fn swap(words: list[str]) -> int:\n    w = words[0]\n    words[0] = \"b\"\n    \
+                      ret w.len() + words.len()\n\
+                      fn fresh(n: int) -> int:\n    w = [str(n)][0]\n    ret w.len()\n";
+        for name in ["show", "swap", "fresh"] {
+            let f = optimized(source, name);
+            let (inside, outside) = count(&f, |inst| matches!(inst, Inst::Retain { .. }));
+            assert!(inside + outside > 0, "{f}");
+        }
+    }
+
+    #[test]
+    fn a_parameter_the_function_lets_go_of_keeps_its_counts() {
+        // `xs` is changed, so the caller gives it a reference that the function releases
+        let source = "fn f(xs: list[int]) -> int:\n    xs.append(1)\n    t = 0\n    for x in xs:\n        \
+                      t += x\n    ret t\n";
+        let f = optimized(source, "f");
+        let releases = count(&f, |inst| matches!(inst, Inst::Release { .. }));
+        assert!(releases.0 + releases.1 > 0, "{f}");
     }
 }

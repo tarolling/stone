@@ -127,6 +127,8 @@ Later again, timed against that binary the same way (best of 5, twice): a loop s
 
 Later again, timed against that binary the same way (5 runs each, with a run of no rounds subtracted for starting the program and building its text): searching a 1 MB text of numbers and commas 16 bytes at a time made 400 rounds of `count("4242")` and `find("99999")` about 2.1x faster (770 ms to 370 ms), even though the pattern's first byte appears about once in 11 bytes, and 200 rounds that also test `in` and run `split("777")` and `replace` about 1.7x faster (1.1 s to 0.67 s). `strings` stays the same, since it searches once a round and splits on whitespace, which never searches.
 
+Later again, timed against that binary the same way: holding list elements without counting them, where a variable only reads them and nothing between could free them, made a loop over 1,000 strings comparing their lengths plus a loop over 1,000 two-element rows reading each row's length and first element, 100,000 rounds, about 1.7x faster (440 ms to 260 ms). The benchmarks' hot loops call functions, which this does not look past yet, so they barely change: `STONE_STATS` counting falls from 500 to 482 in `json_records` (358 to 357 inside loops), from 53 to 46 in `parallel_collatz`, and from 232 to 220 in `vector`, most of it in the GPU planner built into it, and their times stay within noise.
+
 ## Where the time goes
 
 The generated assembly for each benchmark is left at `bench/target/programs/<name>-stone.s`, and `STONE_DEBUG=1` with a debug build prints each function's IR and register assignment. Values live in registers, and loop tests compare and jump directly, so the remaining gap to C comes mostly from:

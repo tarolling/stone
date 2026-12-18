@@ -618,6 +618,20 @@ pub enum Inst {
         slot: usize,
         src: Operand,
     },
+    /// Makes a new value laid out as an enum value in the function's own frame, which only the
+    /// optimizer's `escape` pass writes, in place of a `stone.enum_new` whose value never
+    /// outlives the function or the next run of the instruction: `dst` points at it, with the
+    /// tag `tag`, the slot kinds `kinds`, room for `slots` slots, and a count of 1. Its header
+    /// starts `at` bytes into the frame's room for such values. Releases count it as any value,
+    /// and freeing it releases its slots but gives no memory back. For example,
+    /// `v3 = stack_enum 1, 15, 2 @0` stands for `v3 = call stone.enum_new(1, 15, 2)`.
+    StackEnum {
+        dst: VReg,
+        tag: Operand,
+        kinds: i64,
+        slots: usize,
+        at: usize,
+    },
     /// The address of the value of a variant without values whose tag is `tag`, which lives as
     /// long as the program, like a string literal, so it is borrowed.
     VariantStatic { dst: VReg, tag: usize },
@@ -723,6 +737,7 @@ impl Inst {
             | Inst::EnumTag { dst, .. }
             | Inst::FieldGet { dst, .. }
             | Inst::FunctionAddress { dst, .. }
+            | Inst::StackEnum { dst, .. }
             | Inst::FunctionStatic { dst, .. }
             | Inst::VariantStatic { dst, .. } => Some(*dst),
             Inst::Call { dsts, .. } => dsts.first().copied(),
@@ -768,6 +783,7 @@ impl Inst {
             Inst::FloatPair { lhs, rhs, .. } => vec![lhs[0], rhs[0], lhs[1], rhs[1]],
             Inst::IntSum { data, from, to, .. } => vec![*data, *from, *to],
             Inst::EnumTag { value, .. } | Inst::FieldGet { value, .. } => vec![*value],
+            Inst::StackEnum { tag, .. } => vec![*tag],
             Inst::FieldInit { value, src, .. } => vec![*value, *src],
             Inst::VariantStatic { .. }
             | Inst::FunctionAddress { .. }
@@ -1064,6 +1080,23 @@ impl Function {
             at = call.parent;
         }
         calls
+    }
+
+    /// Returns how many bytes of its frame the values it makes there take (see
+    /// [`Inst::StackEnum`]), a multiple of 16.
+    ///
+    /// For example, a function whose only such value is `v3 = stack_enum 1, 15, 2 @0` needs 48
+    /// bytes: its header, count, tag, and kinds, then its two slots.
+    pub fn stack_room(&self) -> usize {
+        self.blocks
+            .iter()
+            .flat_map(|block| &block.insts)
+            .filter_map(|inst| match inst {
+                Inst::StackEnum { slots, at, .. } => Some(at + 32 + 8 * slots),
+                _ => None,
+            })
+            .max()
+            .map_or(0, |end| end.next_multiple_of(16))
     }
 
     /// Returns the return the function takes at once when its first block only tests its
@@ -1401,6 +1434,13 @@ impl fmt::Display for Inst {
             Inst::FieldInit { value, slot, src } => {
                 write!(f, "field_init {value}[{slot}], {src}")
             }
+            Inst::StackEnum {
+                dst,
+                tag,
+                kinds,
+                slots,
+                at,
+            } => write!(f, "{dst} = stack_enum {tag}, {kinds}, {slots} @{at}"),
             Inst::VariantStatic { dst, tag } => write!(f, "{dst} = variant {tag}"),
             Inst::FunctionAddress { dst, label } => write!(f, "{dst} = fn_addr {label}"),
             Inst::FunctionStatic { dst, label } => write!(f, "{dst} = fn_static {label}"),

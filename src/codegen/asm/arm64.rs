@@ -1490,6 +1490,9 @@ mod tests {
     #[test]
     fn moves_and_arithmetic_match_gnu_as() {
         check(&[
+            ("add x16, sp, #0", "910003f0"),
+            ("add x16, sp, #4000", "913e83f0"),
+            ("add x16, sp, x17", "8b3163f0"),
             ("mov x0, x1", "aa0103e0"),
             ("mov w10, w11", "2a0b03ea"),
             ("mov x29, sp", "910003fd"),
@@ -1636,6 +1639,8 @@ mod tests {
     #[test]
     fn loads_and_stores_match_gnu_as() {
         check(&[
+            ("stp xzr, x17, [x16]", "a900461f"),
+            ("ldur x9, [x19, #-16]", "f85f0269"),
             ("ldr x0, [x1]", "f9400020"),
             ("ldr x0, [x1, #8]", "f9400420"),
             ("ldr x0, [x1, #-8]", "f85f8020"),

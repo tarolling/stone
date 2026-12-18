@@ -1171,6 +1171,9 @@ pub fn enum_runtime(r#gen: &mut dyn AssemblyGenerator, sockets: bool, tasks: boo
     r#gen.emit("\tbl\tstone.free_list");
     r#gen.emit("\tb\t.Lfree_enum_slot");
     r#gen.emit(".Lfree_enum_storage:");
+    // a value made in a frame, whose allocator header is 0, has no memory to give back
+    r#gen.emit("\tldur\tx9, [x19, #-16]");
+    r#gen.emit("\tcbz\tx9, .Lfree_enum_next");
     r#gen.emit("\tsub\tx9, x19, #8");
     r#gen.emit("\tbl\tstone.mem_free");
     count_live(r#gen, -1);

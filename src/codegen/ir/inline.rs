@@ -537,6 +537,19 @@ pub(super) fn rename_inst(
             src: o(src),
         },
         Inst::VariantStatic { dst, tag } => Inst::VariantStatic { dst: reg(dst), tag },
+        Inst::StackEnum {
+            dst,
+            tag,
+            kinds,
+            slots,
+            at,
+        } => Inst::StackEnum {
+            dst: reg(dst),
+            tag: o(tag),
+            kinds,
+            slots,
+            at,
+        },
         Inst::Retain { src } => Inst::Retain { src: o(src) },
         Inst::Release { src, kind } => Inst::Release { src: o(src), kind },
         Inst::FunctionAddress { dst, label } => Inst::FunctionAddress {

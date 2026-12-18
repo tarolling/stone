@@ -1,0 +1,98 @@
+// enum values a function makes, reads, and lets go of, which live in its frame, beside values
+// that leave it and stay on the heap; built programs check that every object is freed exactly once
+enum tree:
+    leaf(int)
+    node(tree, tree)
+
+enum note:
+    text(str)
+    both(note, note)
+
+fn depth(t: tree) -> int:
+    match t:
+        case tree.leaf(_n):
+            ret 1
+        case tree.node(l, _r):
+            ret 1 + depth(l)
+
+// the node lives in the frame, made again each turn once the last one is gone
+fn pairs(n: int) -> int:
+    t = 0
+    for i in range(n):
+        x = tree.node(tree.leaf(i), tree.leaf(i * 2))
+        match x:
+            case tree.node(_l, r):
+                match r:
+                    case tree.leaf(v):
+                        t += v
+                    case tree.node(_a, _b):
+                        t -= 1
+            case tree.leaf(v):
+                t += v
+    ret t
+
+// letting go of a value in the frame releases the strings and values it holds
+fn notes(n: int) -> int:
+    t = 0
+    for i in range(n):
+        x = note.both(note.text(str(i)), note.text("n" + str(i)))
+        match x:
+            case note.both(_a, b):
+                match b:
+                    case note.text(s):
+                        t += s.len()
+                    case note.both(_c, _d):
+                        t -= 1
+            case note.text(s):
+                t += s.len()
+    ret t
+
+// each call of a recursive function has its own frame
+fn nested(n: int) -> int:
+    if n == 0:
+        ret 0
+    x = tree.node(tree.leaf(n), tree.leaf(n + 1))
+    inner = nested(n - 1)
+    match x:
+        case tree.node(l, _r):
+            match l:
+                case tree.leaf(v):
+                    ret inner + v
+                case tree.node(_a, _b):
+                    ret inner
+        case tree.leaf(v):
+            ret inner
+
+// a value returned, passed to a call, or stored stays on the heap
+fn make(i: int) -> tree:
+    ret tree.node(tree.leaf(i), tree.leaf(i))
+
+fn kept(n: int) -> int:
+    xs = [tree.leaf(0)]
+    t = 0
+    for i in range(n):
+        x = tree.node(tree.leaf(i), tree.leaf(i))
+        t += depth(x)
+        xs.append(tree.node(tree.leaf(i), tree.leaf(i)))
+    ret t + xs.len()
+
+// each turn's value is still read while the next is made, so it stays on the heap
+fn chain(n: int) -> int:
+    prev = tree.leaf(100)
+    t = 0
+    for i in range(n):
+        x = tree.node(tree.leaf(i), tree.leaf(i))
+        match prev:
+            case tree.leaf(v):
+                t += v
+            case tree.node(_l, _r):
+                t += 1
+        prev = x
+    ret t
+
+print(pairs(10))
+print(notes(12))
+print(nested(20))
+print(depth(make(3)))
+print(kept(5))
+print(chain(6))

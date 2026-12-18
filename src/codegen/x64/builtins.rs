@@ -729,6 +729,9 @@ pub fn enum_runtime(
     r#gen.emit("\tcall\tstone.free_list");
     r#gen.emit("\tjmp\t.Lfree_enum_slot");
     r#gen.emit(".Lfree_enum_storage:");
+    // a value made in a frame, whose allocator header is 0, has no memory to give back
+    r#gen.emit("\tcmp\tQWORD PTR [rbx - 16], 0");
+    r#gen.emit("\tje\t.Lfree_enum_next");
     r#gen.emit("\tlea\trax, [rbx - 8]");
     r#gen.emit("\tcall\tstone.mem_free");
     r#gen.emit("\tdec\tQWORD PTR [rip + stone.live]");

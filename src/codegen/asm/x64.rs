@@ -1832,6 +1832,12 @@ mod tests {
     #[test]
     fn moves_match_gnu_as() {
         check(&[
+            (
+                "mov QWORD PTR [rbp - 200], 1",
+                "48 c7 85 38 ff ff ff 01 00 00 00",
+            ),
+            ("lea rsi, [rbp - 300]", "48 8d b5 d4 fe ff ff"),
+            ("cmp QWORD PTR [rbx - 16], 0", "48 83 7b f0 00"),
             ("mov rax, rbx", "48 89 d8"),
             ("mov r12, rdi", "49 89 fc"),
             ("mov eax, ecx", "89 c8"),

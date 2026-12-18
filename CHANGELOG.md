@@ -97,6 +97,9 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
 - A loop that calls nothing keeps values that live across calls elsewhere in registers in built
   programs, floats in vector registers, rather than reading them from memory or moving them into
   vector registers on every turn.
+- A value of an enum that holds itself, such as a tree node, lives in the frame of the function
+  that makes it in built programs when the function only reads it and lets go of it, never
+  storing it, passing it to a call, or returning it, so it costs no allocation.
 
 ### Removed
 

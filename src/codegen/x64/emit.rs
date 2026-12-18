@@ -215,6 +215,9 @@ struct Frame {
     /// How many parameters arrive on the stack, above which the caller reserves room for the
     /// results past [`RESULT_REGS`].
     stack_params: usize,
+    /// How far below `rbp` the room for values made in the frame starts (see
+    /// [`Inst::StackEnum`]), under the saved registers and the spill slots.
+    room: i64,
     /// The vregs that never hold an index counted from the end (see [`never_negative`]).
     natural: HashSet<VReg>,
 }
@@ -279,12 +282,15 @@ impl X64Generator {
         crate::debug!("{function}");
         crate::debug!("allocation: {:?}", allocation.locations);
 
+        let saved = allocation.used_callee_saved.len();
+        let locals = 8 * allocation.spill_slots as i64 + function.stack_room() as i64;
         let blocks = (0..function.blocks.len())
             .map(|_| self.ctx.new_label("block"))
             .collect();
         let frame = Frame {
             locations: allocation.locations,
-            saved: allocation.used_callee_saved.len(),
+            saved,
+            room: 8 * saved as i64 + locals,
             blocks,
             epilogue: self.ctx.new_label("return"),
             is_main: function.name.is_none(),
@@ -319,8 +325,8 @@ impl X64Generator {
         for reg in &allocation.used_callee_saved {
             self.emit(&format!("\tpush\t{reg}"));
         }
-        if allocation.spill_slots > 0 {
-            self.lower_stack(8 * allocation.spill_slots as i64);
+        if locals > 0 {
+            self.lower_stack(locals);
         }
 
         if !frame.is_main && !function.helper {
@@ -1659,6 +1665,27 @@ impl X64Generator {
                 let base = self.base(value, "rax");
                 let offset = FIELDS_OFFSET + 8 * *slot as i64;
                 self.store_qword(&format!("[{base} + {offset}]"), src);
+            }
+
+            Inst::StackEnum {
+                dst,
+                tag,
+                kinds,
+                at,
+                ..
+            } => {
+                // the allocator header 0 says it is in a frame, then the count, tag, and kinds
+                let header = frame.room - *at as i64;
+                self.emit(&format!("\tmov\tQWORD PTR [rbp - {header}], 0"));
+                self.emit(&format!("\tmov\tQWORD PTR [rbp - {}], 1", header - 8));
+                let tag = frame.value(*tag)?;
+                self.store_qword(&format!("[rbp - {}]", header - 16), tag);
+                let kinds = Value::Imm(*kinds);
+                self.store_qword(&format!("[rbp - {}]", header - 24), kinds);
+                let dst = frame.reg(*dst)?;
+                let target = self.target(dst, None);
+                self.emit(&format!("\tlea\t{target}, [rbp - {}]", header - 16));
+                self.store(dst, target);
             }
 
             Inst::VariantStatic { dst, tag } => {

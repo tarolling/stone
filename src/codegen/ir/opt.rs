@@ -70,6 +70,7 @@ mod cfg;
 mod counters;
 mod counts;
 mod dead;
+mod escape;
 mod facts;
 mod fold;
 mod licm;
@@ -535,6 +536,7 @@ fn optimize_function(function: &mut Function, options: Options, callees: &facts:
         sum::vector_sums(function);
         expand_rows(function);
         pair::pair_turns(function);
+        escape::stack_values(function);
     }
 }
 
@@ -1014,6 +1016,7 @@ fn transfer(facts: &mut HashSet<Fact>, inst: &Inst) {
             | Inst::ListInit { .. }
             | Inst::Packed { .. }
             | Inst::FieldInit { .. }
+            | Inst::StackEnum { .. }
             | Inst::ListUnique { .. }
             | Inst::Release { .. }
     );
@@ -2067,6 +2070,7 @@ fn is_pure(inst: &Inst) -> bool {
                 | Inst::DataSet { .. }
                 | Inst::ListInit { .. }
                 | Inst::FieldInit { .. }
+                | Inst::StackEnum { .. }
                 | Inst::Retain { .. }
                 | Inst::Release { .. }
                 | Inst::ListUnique { .. }
@@ -3534,5 +3538,67 @@ mod tests {
         let f = optimized(source, "f");
         let releases = count(&f, |inst| matches!(inst, Inst::Release { .. }));
         assert!(releases.0 + releases.1 > 0, "{f}");
+    }
+
+    const TREE: &str = "enum tree:\n    leaf(int)\n    node(tree, tree)\n\
+                        fn depth(t: tree) -> int:\n    match t:\n        case tree.leaf(n):\n            \
+                        ret 1\n        case tree.node(l, r):\n            ret 1 + depth(l)\n";
+
+    fn is_stack_enum(inst: &Inst) -> bool {
+        matches!(inst, Inst::StackEnum { .. })
+    }
+
+    fn is_enum_new(inst: &Inst) -> bool {
+        matches!(
+            inst,
+            Inst::Call {
+                callee: Callee::Runtime("stone.enum_new"),
+                ..
+            }
+        )
+    }
+
+    #[test]
+    fn a_value_made_and_matched_in_a_loop_lives_on_the_stack() {
+        let source = format!(
+            "{TREE}fn pairs(n: int) -> int:\n    t = 0\n    for i in range(n):\n        \
+             x = tree.node(tree.leaf(i), tree.leaf(i + 1))\n        match x:\n            \
+             case tree.node(l, r):\n                t += 1\n            case tree.leaf(v):\n                \
+             t += v\n    ret t\n"
+        );
+        let f = optimized(&source, "pairs");
+        // the leaves are stored in the node, so only the node moves
+        assert_eq!(count(&f, is_stack_enum), (1, 0), "{f}");
+        assert_eq!(count(&f, is_enum_new), (2, 0), "{f}");
+    }
+
+    #[test]
+    fn a_value_that_leaves_the_function_stays_on_the_heap() {
+        let source = format!(
+            "{TREE}fn make(i: int) -> tree:\n    ret tree.leaf(i)\n\
+             fn store(n: int) -> int:\n    xs = [tree.leaf(0)]\n    for i in range(n):\n        \
+             xs.append(tree.leaf(i))\n    ret xs.len()\n\
+             fn give(n: int) -> int:\n    t = 0\n    for i in range(n):\n        \
+             t += depth(tree.leaf(i))\n    ret t\n"
+        );
+        for name in ["make", "store", "give"] {
+            let f = optimized(&source, name);
+            assert_eq!(count(&f, is_stack_enum), (0, 0), "{f}");
+        }
+    }
+
+    #[test]
+    fn a_value_still_needed_when_it_is_made_again_stays_on_the_heap() {
+        // each turn's value is read in the next turn, while the next is made
+        let source = format!(
+            "{TREE}fn chain(n: int) -> int:\n    prev = tree.leaf(0)\n    t = 0\n    \
+             for i in range(n):\n        x = tree.leaf(i)\n        match prev:\n            \
+             case tree.leaf(v):\n                t += v\n            case tree.node(l, r):\n                \
+             t += 1\n        prev = x\n    ret t\n"
+        );
+        let f = optimized(&source, "chain");
+        assert_eq!(count(&f, is_enum_new).0, 1, "{f}");
+        // the first, made before the loop, is gone before the loop makes another
+        assert_eq!(count(&f, is_stack_enum), (0, 1), "{f}");
     }
 }

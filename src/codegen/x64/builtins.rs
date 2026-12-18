@@ -1,7 +1,7 @@
 use crate::codegen::context::{CPU_ONLINE, PATH_BUFFER, UTSNAME_FIELD, UTSNAME_SIZE};
 use crate::codegen::context::{
     HEAP_REGION, LARGEST_CLASS, LEAK_PREFIX, LEAK_SUFFIX, OUT_OF_MEMORY, OUT_OF_MEMORY_LENGTH,
-    SMALL_MAP, SMALLEST_CLASS, STDIN_BUFFER, TEXT_BLOCK,
+    REGION_CHUNK, REGION_CHUNK_MOST, SMALL_MAP, SMALLEST_CLASS, STDIN_BUFFER, TEXT_BLOCK,
 };
 pub use crate::codegen::context::{IMMORTAL, immortal_string};
 use crate::codegen::thread_block::{BLOCK_SIZE, GUARD, STACK_SIZE};
@@ -616,6 +616,127 @@ pub fn memory_runtime(r#gen: &mut dyn AssemblyGenerator, enums: bool) {
     r#gen.emit(".Lleak_check_done:");
     r#gen.emit("\tmov\trax, QWORD PTR [rbp - 8]");
     r#gen.emit("\tleave");
+    r#gen.emit("\tret");
+}
+
+/// Emits the routines behind regions (see the optimizer's `regions` pass), which hand out the
+/// values a statement makes from chunks of memory by moving a pointer along, and take them all
+/// back when it ends. `stone.region_next` is where the next value goes, `stone.region_limit` the
+/// end of the chunk it is in, and `stone.region_chunk` that chunk, which holds the chunk before
+/// it, its own end, and the chunk after it, then values from `[chunk + 24]`.
+///
+/// - `stone.region_begin` returns the mark of a new region, where its first value goes, after
+///   taking the thread's first chunk of [`REGION_CHUNK`] bytes if it has none
+/// - `stone.region_enum` returns a new enum value with tag `rdi`, kinds `rsi`, and `rdx` slots
+///   from the running region, for the caller to fill in, as `stone.enum_new` does; its count is
+///   [`IMMORTAL`], so no release frees it, and its allocator header is 0, as a value's in a frame
+/// - `stone.region_end` goes back to the chunk of the mark `rdi`, which then is where the next
+///   value goes
+///
+/// A chunk is twice the size of the one before it, up to [`REGION_CHUNK_MOST`] bytes. Chunks
+/// stay linked for the thread's next regions, as the allocator keeps the blocks it frees, so a
+/// statement that runs over and over takes memory once, and its pages are there the next time.
+/// They come from the allocator without counting in `stone.live`.
+pub fn region_runtime(r#gen: &mut dyn AssemblyGenerator) {
+    r#gen.emit("\t.bss");
+    r#gen.emit("\t.p2align\t3");
+    for label in [
+        "stone.region_next",
+        "stone.region_limit",
+        "stone.region_chunk",
+    ] {
+        r#gen.emit(&format!("{label}:"));
+        r#gen.emit("\t.zero\t8");
+    }
+    r#gen.emit("\t.text");
+
+    r#gen.emit("stone.region_begin:");
+    r#gen.emit("\tmov\trax, QWORD PTR [rip + stone.region_next]");
+    r#gen.emit("\ttest\trax, rax");
+    r#gen.emit("\tjnz\t.Lregion_begun");
+    r#gen.emit(&format!("\tmov\tedi, {REGION_CHUNK}"));
+    r#gen.emit("\tcall\t.Lregion_take");
+    r#gen.emit(".Lregion_begun:");
+    r#gen.emit("\tret");
+
+    // the value's allocator header, its count, its tag, its kinds, and its slots
+    r#gen.emit("stone.region_enum:");
+    r#gen.emit("\tmov\trcx, rdx");
+    r#gen.emit("\tshl\trcx, 3");
+    r#gen.emit("\tadd\trcx, 32");
+    r#gen.emit("\tmov\trax, QWORD PTR [rip + stone.region_next]");
+    r#gen.emit("\tadd\trcx, rax");
+    r#gen.emit("\tcmp\trcx, QWORD PTR [rip + stone.region_limit]");
+    r#gen.emit("\tja\t.Lregion_grow");
+    r#gen.emit("\tmov\tQWORD PTR [rip + stone.region_next], rcx");
+    r#gen.emit("\tmov\tQWORD PTR [rax], 0");
+    r#gen.emit(&format!("\tmovabs\trcx, {IMMORTAL}"));
+    r#gen.emit("\tmov\tQWORD PTR [rax + 8], rcx");
+    r#gen.emit("\tmov\tQWORD PTR [rax + 16], rdi");
+    r#gen.emit("\tmov\tQWORD PTR [rax + 24], rsi");
+    r#gen.emit("\tadd\trax, 16");
+    r#gen.emit("\tret");
+    // the chunk is full, so the region goes on in the next, one an earlier region took if there
+    // is one, else a new one twice the size
+    r#gen.emit(".Lregion_grow:");
+    r#gen.emit("\tmov\trax, QWORD PTR [rip + stone.region_chunk]");
+    r#gen.emit("\tmov\trcx, QWORD PTR [rax + 16]");
+    r#gen.emit("\ttest\trcx, rcx");
+    r#gen.emit("\tjz\t.Lregion_grow_new");
+    r#gen.emit("\tmov\tQWORD PTR [rip + stone.region_chunk], rcx");
+    r#gen.emit("\tmov\trax, QWORD PTR [rcx + 8]");
+    r#gen.emit("\tmov\tQWORD PTR [rip + stone.region_limit], rax");
+    r#gen.emit("\tlea\trax, [rcx + 24]");
+    r#gen.emit("\tmov\tQWORD PTR [rip + stone.region_next], rax");
+    r#gen.emit("\tjmp\tstone.region_enum");
+    r#gen.emit(".Lregion_grow_new:");
+    r#gen.emit("\tpush\trdi");
+    r#gen.emit("\tmov\trdi, QWORD PTR [rip + stone.region_limit]");
+    r#gen.emit("\tsub\trdi, rax");
+    r#gen.emit("\tadd\trdi, rdi");
+    r#gen.emit(&format!("\tcmp\trdi, {REGION_CHUNK_MOST}"));
+    r#gen.emit("\tjbe\t.Lregion_grow_size");
+    r#gen.emit(&format!("\tmov\tedi, {REGION_CHUNK_MOST}"));
+    r#gen.emit(".Lregion_grow_size:");
+    r#gen.emit("\tcall\t.Lregion_take");
+    r#gen.emit("\tpop\trdi");
+    r#gen.emit("\tjmp\tstone.region_enum");
+
+    // the mark is in the chunk the region is in, or the chunk before it is tried
+    r#gen.emit("stone.region_end:");
+    r#gen.emit("\tmov\trax, QWORD PTR [rip + stone.region_chunk]");
+    r#gen.emit("\tlea\trcx, [rax + 24]");
+    r#gen.emit("\tcmp\trdi, rcx");
+    r#gen.emit("\tjb\t.Lregion_end_back");
+    r#gen.emit("\tcmp\trdi, QWORD PTR [rip + stone.region_limit]");
+    r#gen.emit("\tjbe\t.Lregion_end_found");
+    r#gen.emit(".Lregion_end_back:");
+    r#gen.emit("\tmov\trax, QWORD PTR [rax]");
+    r#gen.emit("\tmov\tQWORD PTR [rip + stone.region_chunk], rax");
+    r#gen.emit("\tmov\trcx, QWORD PTR [rax + 8]");
+    r#gen.emit("\tmov\tQWORD PTR [rip + stone.region_limit], rcx");
+    r#gen.emit("\tjmp\tstone.region_end");
+    r#gen.emit(".Lregion_end_found:");
+    r#gen.emit("\tmov\tQWORD PTR [rip + stone.region_next], rdi");
+    r#gen.emit("\tret");
+
+    // takes a new chunk of rdi bytes after the one the region is in, the last there is,
+    // clobbering rax, rcx, and rdx
+    r#gen.emit(".Lregion_take:");
+    r#gen.emit("\tcall\tstone.mem_alloc");
+    r#gen.emit("\tmov\trcx, QWORD PTR [rip + stone.region_chunk]");
+    r#gen.emit("\tmov\tQWORD PTR [rax], rcx");
+    r#gen.emit("\ttest\trcx, rcx");
+    r#gen.emit("\tjz\t.Lregion_take_first");
+    r#gen.emit("\tmov\tQWORD PTR [rcx + 16], rax");
+    r#gen.emit(".Lregion_take_first:");
+    r#gen.emit("\tmov\tQWORD PTR [rax + 16], 0");
+    r#gen.emit("\tlea\trcx, [rax + rdi]");
+    r#gen.emit("\tmov\tQWORD PTR [rax + 8], rcx");
+    r#gen.emit("\tmov\tQWORD PTR [rip + stone.region_chunk], rax");
+    r#gen.emit("\tmov\tQWORD PTR [rip + stone.region_limit], rcx");
+    r#gen.emit("\tadd\trax, 24");
+    r#gen.emit("\tmov\tQWORD PTR [rip + stone.region_next], rax");
     r#gen.emit("\tret");
 }
 

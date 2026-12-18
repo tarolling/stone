@@ -100,6 +100,9 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
 - A value of an enum that holds itself, such as a tree node, lives in the frame of the function
   that makes it in built programs when the function only reads it and lets go of it, never
   storing it, passing it to a call, or returning it, so it costs no allocation.
+- A tree that a call builds from numbers alone for one statement, which the rest of the statement
+  only reads, is made in a region in built programs and given back at once when the statement
+  ends, rather than freed node by node, so `binary_trees` runs about 1.5 times as fast.
 
 ### Removed
 

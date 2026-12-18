@@ -405,6 +405,15 @@ pub const SMALL_MAP: i64 = 3;
 /// The size of each region the allocator maps to cut small blocks from.
 pub const HEAP_REGION: i64 = 1 << 20;
 
+/// The bytes of the first chunk a thread's regions take values from (see the optimizer's
+/// `regions` pass), which fit the allocator's largest class with its header and stay for the
+/// thread's next region. Each chunk after it is twice the size of the one before, up to
+/// [`REGION_CHUNK_MOST`].
+pub const REGION_CHUNK: i64 = (1 << LARGEST_CLASS) - 8;
+
+/// The most bytes a chunk of a region takes.
+pub const REGION_CHUNK_MOST: i64 = 4 << 20;
+
 /// `sort` puts lists of up to this many elements in order by insertion, which beats
 /// partitioning them further.
 pub const SORT_INSERTION_MAX: i64 = 24;

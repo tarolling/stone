@@ -1021,6 +1021,15 @@ pub fn proven_label(label: &str) -> String {
     format!("{label}..0proven")
 }
 
+/// Returns the label of the copy of the function labeled `label` that makes its values in the
+/// running region, which the optimizer's `regions` pass writes for a call whose result lives no
+/// longer than the statements around it.
+///
+/// For example, `make`'s copy is `make..0region`.
+pub fn region_label(label: &str) -> String {
+    format!("{label}..0region")
+}
+
 /// Returns the copy of `function` that [`proven_label`] names, if it has any preconditions:
 /// each check's block goes straight on, after an [`Inst::Never`] of [`PROVEN_BY_CALLERS`] that
 /// tells the optimizer the precondition holds there and, in a build that verifies facts, still

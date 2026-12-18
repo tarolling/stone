@@ -1,0 +1,19 @@
+// a value a region's builder fails to make stops the program as it would on the heap
+enum Tree:
+    Leaf(int)
+    Node(Tree, Tree)
+
+fn make(depth: int, at: int) -> Tree:
+    if depth == 0:
+        ret Tree.Leaf(100 / (at - 14))
+    ret Tree.Node(make(depth - 1, at + 2), make(depth - 1, at + 1))
+
+fn size(t: Tree) -> int:
+    match t:
+        case Tree.Leaf(_n):
+            ret 1
+        case Tree.Node(a, b):
+            ret size(a) + size(b)
+
+for i in range(3):
+    print(size(make(5, 3 + i)))

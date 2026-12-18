@@ -13,7 +13,8 @@ use super::{address, pop_frame, push_frame};
 use crate::codegen::context::{CPU_ONLINE, PATH_BUFFER, UTSNAME_FIELD, UTSNAME_SIZE};
 use crate::codegen::context::{
     HEAP_REGION, IMMORTAL, LARGEST_CLASS, LEAK_PREFIX, LEAK_SUFFIX, OUT_OF_MEMORY,
-    OUT_OF_MEMORY_LENGTH, SMALL_MAP, SMALLEST_CLASS, STDIN_BUFFER, TEXT_BLOCK, immortal_string,
+    OUT_OF_MEMORY_LENGTH, REGION_CHUNK, REGION_CHUNK_MOST, SMALL_MAP, SMALLEST_CLASS, STDIN_BUFFER,
+    TEXT_BLOCK, immortal_string,
 };
 use crate::codegen::thread_block::{BLOCK_SIZE, GUARD, STACK_SIZE};
 use crate::codegen::{AssemblyGenerator, Os};
@@ -1068,6 +1069,128 @@ pub fn memory_runtime(r#gen: &mut dyn AssemblyGenerator, enums: bool) {
     system_call(r#gen, Sys::Exit);
     r#gen.emit(".Lleak_check_done:");
     pop_frame(r#gen, &["x0"]);
+}
+
+/// Emits the routines behind regions, ported from the x86-64 runtime's `region_runtime` under the
+/// same labels and layout: `stone.region_begin` returns a new region's mark in `x0`,
+/// `stone.region_enum` returns a new enum value with tag `x0`, kinds `x1`, and `x2` slots from the
+/// running region, and `stone.region_end` goes back to the chunk of the mark `x0`.
+pub fn region_runtime(r#gen: &mut dyn AssemblyGenerator) {
+    r#gen.emit("\t.bss");
+    r#gen.emit("\t.p2align\t3");
+    for label in [
+        "stone.region_next",
+        "stone.region_limit",
+        "stone.region_chunk",
+    ] {
+        r#gen.emit(&format!("{label}:"));
+        r#gen.emit("\t.zero\t8");
+    }
+    r#gen.emit("\t.text");
+
+    r#gen.emit("stone.region_begin:");
+    r#gen.emit("\tadrp\tx9, stone.region_next");
+    r#gen.emit("\tldr\tx0, [x9, :lo12:stone.region_next]");
+    r#gen.emit("\tcbnz\tx0, .Lregion_begun");
+    r#gen.emit(&format!("\tmov\tx12, #{REGION_CHUNK}"));
+    r#gen.emit("\tstr\tx30, [sp, #-16]!");
+    r#gen.emit("\tbl\t.Lregion_take");
+    r#gen.emit("\tldr\tx30, [sp], #16");
+    r#gen.emit(".Lregion_begun:");
+    r#gen.emit("\tret");
+
+    // the value's allocator header, its count, its tag, its kinds, and its slots
+    r#gen.emit("stone.region_enum:");
+    r#gen.emit("\tadrp\tx9, stone.region_next");
+    r#gen.emit("\tldr\tx10, [x9, :lo12:stone.region_next]");
+    r#gen.emit("\tlsl\tx11, x2, #3");
+    r#gen.emit("\tadd\tx11, x11, #32");
+    r#gen.emit("\tadd\tx11, x11, x10");
+    r#gen.emit("\tadrp\tx16, stone.region_limit");
+    r#gen.emit("\tldr\tx16, [x16, :lo12:stone.region_limit]");
+    r#gen.emit("\tcmp\tx11, x16");
+    r#gen.emit("\tb.hi\t.Lregion_grow");
+    r#gen.emit("\tstr\tx11, [x9, :lo12:stone.region_next]");
+    r#gen.emit("\tmov\tx16, #1");
+    r#gen.emit(&format!("\tlsl\tx16, x16, #{}", IMMORTAL.trailing_zeros()));
+    r#gen.emit("\tstp\txzr, x16, [x10]");
+    r#gen.emit("\tstp\tx0, x1, [x10, #16]");
+    r#gen.emit("\tadd\tx0, x10, #16");
+    r#gen.emit("\tret");
+    // the chunk is full, so the region goes on in the next, one an earlier region took if there
+    // is one, else a new one twice the size
+    r#gen.emit(".Lregion_grow:");
+    r#gen.emit("\tadrp\tx9, stone.region_chunk");
+    r#gen.emit("\tldr\tx10, [x9, :lo12:stone.region_chunk]");
+    r#gen.emit("\tldr\tx11, [x10, #16]");
+    r#gen.emit("\tcbz\tx11, .Lregion_grow_new");
+    r#gen.emit("\tstr\tx11, [x9, :lo12:stone.region_chunk]");
+    r#gen.emit("\tldr\tx16, [x11, #8]");
+    r#gen.emit("\tadrp\tx9, stone.region_limit");
+    r#gen.emit("\tstr\tx16, [x9, :lo12:stone.region_limit]");
+    r#gen.emit("\tadd\tx16, x11, #24");
+    r#gen.emit("\tadrp\tx9, stone.region_next");
+    r#gen.emit("\tstr\tx16, [x9, :lo12:stone.region_next]");
+    r#gen.emit("\tb\tstone.region_enum");
+    r#gen.emit(".Lregion_grow_new:");
+    r#gen.emit("\tldr\tx12, [x10, #8]");
+    r#gen.emit("\tsub\tx12, x12, x10");
+    r#gen.emit("\tlsl\tx12, x12, #1");
+    r#gen.emit(&format!("\tmov\tx9, #{REGION_CHUNK_MOST}"));
+    r#gen.emit("\tcmp\tx12, x9");
+    r#gen.emit("\tcsel\tx12, x12, x9, ls");
+    r#gen.emit("\tstp\tx0, x1, [sp, #-32]!");
+    r#gen.emit("\tstp\tx2, x30, [sp, #16]");
+    r#gen.emit("\tbl\t.Lregion_take");
+    r#gen.emit("\tldp\tx2, x30, [sp, #16]");
+    r#gen.emit("\tldp\tx0, x1, [sp], #32");
+    r#gen.emit("\tb\tstone.region_enum");
+
+    // the mark is in the chunk x10, or the chunk before it is tried
+    r#gen.emit("stone.region_end:");
+    r#gen.emit("\tadrp\tx9, stone.region_chunk");
+    r#gen.emit("\tldr\tx10, [x9, :lo12:stone.region_chunk]");
+    r#gen.emit(".Lregion_end_try:");
+    r#gen.emit("\tadd\tx11, x10, #24");
+    r#gen.emit("\tcmp\tx0, x11");
+    r#gen.emit("\tb.lo\t.Lregion_end_back");
+    r#gen.emit("\tldr\tx11, [x10, #8]");
+    r#gen.emit("\tcmp\tx0, x11");
+    r#gen.emit("\tb.ls\t.Lregion_end_found");
+    r#gen.emit(".Lregion_end_back:");
+    r#gen.emit("\tldr\tx10, [x10]");
+    r#gen.emit("\tb\t.Lregion_end_try");
+    r#gen.emit(".Lregion_end_found:");
+    r#gen.emit("\tstr\tx10, [x9, :lo12:stone.region_chunk]");
+    r#gen.emit("\tadrp\tx9, stone.region_limit");
+    r#gen.emit("\tstr\tx11, [x9, :lo12:stone.region_limit]");
+    r#gen.emit("\tadrp\tx9, stone.region_next");
+    r#gen.emit("\tstr\tx0, [x9, :lo12:stone.region_next]");
+    r#gen.emit("\tret");
+
+    // takes a new chunk of x12 bytes after the one the region is in, the last there is, and
+    // returns where its first value goes, clobbering what stone.mem_alloc does
+    r#gen.emit(".Lregion_take:");
+    r#gen.emit("\tstr\tx30, [sp, #-16]!");
+    r#gen.emit("\tmov\tx0, x12");
+    r#gen.emit("\tbl\tstone.mem_alloc");
+    r#gen.emit("\tldr\tx30, [sp], #16");
+    r#gen.emit("\tadrp\tx9, stone.region_chunk");
+    r#gen.emit("\tldr\tx10, [x9, :lo12:stone.region_chunk]");
+    r#gen.emit("\tstr\tx10, [x0]");
+    r#gen.emit("\tcbz\tx10, .Lregion_take_first");
+    r#gen.emit("\tstr\tx0, [x10, #16]");
+    r#gen.emit(".Lregion_take_first:");
+    r#gen.emit("\tstr\txzr, [x0, #16]");
+    r#gen.emit("\tstr\tx0, [x9, :lo12:stone.region_chunk]");
+    r#gen.emit("\tadd\tx10, x0, x12");
+    r#gen.emit("\tstr\tx10, [x0, #8]");
+    r#gen.emit("\tadrp\tx9, stone.region_limit");
+    r#gen.emit("\tstr\tx10, [x9, :lo12:stone.region_limit]");
+    r#gen.emit("\tadd\tx0, x0, #24");
+    r#gen.emit("\tadrp\tx9, stone.region_next");
+    r#gen.emit("\tstr\tx0, [x9, :lo12:stone.region_next]");
+    r#gen.emit("\tret");
 }
 
 /// Emits the routines for enum values, ported from the x86-64 runtime's `enum_runtime` under the

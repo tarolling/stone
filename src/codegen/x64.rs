@@ -155,6 +155,9 @@ impl AssemblyGenerator for X64Generator {
                 let tasks = self.ctx.uses(&["stone.task_spawn"]);
                 let unique = self.ctx.uses(&["stone.enum_unique"]);
                 builtins::enum_runtime(self, sockets, windows, tasks, unique);
+                if self.ctx.uses(&["stone.region_begin"]) {
+                    builtins::region_runtime(self);
+                }
                 if tasks {
                     let features = thread::Features {
                         walks: self.ctx.walks_calls(),

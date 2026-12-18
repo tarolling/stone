@@ -1,0 +1,13 @@
+// an index past the end of a list kept in bytes fails as it would for any list
+fn flags(n: int, at: int) -> int:
+    xs = []
+    for i in range(n):
+        xs.append(i % 2)
+    total = 0
+    for i in range(n):
+        total += xs[i]
+    ret total + xs[at]
+
+print(flags(10, 3))
+print(flags(10, -10))
+print(flags(10, 10))

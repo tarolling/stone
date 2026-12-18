@@ -2239,9 +2239,12 @@ pub fn map_runtime(r#gen: &mut dyn AssemblyGenerator, strings: bool, tasks: bool
 /// - `stone.list_reserve` gives list `rdi` room for more appends (see [`list_reserve`]).
 /// - `stone.slots_eq` and `stone.floats_eq` compare the slots of lists `rdi` and `rsi`, of one
 ///   length, for `==` (see [`slots_eq`]).
+/// - `stone.byte_list_new`, `stone.byte_list_append`, and `stone.byte_list_reserve` make, grow,
+///   and give room to a list of bytes (see [`byte_lists`]).
 ///
 /// [`LIST_ROUTINES`]: crate::codegen::context::LIST_ROUTINES
 pub fn list_methods(r#gen: &mut dyn AssemblyGenerator, labels: &[&str], threaded: bool) {
+    byte_lists(r#gen, labels);
     sort_runtime(r#gen, labels);
     if labels.contains(&"stone.list_slice") {
         list_slice(r#gen);
@@ -2414,6 +2417,87 @@ fn list_reserve(r#gen: &mut dyn AssemblyGenerator) {
     r#gen.emit("\tpop\trbp");
     r#gen.emit(".Llist_reserve_done:");
     r#gen.emit("\tret");
+}
+
+/// Emits the routines of a list of bytes that `labels` names. The optimizer's `bytes` pass makes
+/// one of a list that never leaves its function and only ever holds values from 0 to 255, such
+/// as a sieve's `is_prime`. It has the header of a list whose elements are not counted, but its
+/// `len` and `cap` count bytes, and its `data` holds one byte for each element.
+///
+/// - `stone.byte_list_new` returns a list of `rdi` bytes, whose values the caller fills in, from
+///   `stone.list_new` (whose `rsi` is the kinds, 0), with its room counted in bytes.
+/// - `stone.byte_list_append` appends the low byte of `rsi` to list `rdi`, doubling its room when
+///   full. Appending is generated inline, and calls this only to grow.
+/// - `stone.byte_list_reserve` takes the list in `rdi`, a number of turns in `rsi`, and the bytes
+///   each turn appends in `rdx`, and returns the list in `rax` with room for that many more,
+///   like `stone.list_reserve` (see [`list_reserve`]), but without making it unique, since
+///   nothing else ever refers to it.
+fn byte_lists(r#gen: &mut dyn AssemblyGenerator, labels: &[&str]) {
+    if labels.contains(&"stone.byte_list_new") {
+        r#gen.emit("stone.byte_list_new:");
+        r#gen.emit("\tcall\tstone.list_new");
+        r#gen.emit("\tshl\tQWORD PTR [rax + 8], 3");
+        r#gen.emit("\tret");
+    }
+    if labels.contains(&"stone.byte_list_append") {
+        r#gen.emit("stone.byte_list_append:");
+        r#gen.emit("\tpush\trbp");
+        r#gen.emit("\tmov\trbp, rsp");
+        r#gen.emit("\tpush\trbx");
+        r#gen.emit("\tpush\tr12");
+        r#gen.emit("\tand\trsp, -16");
+        r#gen.emit("\tmov\trbx, rdi");
+        r#gen.emit("\tmov\tr12, rsi");
+        r#gen.emit("\tmov\trax, QWORD PTR [rbx]");
+        r#gen.emit("\tcmp\trax, QWORD PTR [rbx + 8]");
+        r#gen.emit("\tjl\t.Lbyte_list_append_store");
+        r#gen.emit("\tmov\trsi, QWORD PTR [rbx + 8]");
+        r#gen.emit("\tshl\trsi, 1");
+        r#gen.emit("\tmov\tQWORD PTR [rbx + 8], rsi");
+        r#gen.emit("\tmov\trdi, QWORD PTR [rbx + 16]");
+        r#gen.emit("\tcall\tstone.mem_realloc");
+        r#gen.emit("\tmov\tQWORD PTR [rbx + 16], rax");
+        r#gen.emit(".Lbyte_list_append_store:");
+        r#gen.emit("\tmov\trax, QWORD PTR [rbx]");
+        r#gen.emit("\tmov\trdx, QWORD PTR [rbx + 16]");
+        r#gen.emit("\tmov\tBYTE PTR [rdx + rax], r12b");
+        r#gen.emit("\tinc\tQWORD PTR [rbx]");
+        r#gen.emit("\txor\trax, rax"); // append returns none
+        r#gen.emit("\tlea\trsp, [rbp - 16]");
+        r#gen.emit("\tpop\tr12");
+        r#gen.emit("\tpop\trbx");
+        r#gen.emit("\tpop\trbp");
+        r#gen.emit("\tret");
+    }
+    if labels.contains(&"stone.byte_list_reserve") {
+        r#gen.emit("stone.byte_list_reserve:");
+        r#gen.emit("\tmov\trax, rdi");
+        r#gen.emit("\ttest\trsi, rsi");
+        r#gen.emit("\tjle\t.Lbyte_list_reserve_done");
+        r#gen.emit("\tmov\trcx, rsi");
+        r#gen.emit("\tshr\trcx, 32");
+        r#gen.emit("\tjnz\t.Lbyte_list_reserve_done");
+        r#gen.emit("\timul\trsi, rdx");
+        r#gen.emit("\tadd\trsi, QWORD PTR [rax]");
+        r#gen.emit("\tcmp\trsi, QWORD PTR [rax + 8]");
+        r#gen.emit("\tjle\t.Lbyte_list_reserve_done");
+        // rbx holds the list while its block grows to exactly the room asked for
+        r#gen.emit("\tpush\trbp");
+        r#gen.emit("\tmov\trbp, rsp");
+        r#gen.emit("\tpush\trbx");
+        r#gen.emit("\tand\trsp, -16");
+        r#gen.emit("\tmov\trbx, rax");
+        r#gen.emit("\tmov\tQWORD PTR [rbx + 8], rsi");
+        r#gen.emit("\tmov\trdi, QWORD PTR [rbx + 16]");
+        r#gen.emit("\tcall\tstone.mem_realloc");
+        r#gen.emit("\tmov\tQWORD PTR [rbx + 16], rax");
+        r#gen.emit("\tmov\trax, rbx");
+        r#gen.emit("\tlea\trsp, [rbp - 8]");
+        r#gen.emit("\tpop\trbx");
+        r#gen.emit("\tpop\trbp");
+        r#gen.emit(".Lbyte_list_reserve_done:");
+        r#gen.emit("\tret");
+    }
 }
 
 /// Emits `stone.slots_eq`, or `stone.floats_eq` when `float`, which take two lists of the same

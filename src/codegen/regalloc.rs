@@ -220,7 +220,18 @@ pub fn float_vregs(function: &Function) -> HashSet<VReg> {
                         int[old.0 as usize] = true;
                     }
                 }
-                Inst::DataGet { data, index, .. } | Inst::DataSet { data, index, .. } => {
+                Inst::DataGet {
+                    data,
+                    index,
+                    bytes: false,
+                    ..
+                }
+                | Inst::DataSet {
+                    data,
+                    index,
+                    bytes: false,
+                    ..
+                } => {
                     mark(&mut int, data);
                     mark(&mut int, index);
                 }

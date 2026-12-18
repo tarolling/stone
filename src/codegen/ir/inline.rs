@@ -318,12 +318,14 @@ pub(super) fn rename_inst(
             data,
             from,
             to,
+            bytes,
         } => Inst::IntSum {
             sum: reg(sum),
             done: reg(done),
             data: o(data),
             from: o(from),
             to: o(to),
+            bytes,
         },
         Inst::Trig { func, dst, args } => Inst::Trig {
             func,
@@ -463,22 +465,26 @@ pub(super) fn rename_inst(
             data,
             index,
             offset,
+            bytes,
         } => Inst::DataGet {
             dst: reg(dst),
             data: o(data),
             index: o(index),
             offset,
+            bytes,
         },
         Inst::DataSet {
             data,
             index,
             value,
             offset,
+            bytes,
         } => Inst::DataSet {
             data: o(data),
             index: o(index),
             value: o(value),
             offset,
+            bytes,
         },
         Inst::Packed {
             done,

@@ -34,6 +34,9 @@ pub const LIST_ROUTINES: &[&str] = &[
     "stone.list_sort_int",
     "stone.list_sort_float",
     "stone.list_sort_str",
+    "stone.byte_list_new",
+    "stone.byte_list_append",
+    "stone.byte_list_reserve",
 ];
 
 /// The runtime routines behind maps, which each backend's `builtins::map_runtime` emits when the
@@ -1147,6 +1150,7 @@ impl Context {
                 // rem_pio2_large is for `math.sin` of a constant, still makes its lists
                 "stone.list_new",
                 "stone.list_new_wide",
+                "stone.byte_list_new",
             ])
     }
 

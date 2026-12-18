@@ -547,24 +547,28 @@ impl<'a> Writer<'a> {
                 data,
                 index,
                 offset,
+                bytes,
             } => {
                 self.byte(27);
                 self.vreg(*dst);
                 self.operand(*data);
                 self.operand(*index);
                 self.usize(*offset);
+                self.bool(*bytes);
             }
             Inst::DataSet {
                 data,
                 index,
                 value,
                 offset,
+                bytes,
             } => {
                 self.byte(28);
                 self.operand(*data);
                 self.operand(*index);
                 self.operand(*value);
                 self.usize(*offset);
+                self.bool(*bytes);
             }
             Inst::Packed {
                 done,
@@ -699,6 +703,7 @@ impl<'a> Writer<'a> {
                 data,
                 from,
                 to,
+                bytes,
             } => {
                 self.byte(47);
                 self.vreg(*sum);
@@ -706,6 +711,7 @@ impl<'a> Writer<'a> {
                 for operand in [data, from, to] {
                     self.operand(*operand);
                 }
+                self.bool(*bytes);
             }
             Inst::StackEnum {
                 dst,
@@ -1275,12 +1281,14 @@ impl<'a> Reader<'a> {
                 data: self.operand()?,
                 index: self.operand()?,
                 offset: self.usize()?,
+                bytes: self.bool()?,
             },
             28 => Inst::DataSet {
                 data: self.operand()?,
                 index: self.operand()?,
                 value: self.operand()?,
                 offset: self.usize()?,
+                bytes: self.bool()?,
             },
             29 => Inst::Packed {
                 done: self.vreg()?,
@@ -1385,6 +1393,7 @@ impl<'a> Reader<'a> {
                 data: self.operand()?,
                 from: self.operand()?,
                 to: self.operand()?,
+                bytes: self.bool()?,
             },
             48 => Inst::StackEnum {
                 dst: self.vreg()?,

@@ -104,6 +104,21 @@ fn dword_reg(reg: &str) -> String {
     }
 }
 
+/// Returns the name of the low byte of the general register `reg`, such as `bl` for `rbx`, `sil`
+/// for `rsi`, or `r12b` for `r12`.
+fn byte_reg(reg: &str) -> String {
+    if reg[1..].starts_with(|c: char| c.is_ascii_digit()) {
+        return format!("{reg}b");
+    }
+    match reg {
+        "rsi" => "sil".to_string(),
+        "rdi" => "dil".to_string(),
+        "rsp" => "spl".to_string(),
+        "rbp" => "bpl".to_string(),
+        _ => format!("{}l", &reg[1..2]),
+    }
+}
+
 /// The vector instructions a packed loop uses, the widest the target's level allows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Vectors {
@@ -518,20 +533,26 @@ impl X64Generator {
     /// Emits an [`Inst::IntSum`]: with SSE2, two slots at a time into `xmm0`; at x86-64 `v3` and
     /// above, four at a time into `ymm0` (AVX-512 too, since the loop waits on its loads, not its
     /// adds), then the halves added together. `rcx` counts the slots, `rdx` holds where the
-    /// whole vectors end, and `rax` holds a pointer that was spilled and then the sum.
+    /// whole vectors end, and `rax` holds a pointer that was spilled and then the sum. Over a list
+    /// of bytes (`bytes`), each vector is sixteen bytes, which `psadbw` against the zeros in
+    /// `xmm2` adds into the two halves of `xmm1`, at every level.
     fn int_sum(
         &mut self,
         frame: &Frame,
-        sum: VReg,
-        done: VReg,
+        [sum, done]: [VReg; 2],
         data: Operand,
         from: Operand,
         to: Operand,
+        bytes: bool,
     ) -> Result<(), String> {
         let (sum, done) = (frame.reg(sum)?, frame.reg(done)?);
         let (data, from, to) = (frame.value(data)?, frame.value(from)?, frame.value(to)?);
-        let wide = self.vectors() != Vectors::Sse2;
-        let lanes = if wide { 4 } else { 2 };
+        let wide = self.vectors() != Vectors::Sse2 && !bytes;
+        let lanes = match (bytes, wide) {
+            (true, _) => 16,
+            (false, true) => 4,
+            (false, false) => 2,
+        };
         let (top, end) = (self.ctx.new_label("sum"), self.ctx.new_label("sum_done"));
         self.load("rcx", from);
         self.load("rdx", to);
@@ -549,8 +570,15 @@ impl X64Generator {
         self.emit(&format!("\tjle\t{end}"));
         self.emit("\tadd\trdx, rcx");
         let base = self.base(data, "rax");
+        if bytes {
+            self.emit("\tpxor\txmm2, xmm2");
+        }
         self.emit(&format!("{top}:"));
-        if wide {
+        if bytes {
+            self.emit(&format!("\tmovupd\txmm1, XMMWORD PTR [{base} + rcx]"));
+            self.emit("\tpsadbw\txmm1, xmm2");
+            self.emit("\tpaddq\txmm0, xmm1");
+        } else if wide {
             self.emit(&format!("\tvmovupd\tymm1, YMMWORD PTR [{base} + rcx * 8]"));
             self.emit("\tvpaddq\tymm0, ymm0, ymm1");
         } else {
@@ -1112,6 +1140,22 @@ impl X64Generator {
                 data,
                 index,
                 offset,
+                bytes: true,
+            } => {
+                let (dst, data, index) =
+                    (frame.reg(*dst)?, frame.value(*data)?, frame.value(*index)?);
+                let byte = self.byte_slot(data, index, *offset);
+                let target = self.target(dst, None);
+                self.emit(&format!("\tmovzx\t{target}, byte ptr {byte}"));
+                self.store(dst, target);
+            }
+
+            Inst::DataGet {
+                dst,
+                data,
+                index,
+                offset,
+                bytes: false,
             } => {
                 let (dst, data, index) =
                     (frame.reg(*dst)?, frame.value(*data)?, frame.value(*index)?);
@@ -1131,14 +1175,20 @@ impl X64Generator {
                 index,
                 value,
                 offset,
+                bytes,
             } => {
                 let (data, index, value) = (
                     frame.value(*data)?,
                     frame.value(*index)?,
                     frame.value(*value)?,
                 );
-                let slot = self.data_slot(data, index, *offset);
-                self.store_qword(&slot, value);
+                if *bytes {
+                    let byte = self.byte_slot(data, index, *offset);
+                    self.store_byte(&byte, value);
+                } else {
+                    let slot = self.data_slot(data, index, *offset);
+                    self.store_qword(&slot, value);
+                }
             }
 
             Inst::DepthCheck => self.depth_check(),
@@ -1472,7 +1522,8 @@ impl X64Generator {
                 data,
                 from,
                 to,
-            } => self.int_sum(frame, *sum, *done, *data, *from, *to)?,
+                bytes,
+            } => self.int_sum(frame, [*sum, *done], *data, *from, *to, *bytes)?,
 
             Inst::FloatPair { op, dsts, lhs, rhs } => {
                 let lhs = [frame.value(lhs[0])?, frame.value(lhs[1])?];
@@ -2015,7 +2066,10 @@ impl X64Generator {
                 }
                 match callee {
                     Callee::Runtime("stone.list_append") if dsts.is_empty() => {
-                        self.append_inline();
+                        self.append_inline(false);
+                    }
+                    Callee::Runtime("stone.byte_list_append") if dsts.is_empty() => {
+                        self.append_inline(true);
                     }
                     _ => self.emit(&format!("\tcall\t{label}")),
                 }
@@ -2102,19 +2156,24 @@ impl X64Generator {
     }
 
     /// Appends the slot in `rsi` to the list in `rdi` without a call when it has room, and calls
-    /// `stone.list_append` to grow it otherwise. This uses `rax` and `rcx`.
-    fn append_inline(&mut self) {
+    /// `stone.list_append` to grow it otherwise, or for a list of bytes (`bytes`) the low byte of
+    /// `rsi` and `stone.byte_list_append`. This uses `rax` and `rcx`.
+    fn append_inline(&mut self, bytes: bool) {
         let grow = self.ctx.new_label("append_grow");
         let done = self.ctx.new_label("appended");
         self.emit("\tmov\trax, QWORD PTR [rdi]");
         self.emit("\tcmp\trax, QWORD PTR [rdi + 8]"); // the capacity
         self.emit(&format!("\tjge\t{grow}"));
         self.emit("\tmov\trcx, QWORD PTR [rdi + 16]");
-        self.emit("\tmov\tQWORD PTR [rcx + rax * 8], rsi");
+        let (store, routine) = match bytes {
+            true => ("\tmov\tBYTE PTR [rcx + rax], sil", "stone.byte_list_append"),
+            false => ("\tmov\tQWORD PTR [rcx + rax * 8], rsi", "stone.list_append"),
+        };
+        self.emit(store);
         self.emit("\tinc\tQWORD PTR [rdi]");
         self.emit(&format!("\tjmp\t{done}"));
         self.emit(&format!("{grow}:"));
-        self.emit("\tcall\tstone.list_append");
+        self.emit(&format!("\tcall\t{routine}"));
         self.emit(&format!("{done}:"));
     }
 
@@ -2345,6 +2404,39 @@ impl X64Generator {
             Value::Imm(n) => format!("[{base} + {}]", 8 * (n + offset as i64)),
             _ if offset == 0 => format!("[{base} + {index} * 8]"),
             _ => format!("[{base} + {index} * 8 + {}]", 8 * offset),
+        }
+    }
+
+    /// Returns the memory operand of byte `index + offset` of the list of bytes whose first
+    /// element is at `data`, loading a spilled index into `rcx` and a spilled `data` into `rax`.
+    ///
+    /// For example, `data` in `r8` and `index` in `rsi` give `[r8 + rsi]`.
+    fn byte_slot(&mut self, data: Value, index: Value, offset: usize) -> String {
+        let index = match index {
+            Value::Stack(_) | Value::Xmm(_) => {
+                self.load("rcx", index);
+                Value::Reg("rcx")
+            }
+            _ => index,
+        };
+        let base = self.base(data, "rax");
+        match index {
+            Value::Imm(n) => format!("[{base} + {}]", n + offset as i64),
+            _ if offset == 0 => format!("[{base} + {index}]"),
+            _ => format!("[{base} + {index} + {offset}]"),
+        }
+    }
+
+    /// Writes the low byte of `value` to the memory operand `byte`, through `rdx` unless it is a
+    /// general register or an immediate.
+    fn store_byte(&mut self, byte: &str, value: Value) {
+        match value {
+            Value::Reg(reg) => self.emit(&format!("\tmov\tBYTE PTR {byte}, {}", byte_reg(reg))),
+            Value::Imm(n) => self.emit(&format!("\tmov\tBYTE PTR {byte}, {}", n as u8)),
+            _ => {
+                self.load("rdx", value);
+                self.emit(&format!("\tmov\tBYTE PTR {byte}, dl"));
+            }
         }
     }
 

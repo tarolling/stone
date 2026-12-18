@@ -780,7 +780,7 @@ const UNARY: [(&str, u8, u8, u8); 8] = [
 
 /// SSE instructions written `op xmm, xmm/mem`, with their prefix and opcode: scalar doubles, then
 /// packed doubles and quadwords.
-const SSE: [(&str, u8, u8); 24] = [
+const SSE: [(&str, u8, u8); 25] = [
     ("addsd", 0xf2, 0x58),
     ("mulsd", 0xf2, 0x59),
     ("subsd", 0xf2, 0x5c),
@@ -803,6 +803,7 @@ const SSE: [(&str, u8, u8); 24] = [
     ("por", 0x66, 0xeb),
     ("punpcklqdq", 0x66, 0x6c),
     ("pcmpeqb", 0x66, 0x74),
+    ("psadbw", 0x66, 0xf6),
     ("sqrtpd", 0x66, 0x51),
     ("unpcklpd", 0x66, 0x14),
     ("unpckhpd", 0x66, 0x15),
@@ -2092,6 +2093,8 @@ mod tests {
             ("pcmpeqb xmm0, xmm1", "66 0f 74 c1"),
             ("pcmpeqb xmm8, xmm9", "66 45 0f 74 c1"),
             ("pcmpeqb xmm3, xmm2", "66 0f 74 da"),
+            ("psadbw xmm1, xmm2", "66 0f f6 ca"),
+            ("psadbw xmm9, xmm10", "66 45 0f f6 ca"),
             ("pmovmskb edx, xmm0", "66 0f d7 d0"),
             ("por xmm0, xmm3", "66 0f eb c3"),
             ("movapd xmm0, XMMWORD PTR [rax]", "66 0f 28 00"),

@@ -1,0 +1,8 @@
+byte_lists_failure.stn:9:17: error: list index out of range (index 10, length 10)
+  |
+9 |     ret total + xs[at]
+  |                 ^^^^^^
+byte_lists_failure.stn:13:7: called from here
+   |
+13 | print(flags(10, 10))
+   |       ^^^^^^^^^^^^^

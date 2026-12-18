@@ -66,6 +66,7 @@
 //! `compiler bug` failure once every pass has run. The optimized code keeps its shape, so the
 //! golden programs and the fuzzer, built that way, test each proof against the interpreter.
 
+mod bytes;
 mod cfg;
 mod counters;
 mod counts;
@@ -568,6 +569,7 @@ fn optimize_function(function: &mut Function, options: Options, callees: &facts:
         expand_rows(function);
         pair::pair_turns(function);
         escape::stack_values(function);
+        bytes::byte_lists(function, options);
     }
 }
 
@@ -1778,6 +1780,7 @@ fn hoist_data(function: &mut Function) {
                         data: Operand::Reg(addresses[&list]),
                         index,
                         offset,
+                        bytes: false,
                     },
                     Inst::ListSet {
                         list: Operand::Reg(list),
@@ -1789,6 +1792,7 @@ fn hoist_data(function: &mut Function) {
                         index,
                         value,
                         offset,
+                        bytes: false,
                     },
                     inst => inst,
                 };
@@ -3702,5 +3706,131 @@ mod tests {
                 "{f}"
             );
         }
+    }
+
+    /// A sieve's list, which holds only 0 and 1 and never leaves `count`.
+    const SIEVE: &str = "fn count(n: int) -> int:\n    flags = []\n    for i in range(n):\n        \
+                         flags.append(1)\n    flags[0] = 0\n    p = 2\n    while p * p < n:\n        \
+                         if flags[p] == 1:\n            m = p * p\n            while m < n:\n                \
+                         flags[m] = 0\n                m += p\n        p += 1\n    total = 0\n    \
+                         for i in range(n):\n        total += flags[i]\n    ret total\n";
+
+    /// Returns whether `inst` reads or writes the slots of a list, rather than its bytes.
+    fn reads_slots(inst: &Inst) -> bool {
+        matches!(
+            inst,
+            Inst::ListLoad { .. }
+                | Inst::ListStore { .. }
+                | Inst::ListGet { .. }
+                | Inst::ListSet { .. }
+                | Inst::ListUnique { .. }
+                | Inst::DataGet { bytes: false, .. }
+                | Inst::DataSet { bytes: false, .. }
+                | Inst::IntSum { bytes: false, .. }
+        )
+    }
+
+    #[test]
+    fn a_list_of_zeros_and_ones_keeps_a_byte_for_each() {
+        let f = optimized(SIEVE, "count");
+        assert_eq!(
+            total(count(&f, calls_runtime("stone.byte_list_new"))),
+            1,
+            "{f}"
+        );
+        assert_eq!(total(count(&f, calls_runtime("stone.list_new"))), 0, "{f}");
+        assert_eq!(
+            total(count(&f, calls_runtime("stone.byte_list_append"))),
+            1,
+            "{f}"
+        );
+        assert_eq!(
+            total(count(&f, calls_runtime("stone.byte_list_reserve"))),
+            1,
+            "{f}"
+        );
+        assert_eq!(total(count(&f, reads_slots)), 0, "{f}");
+        let bytes = |inst: &Inst| matches!(inst, Inst::DataGet { bytes: true, .. });
+        assert!(total(count(&f, bytes)) >= 2, "{f}");
+        let stores = |inst: &Inst| matches!(inst, Inst::DataSet { bytes: true, .. });
+        assert!(total(count(&f, stores)) >= 2, "{f}");
+        let sums = |inst: &Inst| matches!(inst, Inst::IntSum { bytes: true, .. });
+        assert_eq!(total(count(&f, sums)), 1, "{f}");
+    }
+
+    #[test]
+    fn bools_and_values_the_facts_bound_fit_in_a_byte() {
+        let cases = [
+            "fn keep(n: int) -> int:\n    xs = []\n    for i in range(n):\n        \
+             xs.append(i < 5)\n    xs[0] = false\n    t = 0\n    for i in range(n):\n        \
+             if xs[i]:\n            t += 1\n    ret t\n",
+            // a `for` loop holds it too, but nothing makes it unique
+            "fn keep(n: int) -> int:\n    xs = [1, 0, 1]\n    t = 0\n    for x in xs:\n        \
+             t += x\n    ret t + n\n",
+            "fn keep(n: int) -> int:\n    xs = [0, 1, 255]\n    for i in range(200):\n        \
+             xs.append(i % 7)\n    xs[1] = n & 255\n    ret xs[n] + xs.len()\n",
+        ];
+        for case in cases {
+            let f = optimized(case, "keep");
+            assert_eq!(
+                total(count(&f, calls_runtime("stone.byte_list_new"))),
+                1,
+                "{f}"
+            );
+            assert_eq!(total(count(&f, reads_slots)), 0, "{f}");
+        }
+    }
+
+    #[test]
+    fn a_list_that_may_hold_more_than_a_byte_keeps_its_slots() {
+        let cases = [
+            // a value past a byte
+            "fn keep(n: int) -> int:\n    xs = []\n    for i in range(n):\n        \
+             xs.append(1)\n    xs[0] = 256\n    ret xs[n]\n",
+            // a negative one
+            "fn keep(n: int) -> int:\n    xs = [0, 1]\n    xs.append(-1)\n    ret xs[n]\n",
+            // one the facts bound, but past a byte
+            "fn keep(n: int) -> int:\n    xs = [0, 1]\n    for i in range(n):\n        \
+             xs.append(i % 300)\n    ret xs[1]\n",
+            // one the facts know nothing of
+            "fn keep(n: int) -> int:\n    xs = [0, 1]\n    xs.append(n)\n    ret xs[1]\n",
+            // it leaves the function
+            "fn keep(n: int) -> list[int]:\n    xs = [0, 1]\n    xs.append(1)\n    ret xs\n",
+            // it is printed
+            "fn keep(n: int) -> int:\n    xs = [0, 1]\n    print(xs)\n    ret n\n",
+            // a function reads it
+            "fn sum(xs: list[int]) -> int:\n    ret xs[0]\n\
+             fn keep(n: int) -> int:\n    xs = [0, 1]\n    ret sum(xs) + n\n",
+            // a method that only knows slots changes it
+            "fn keep(n: int) -> int:\n    xs = [0, 1]\n    xs.insert(0, 1)\n    ret xs[n]\n",
+            // another variable shares it
+            "fn keep(n: int) -> int:\n    xs = [0, 1]\n    ys = xs\n    ys.append(1)\n    \
+             ret xs[n] + ys[n]\n",
+            // its elements are floats
+            "fn keep(n: int) -> float:\n    xs = [0.0, 1.0]\n    ret xs[n]\n",
+        ];
+        for case in cases {
+            let program = optimized_program(case, Options::default());
+            let f = &program["keep"];
+            assert_eq!(
+                total(count(f, calls_runtime("stone.byte_list_new"))),
+                0,
+                "{f}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_build_that_verifies_facts_checks_each_byte_it_was_told_fits() {
+        let source = "fn keep(n: int) -> int:\n    xs = [0, 1]\n    for i in range(200):\n        \
+                      xs.append(i % 7)\n    ret xs[n]\n";
+        let f = optimized_with(source, "keep", Options { verify: true });
+        assert_eq!(
+            total(count(&f, calls_runtime("stone.byte_list_new"))),
+            1,
+            "{f}"
+        );
+        // the check before the append, which the build then turns into compares
+        assert!(f.to_string().contains("bytes"), "{f}");
     }
 }

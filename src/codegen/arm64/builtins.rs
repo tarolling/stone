@@ -13,7 +13,8 @@ use super::{address, pop_frame, push_frame};
 use crate::codegen::context::{CPU_ONLINE, PATH_BUFFER, UTSNAME_FIELD, UTSNAME_SIZE};
 use crate::codegen::context::{
     HEAP_REGION, IMMORTAL, LARGEST_CLASS, LEAK_PREFIX, LEAK_SUFFIX, OUT_OF_MEMORY,
-    OUT_OF_MEMORY_LENGTH, SMALL_MAP, SMALLEST_CLASS, STDIN_BUFFER, TEXT_BLOCK, immortal_string,
+    OUT_OF_MEMORY_LENGTH, REGION_CHUNK, REGION_CHUNK_MOST, SMALL_MAP, SMALLEST_CLASS, STDIN_BUFFER,
+    TEXT_BLOCK, immortal_string,
 };
 use crate::codegen::thread_block::{BLOCK_SIZE, GUARD, STACK_SIZE};
 use crate::codegen::{AssemblyGenerator, Os};
@@ -1070,6 +1071,128 @@ pub fn memory_runtime(r#gen: &mut dyn AssemblyGenerator, enums: bool) {
     pop_frame(r#gen, &["x0"]);
 }
 
+/// Emits the routines behind regions, ported from the x86-64 runtime's `region_runtime` under the
+/// same labels and layout: `stone.region_begin` returns a new region's mark in `x0`,
+/// `stone.region_enum` returns a new enum value with tag `x0`, kinds `x1`, and `x2` slots from the
+/// running region, and `stone.region_end` goes back to the chunk of the mark `x0`.
+pub fn region_runtime(r#gen: &mut dyn AssemblyGenerator) {
+    r#gen.emit("\t.bss");
+    r#gen.emit("\t.p2align\t3");
+    for label in [
+        "stone.region_next",
+        "stone.region_limit",
+        "stone.region_chunk",
+    ] {
+        r#gen.emit(&format!("{label}:"));
+        r#gen.emit("\t.zero\t8");
+    }
+    r#gen.emit("\t.text");
+
+    r#gen.emit("stone.region_begin:");
+    r#gen.emit("\tadrp\tx9, stone.region_next");
+    r#gen.emit("\tldr\tx0, [x9, :lo12:stone.region_next]");
+    r#gen.emit("\tcbnz\tx0, .Lregion_begun");
+    r#gen.emit(&format!("\tmov\tx12, #{REGION_CHUNK}"));
+    r#gen.emit("\tstr\tx30, [sp, #-16]!");
+    r#gen.emit("\tbl\t.Lregion_take");
+    r#gen.emit("\tldr\tx30, [sp], #16");
+    r#gen.emit(".Lregion_begun:");
+    r#gen.emit("\tret");
+
+    // the value's allocator header, its count, its tag, its kinds, and its slots
+    r#gen.emit("stone.region_enum:");
+    r#gen.emit("\tadrp\tx9, stone.region_next");
+    r#gen.emit("\tldr\tx10, [x9, :lo12:stone.region_next]");
+    r#gen.emit("\tlsl\tx11, x2, #3");
+    r#gen.emit("\tadd\tx11, x11, #32");
+    r#gen.emit("\tadd\tx11, x11, x10");
+    r#gen.emit("\tadrp\tx16, stone.region_limit");
+    r#gen.emit("\tldr\tx16, [x16, :lo12:stone.region_limit]");
+    r#gen.emit("\tcmp\tx11, x16");
+    r#gen.emit("\tb.hi\t.Lregion_grow");
+    r#gen.emit("\tstr\tx11, [x9, :lo12:stone.region_next]");
+    r#gen.emit("\tmov\tx16, #1");
+    r#gen.emit(&format!("\tlsl\tx16, x16, #{}", IMMORTAL.trailing_zeros()));
+    r#gen.emit("\tstp\txzr, x16, [x10]");
+    r#gen.emit("\tstp\tx0, x1, [x10, #16]");
+    r#gen.emit("\tadd\tx0, x10, #16");
+    r#gen.emit("\tret");
+    // the chunk is full, so the region goes on in the next, one an earlier region took if there
+    // is one, else a new one twice the size
+    r#gen.emit(".Lregion_grow:");
+    r#gen.emit("\tadrp\tx9, stone.region_chunk");
+    r#gen.emit("\tldr\tx10, [x9, :lo12:stone.region_chunk]");
+    r#gen.emit("\tldr\tx11, [x10, #16]");
+    r#gen.emit("\tcbz\tx11, .Lregion_grow_new");
+    r#gen.emit("\tstr\tx11, [x9, :lo12:stone.region_chunk]");
+    r#gen.emit("\tldr\tx16, [x11, #8]");
+    r#gen.emit("\tadrp\tx9, stone.region_limit");
+    r#gen.emit("\tstr\tx16, [x9, :lo12:stone.region_limit]");
+    r#gen.emit("\tadd\tx16, x11, #24");
+    r#gen.emit("\tadrp\tx9, stone.region_next");
+    r#gen.emit("\tstr\tx16, [x9, :lo12:stone.region_next]");
+    r#gen.emit("\tb\tstone.region_enum");
+    r#gen.emit(".Lregion_grow_new:");
+    r#gen.emit("\tldr\tx12, [x10, #8]");
+    r#gen.emit("\tsub\tx12, x12, x10");
+    r#gen.emit("\tlsl\tx12, x12, #1");
+    r#gen.emit(&format!("\tmov\tx9, #{REGION_CHUNK_MOST}"));
+    r#gen.emit("\tcmp\tx12, x9");
+    r#gen.emit("\tcsel\tx12, x12, x9, ls");
+    r#gen.emit("\tstp\tx0, x1, [sp, #-32]!");
+    r#gen.emit("\tstp\tx2, x30, [sp, #16]");
+    r#gen.emit("\tbl\t.Lregion_take");
+    r#gen.emit("\tldp\tx2, x30, [sp, #16]");
+    r#gen.emit("\tldp\tx0, x1, [sp], #32");
+    r#gen.emit("\tb\tstone.region_enum");
+
+    // the mark is in the chunk x10, or the chunk before it is tried
+    r#gen.emit("stone.region_end:");
+    r#gen.emit("\tadrp\tx9, stone.region_chunk");
+    r#gen.emit("\tldr\tx10, [x9, :lo12:stone.region_chunk]");
+    r#gen.emit(".Lregion_end_try:");
+    r#gen.emit("\tadd\tx11, x10, #24");
+    r#gen.emit("\tcmp\tx0, x11");
+    r#gen.emit("\tb.lo\t.Lregion_end_back");
+    r#gen.emit("\tldr\tx11, [x10, #8]");
+    r#gen.emit("\tcmp\tx0, x11");
+    r#gen.emit("\tb.ls\t.Lregion_end_found");
+    r#gen.emit(".Lregion_end_back:");
+    r#gen.emit("\tldr\tx10, [x10]");
+    r#gen.emit("\tb\t.Lregion_end_try");
+    r#gen.emit(".Lregion_end_found:");
+    r#gen.emit("\tstr\tx10, [x9, :lo12:stone.region_chunk]");
+    r#gen.emit("\tadrp\tx9, stone.region_limit");
+    r#gen.emit("\tstr\tx11, [x9, :lo12:stone.region_limit]");
+    r#gen.emit("\tadrp\tx9, stone.region_next");
+    r#gen.emit("\tstr\tx0, [x9, :lo12:stone.region_next]");
+    r#gen.emit("\tret");
+
+    // takes a new chunk of x12 bytes after the one the region is in, the last there is, and
+    // returns where its first value goes, clobbering what stone.mem_alloc does
+    r#gen.emit(".Lregion_take:");
+    r#gen.emit("\tstr\tx30, [sp, #-16]!");
+    r#gen.emit("\tmov\tx0, x12");
+    r#gen.emit("\tbl\tstone.mem_alloc");
+    r#gen.emit("\tldr\tx30, [sp], #16");
+    r#gen.emit("\tadrp\tx9, stone.region_chunk");
+    r#gen.emit("\tldr\tx10, [x9, :lo12:stone.region_chunk]");
+    r#gen.emit("\tstr\tx10, [x0]");
+    r#gen.emit("\tcbz\tx10, .Lregion_take_first");
+    r#gen.emit("\tstr\tx0, [x10, #16]");
+    r#gen.emit(".Lregion_take_first:");
+    r#gen.emit("\tstr\txzr, [x0, #16]");
+    r#gen.emit("\tstr\tx0, [x9, :lo12:stone.region_chunk]");
+    r#gen.emit("\tadd\tx10, x0, x12");
+    r#gen.emit("\tstr\tx10, [x0, #8]");
+    r#gen.emit("\tadrp\tx9, stone.region_limit");
+    r#gen.emit("\tstr\tx10, [x9, :lo12:stone.region_limit]");
+    r#gen.emit("\tadd\tx0, x0, #24");
+    r#gen.emit("\tadrp\tx9, stone.region_next");
+    r#gen.emit("\tstr\tx0, [x9, :lo12:stone.region_next]");
+    r#gen.emit("\tret");
+}
+
 /// Emits the routines for enum values, ported from the x86-64 runtime's `enum_runtime` under the
 /// same labels and layout: the tag at `[p]`, the kinds of the slots at `[p + 8]`, and the slots
 /// from `[p + 16]`.
@@ -1171,6 +1294,9 @@ pub fn enum_runtime(r#gen: &mut dyn AssemblyGenerator, sockets: bool, tasks: boo
     r#gen.emit("\tbl\tstone.free_list");
     r#gen.emit("\tb\t.Lfree_enum_slot");
     r#gen.emit(".Lfree_enum_storage:");
+    // a value made in a frame, whose allocator header is 0, has no memory to give back
+    r#gen.emit("\tldur\tx9, [x19, #-16]");
+    r#gen.emit("\tcbz\tx9, .Lfree_enum_next");
     r#gen.emit("\tsub\tx9, x19, #8");
     r#gen.emit("\tbl\tstone.mem_free");
     count_live(r#gen, -1);
@@ -2426,9 +2552,15 @@ pub fn map_runtime(r#gen: &mut dyn AssemblyGenerator, strings: bool, tasks: bool
 ///   it drops the reference and returns a new list of length `x1` from `stone.list_new`.
 /// - `stone.list_sort_int`, `stone.list_sort_float`, and `stone.list_sort_str` sort list `x0`
 ///   (see [`sort_runtime`]).
+/// - `stone.list_reserve` gives list `x0` room for more appends (see [`list_reserve`]).
+/// - `stone.slots_eq` and `stone.floats_eq` compare the slots of lists `x0` and `x1`, of one
+///   length, for `==` (see [`slots_eq`]).
+/// - `stone.byte_list_new`, `stone.byte_list_append`, and `stone.byte_list_reserve` make, grow,
+///   and give room to a list of bytes (see [`byte_lists`]).
 ///
 /// [`LIST_ROUTINES`]: crate::codegen::context::LIST_ROUTINES
 pub fn list_methods(r#gen: &mut dyn AssemblyGenerator, labels: &[&str], threaded: bool) {
+    byte_lists(r#gen, labels);
     sort_runtime(r#gen, labels);
     if labels.contains(&"stone.list_slice") {
         list_slice(r#gen);
@@ -2441,6 +2573,15 @@ pub fn list_methods(r#gen: &mut dyn AssemblyGenerator, labels: &[&str], threaded
     }
     if labels.contains(&"stone.list_extend") {
         list_extend(r#gen);
+    }
+    if labels.contains(&"stone.list_reserve") {
+        list_reserve(r#gen);
+    }
+    if labels.contains(&"stone.slots_eq") {
+        slots_eq(r#gen, false);
+    }
+    if labels.contains(&"stone.floats_eq") {
+        slots_eq(r#gen, true);
     }
     if labels.contains(&"stone.list_reuse") {
         r#gen.emit("stone.list_reuse:");
@@ -2551,6 +2692,172 @@ fn list_insert(r#gen: &mut dyn AssemblyGenerator) {
     r#gen.emit("\tstr\tx9, [x19]");
     r#gen.emit("\tmov\tx0, #0"); // insert returns none
     pop_frame(r#gen, &saved);
+}
+
+/// Emits `stone.list_reserve`, which takes the list in `x0`, a number of turns in `x1`, and the
+/// slots each turn appends in `x2`, and returns the list in `x0`, unique, with room for that
+/// many more slots. A count that is not positive, or past 2^32, reserves nothing and leaves the
+/// list as it is, so a loop that never runs touches nothing.
+fn list_reserve(r#gen: &mut dyn AssemblyGenerator) {
+    r#gen.emit("stone.list_reserve:");
+    r#gen.emit("\tcmp\tx1, #0");
+    r#gen.emit("\tb.le\t.Llist_reserve_none");
+    r#gen.emit("\tlsr\tx16, x1, #32");
+    r#gen.emit("\tcbnz\tx16, .Llist_reserve_none");
+    // x19 holds the slots wanted and x20 the list
+    let saved = ["x19", "x20"];
+    push_frame(r#gen, &saved);
+    r#gen.emit("\tmul\tx19, x1, x2");
+    // made unique as a change would make it, by `stone.list_copy`, which takes and returns x9
+    r#gen.emit("\tmov\tx9, x0");
+    r#gen.emit("\tldur\tx16, [x9, #-8]");
+    r#gen.emit("\tcmp\tx16, #1");
+    r#gen.emit("\tb.eq\t.Llist_reserve_unique");
+    r#gen.emit("\tbl\tstone.list_copy");
+    r#gen.emit(".Llist_reserve_unique:");
+    r#gen.emit("\tmov\tx20, x9");
+    r#gen.emit("\tldr\tx10, [x20]");
+    r#gen.emit("\tadd\tx19, x19, x10");
+    r#gen.emit("\tldr\tx10, [x20, #8]");
+    r#gen.emit("\tcmp\tx19, x10");
+    r#gen.emit("\tb.le\t.Llist_reserve_kept");
+    r#gen.emit("\tstr\tx19, [x20, #8]");
+    r#gen.emit("\tldr\tx0, [x20, #16]");
+    r#gen.emit("\tlsl\tx1, x19, #3");
+    r#gen.emit("\tbl\tstone.mem_realloc");
+    r#gen.emit("\tstr\tx0, [x20, #16]");
+    r#gen.emit(".Llist_reserve_kept:");
+    r#gen.emit("\tmov\tx0, x20");
+    pop_frame(r#gen, &saved);
+    r#gen.emit(".Llist_reserve_none:");
+    r#gen.emit("\tret");
+}
+
+/// Emits the routines of a list of bytes that `labels` names, as the x64 backend's
+/// `builtins::byte_lists` describes: a list whose `len` and `cap` count bytes, whose `data` holds
+/// one byte for each element, which the optimizer's `bytes` pass makes of a list that never
+/// leaves its function and only ever holds values from 0 to 255.
+///
+/// - `stone.byte_list_new` returns a list of `x0` bytes from `stone.list_new` (whose `x1` is the
+///   kinds, 0), with its room counted in bytes.
+/// - `stone.byte_list_append` appends the low byte of `x1` to list `x0`, doubling its room when
+///   full. Appending is generated inline, and calls this only to grow.
+/// - `stone.byte_list_reserve` takes the list in `x0`, a number of turns in `x1`, and the bytes
+///   each turn appends in `x2`, and returns the list in `x0` with room for that many more, like
+///   `stone.list_reserve` (see [`list_reserve`]), but without making it unique, since nothing
+///   else ever refers to it.
+fn byte_lists(r#gen: &mut dyn AssemblyGenerator, labels: &[&str]) {
+    if labels.contains(&"stone.byte_list_new") {
+        r#gen.emit("stone.byte_list_new:");
+        push_frame(r#gen, &[]);
+        r#gen.emit("\tbl\tstone.list_new");
+        r#gen.emit("\tldr\tx9, [x0, #8]");
+        r#gen.emit("\tlsl\tx9, x9, #3");
+        r#gen.emit("\tstr\tx9, [x0, #8]");
+        pop_frame(r#gen, &[]);
+    }
+    if labels.contains(&"stone.byte_list_append") {
+        // x19 holds the list and x20 the byte
+        let saved = ["x19", "x20"];
+        r#gen.emit("stone.byte_list_append:");
+        push_frame(r#gen, &saved);
+        r#gen.emit("\tmov\tx19, x0");
+        r#gen.emit("\tmov\tx20, x1");
+        r#gen.emit("\tldr\tx9, [x19]");
+        r#gen.emit("\tldr\tx10, [x19, #8]");
+        r#gen.emit("\tcmp\tx9, x10");
+        r#gen.emit("\tb.lt\t.Lbyte_list_append_store");
+        r#gen.emit("\tlsl\tx10, x10, #1");
+        r#gen.emit("\tstr\tx10, [x19, #8]");
+        r#gen.emit("\tldr\tx0, [x19, #16]");
+        r#gen.emit("\tmov\tx1, x10");
+        r#gen.emit("\tbl\tstone.mem_realloc");
+        r#gen.emit("\tstr\tx0, [x19, #16]");
+        r#gen.emit(".Lbyte_list_append_store:");
+        r#gen.emit("\tldr\tx9, [x19]");
+        r#gen.emit("\tldr\tx10, [x19, #16]");
+        r#gen.emit("\tstrb\tw20, [x10, x9]");
+        r#gen.emit("\tadd\tx9, x9, #1");
+        r#gen.emit("\tstr\tx9, [x19]");
+        r#gen.emit("\tmov\tx0, #0"); // append returns none
+        pop_frame(r#gen, &saved);
+    }
+    if labels.contains(&"stone.byte_list_reserve") {
+        r#gen.emit("stone.byte_list_reserve:");
+        r#gen.emit("\tcmp\tx1, #0");
+        r#gen.emit("\tb.le\t.Lbyte_list_reserve_none");
+        r#gen.emit("\tlsr\tx16, x1, #32");
+        r#gen.emit("\tcbnz\tx16, .Lbyte_list_reserve_none");
+        // x19 holds the bytes wanted and x20 the list
+        let saved = ["x19", "x20"];
+        push_frame(r#gen, &saved);
+        r#gen.emit("\tmov\tx20, x0");
+        r#gen.emit("\tmul\tx19, x1, x2");
+        r#gen.emit("\tldr\tx10, [x20]");
+        r#gen.emit("\tadd\tx19, x19, x10");
+        r#gen.emit("\tldr\tx10, [x20, #8]");
+        r#gen.emit("\tcmp\tx19, x10");
+        r#gen.emit("\tb.le\t.Lbyte_list_reserve_kept");
+        r#gen.emit("\tstr\tx19, [x20, #8]");
+        r#gen.emit("\tldr\tx0, [x20, #16]");
+        r#gen.emit("\tmov\tx1, x19");
+        r#gen.emit("\tbl\tstone.mem_realloc");
+        r#gen.emit("\tstr\tx0, [x20, #16]");
+        r#gen.emit(".Lbyte_list_reserve_kept:");
+        r#gen.emit("\tmov\tx0, x20");
+        pop_frame(r#gen, &saved);
+        r#gen.emit(".Lbyte_list_reserve_none:");
+        r#gen.emit("\tret");
+    }
+}
+
+/// Emits `stone.slots_eq`, or `stone.floats_eq` when `float`, which take two lists of the same
+/// length in `x0` and `x1` and return in `x0` 1 if every slot of one equals the same slot of the
+/// other, else 0: compared by their bits, or as floats, so nan equals nothing and -0.0 equals
+/// 0.0. They compare two slots at a time (`cmeq` or `fcmeq`, whose lanes are all ones where
+/// equal, so the pair adds to -2 exactly when both are), then the last one alone, stopping at
+/// the first that differs, and clobber `x2` to `x5`, `v16`, and `v17`.
+fn slots_eq(r#gen: &mut dyn AssemblyGenerator, float: bool) {
+    let name = if float { "floats_eq" } else { "slots_eq" };
+    r#gen.emit(&format!("stone.{name}:"));
+    r#gen.emit("\tldr\tx2, [x0]");
+    r#gen.emit("\tldr\tx0, [x0, #16]");
+    r#gen.emit("\tldr\tx1, [x1, #16]");
+    r#gen.emit("\tand\tx3, x2, #-2");
+    r#gen.emit(&format!("\tcbz\tx3, .L{name}_last"));
+    r#gen.emit(&format!(".L{name}_pairs:"));
+    r#gen.emit("\tldr\tq16, [x0]");
+    r#gen.emit("\tldr\tq17, [x1]");
+    let compare = if float { "fcmeq" } else { "cmeq" };
+    r#gen.emit(&format!("\t{compare}\tv16.2d, v16.2d, v17.2d"));
+    r#gen.emit("\taddp\td16, v16.2d");
+    r#gen.emit("\tfmov\tx4, d16");
+    r#gen.emit("\tcmn\tx4, #2");
+    r#gen.emit(&format!("\tb.ne\t.L{name}_differ"));
+    r#gen.emit("\tadd\tx0, x0, #16");
+    r#gen.emit("\tadd\tx1, x1, #16");
+    r#gen.emit("\tsub\tx2, x2, #2");
+    r#gen.emit("\tsub\tx3, x3, #2");
+    r#gen.emit(&format!("\tcbnz\tx3, .L{name}_pairs"));
+    r#gen.emit(&format!(".L{name}_last:"));
+    r#gen.emit(&format!("\tcbz\tx2, .L{name}_equal"));
+    if float {
+        // unordered, as with a nan, is not equal
+        r#gen.emit("\tldr\td16, [x0]");
+        r#gen.emit("\tldr\td17, [x1]");
+        r#gen.emit("\tfcmp\td16, d17");
+    } else {
+        r#gen.emit("\tldr\tx4, [x0]");
+        r#gen.emit("\tldr\tx5, [x1]");
+        r#gen.emit("\tcmp\tx4, x5");
+    }
+    r#gen.emit(&format!("\tb.ne\t.L{name}_differ"));
+    r#gen.emit(&format!(".L{name}_equal:"));
+    r#gen.emit("\tmov\tx0, #1");
+    r#gen.emit("\tret");
+    r#gen.emit(&format!(".L{name}_differ:"));
+    r#gen.emit("\tmov\tx0, #0");
+    r#gen.emit("\tret");
 }
 
 /// Emits `stone.list_extend` (see [`list_methods`]).
@@ -3436,9 +3743,41 @@ pub fn string_methods(
     .iter()
     .any(|label| uses(label))
     {
-        // returns where the string in x1 first appears in the one in x0, or 0, like strstr
+        // returns where the string in x1 first appears in the one in x0, or 0, like strstr; it
+        // looks for the pattern's first byte, or the text's end, 16 bytes at a time, reading only
+        // aligned blocks so a read never crosses into a page the text does not reach, and checks
+        // the rest of the pattern at each such byte. It changes only x0, x9 to x11, and v16 to
+        // v18, so callers keep what they hold in x12 and x13
         r#gen.emit("stone.str_find:");
-        r#gen.emit("\tmov\tx9, #0");
+        r#gen.emit("\tldrb\tw10, [x1]");
+        r#gen.emit("\tcbz\tw10, .Lstr_find_found");
+        r#gen.emit("\tdup\tv17.16b, w10");
+        r#gen.emit(".Lstr_find_scan:");
+        r#gen.emit("\tand\tx9, x0, #-16");
+        r#gen.emit("\tldr\tq16, [x9]");
+        str_find_mask(r#gen);
+        // drops the block's bytes before x0, 4 bits each
+        r#gen.emit("\tand\tx11, x0, #15");
+        r#gen.emit("\tlsl\tx11, x11, #2");
+        r#gen.emit("\tlsr\tx10, x10, x11");
+        r#gen.emit("\tcbz\tx10, .Lstr_find_block");
+        r#gen.emit("\trbit\tx10, x10");
+        r#gen.emit("\tclz\tx10, x10");
+        r#gen.emit("\tadd\tx0, x0, x10, lsr #2");
+        r#gen.emit("\tb\t.Lstr_find_candidate");
+        r#gen.emit(".Lstr_find_block:");
+        r#gen.emit("\tadd\tx9, x9, #16");
+        r#gen.emit("\tldr\tq16, [x9]");
+        str_find_mask(r#gen);
+        r#gen.emit("\tcbz\tx10, .Lstr_find_block");
+        r#gen.emit("\trbit\tx10, x10");
+        r#gen.emit("\tclz\tx10, x10");
+        r#gen.emit("\tadd\tx0, x9, x10, lsr #2");
+        // x0 is at the text's end, or at a byte equal to the pattern's first
+        r#gen.emit(".Lstr_find_candidate:");
+        r#gen.emit("\tldrb\tw11, [x0]");
+        r#gen.emit("\tcbz\tw11, .Lstr_find_none");
+        r#gen.emit("\tmov\tx9, #1");
         r#gen.emit(".Lstr_find_compare:");
         r#gen.emit("\tldrb\tw10, [x1, x9]");
         r#gen.emit("\tcbz\tw10, .Lstr_find_found");
@@ -3448,10 +3787,8 @@ pub fn string_methods(
         r#gen.emit("\tadd\tx9, x9, #1");
         r#gen.emit("\tb\t.Lstr_find_compare");
         r#gen.emit(".Lstr_find_next:");
-        r#gen.emit("\tldrb\tw11, [x0]");
-        r#gen.emit("\tcbz\tw11, .Lstr_find_none");
         r#gen.emit("\tadd\tx0, x0, #1");
-        r#gen.emit("\tb\tstone.str_find");
+        r#gen.emit("\tb\t.Lstr_find_scan");
         r#gen.emit(".Lstr_find_found:");
         r#gen.emit("\tret");
         r#gen.emit(".Lstr_find_none:");
@@ -3696,6 +4033,19 @@ fn str_case(r#gen: &mut dyn AssemblyGenerator, label: &str, first: char) {
 
 /// Emits `stone.str_rposition` (see [`string_methods`]), which tries each start from the last one
 /// that leaves room for the text down to the first, so an empty text is found at the end.
+/// Turns the 16 bytes in v16 into a mask in x10 with 4 bits a byte, set where the byte is the
+/// one in every lane of v17 or is zero, for `stone.str_find`.
+///
+/// For example, a block that starts `"ab\0..."` with `'b'` in v17 gives `0xff0`, so the first
+/// set bit, counted with `rbit` and `clz`, divided by 4 is the byte's place.
+fn str_find_mask(r#gen: &mut dyn AssemblyGenerator) {
+    r#gen.emit("\tcmeq\tv18.16b, v16.16b, #0");
+    r#gen.emit("\tcmeq\tv16.16b, v16.16b, v17.16b");
+    r#gen.emit("\torr\tv16.16b, v16.16b, v18.16b");
+    r#gen.emit("\tshrn\tv16.8b, v16.8h, #4");
+    r#gen.emit("\tfmov\tx10, d16");
+}
+
 fn str_rposition(r#gen: &mut dyn AssemblyGenerator) {
     // x12 points at the start being tried and x13 counts the bytes that matched
     r#gen.emit("stone.str_rposition:");
@@ -3834,8 +4184,8 @@ fn str_replace(r#gen: &mut dyn AssemblyGenerator) {
     copy_bytes(r#gen, "x14", "x12", "x10", ".Lstr_replace_tail");
     r#gen.emit("\tmov\tx0, x15");
     pop_frame(r#gen, &saved);
-    // returns the first match of x20 at or after x0, or 0, changing only x0, x1, and x9 to x11;
-    // an empty text matches at the first byte that starts a character, or the end
+    // returns the first match of x20 at or after x0, or 0, changing only x0, x1, x9 to x11, and v16
+    // to v18; an empty text matches at the first byte that starts a character, or the end
     r#gen.emit(".Lstr_replace_next:");
     r#gen.emit("\tcbz\tx23, .Lstr_replace_boundary");
     r#gen.emit("\tmov\tx1, x20");

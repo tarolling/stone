@@ -1,0 +1,49 @@
+// loops whose turns each take a square root and divide, which a build computes two turns at once
+use math
+
+struct Body:
+    x: float
+    y: float
+    v: float
+    mass: float
+
+// pulls every body after the i-th toward it, as nbody does
+fn pull(bodies: list[Body], i: int, dt: float) -> list[Body]:
+    for j in range(i + 1, bodies.len()):
+        dx = bodies[i].x - bodies[j].x
+        dy = bodies[i].y - bodies[j].y
+        d2 = dx * dx + dy * dy
+        mag = dt / (d2 * math.sqrt(d2))
+        bodies[i].v -= dx * bodies[j].mass * mag
+        bodies[j].v += dx * bodies[i].mass * mag
+    ret bodies
+
+fn inverse_lengths(xs: list[float]) -> float:
+    t = 0.0
+    for j in range(xs.len()):
+        t += 1.0 / math.sqrt(xs[j] * xs[j] + 1.0)
+    ret t
+
+fn bodies(n: int) -> list[Body]:
+    out = []
+    for k in range(n):
+        f = float(k)
+        out.append(Body(x=f * 1.5 + 0.25, y=f * f * 0.5 - 1.0, v=0.0, mass=1.0 / (f + 1.0)))
+    ret out
+
+// every count of turns, odd and even, from none to several pairs
+for n in range(7):
+    bs = bodies(n)
+    for i in range(n):
+        bs = pull(bs, i, 0.01)
+    vs = []
+    for b in bs:
+        vs.append(b.v)
+    print(n, vs)
+
+xs = [0.5, -2.0, 3.0, 1e300, -0.0, 7.25, 1e-300]
+for n in range(xs.len() + 1):
+    print(n, inverse_lengths(xs[:n]))
+// a nan or an infinity in one turn leaves the other's value alone
+inf = 1e308 * 10.0
+print(inverse_lengths([inf - inf, 1.0, inf, 2.0]))

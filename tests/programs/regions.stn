@@ -1,0 +1,85 @@
+// trees a call builds for one statement are made in a region and given back at once
+use thread
+
+enum Tree:
+    Leaf
+    Node(Tree, Tree)
+
+enum Weighted:
+    Tip(int)
+    Fork(Weighted, Weighted)
+
+fn make(depth: int) -> Tree:
+    if depth == 0:
+        ret Tree.Node(Tree.Leaf, Tree.Leaf)
+    ret Tree.Node(make(depth - 1), make(depth - 1))
+
+fn check(t: Tree) -> int:
+    match t:
+        case Tree.Leaf:
+            ret 0
+        case Tree.Node(left, right):
+            ret 1 + check(left) + check(right)
+
+// a builder that calls another, holding numbers its arguments gave
+fn tips(depth: int, at: int) -> Weighted:
+    if depth == 0:
+        ret Weighted.Tip(at)
+    ret Weighted.Fork(tips(depth - 1, at * 2), tips(depth - 1, at * 2 + 1))
+
+fn shared(depth: int) -> Weighted:
+    w = tips(depth, 1)
+    ret Weighted.Fork(w, w)
+
+fn weigh(w: Weighted) -> int:
+    match w:
+        case Weighted.Tip(n):
+            ret n
+        case Weighted.Fork(a, b):
+            ret weigh(a) + weigh(b)
+
+// the region of its argument holds while it runs regions of its own
+fn nested(t: Tree) -> int:
+    s = 0
+    for i in range(3):
+        s += check(make(i))
+    ret s + check(t)
+
+// what it returns is part of its argument, so the tree stays on the heap
+fn left_of(t: Tree) -> Tree:
+    match t:
+        case Tree.Leaf:
+            ret t
+        case Tree.Node(left, _right):
+            ret left
+
+fn top(t: Tree) -> int:
+    match t:
+        case Tree.Leaf:
+            ret 0
+        case Tree.Node(_left, _right):
+            ret 1
+
+fn run(max_depth: int):
+    // enough nodes to fill several chunks, then the same chunks again
+    for round in range(2):
+        total = 0
+        for depth in range(max_depth + 1):
+            total += check(make(depth))
+        print(round, total)
+    // read where the call is, with no function between
+    tops = 0
+    for i in range(100):
+        tops += top(make(4))
+    print(tops)
+    print(weigh(tips(10, 1)), weigh(shared(3)))
+    print(nested(make(6)))
+    print(check(left_of(make(5))))
+    kept = [make(3)]
+    kept.append(make(2))
+    print(check(kept[0]) + check(kept[1]))
+    // each task has regions of its own
+    tasks = [thread.spawn(|| check(make(12))), thread.spawn(|| weigh(tips(12, 1)))]
+    print(tasks[0].join(), tasks[1].join())
+
+run(16)

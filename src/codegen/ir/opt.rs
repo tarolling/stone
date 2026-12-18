@@ -66,15 +66,23 @@
 //! `compiler bug` failure once every pass has run. The optimized code keeps its shape, so the
 //! golden programs and the fuzzer, built that way, test each proof against the interpreter.
 
+mod bytes;
 mod cfg;
 mod counters;
+mod counts;
 mod dead;
+mod escape;
 mod facts;
 mod fold;
 mod licm;
+mod pair;
 mod promote;
 mod ranges;
+mod regions;
+mod reserve;
 mod rows;
+mod split;
+mod sum;
 
 use super::codec::{self, Reader, Spans, Writer};
 use super::inline::{rename_inst, retarget};
@@ -86,6 +94,7 @@ use crate::codegen::cache::Cache;
 use crate::codegen::cache::segment::Key;
 use crate::codegen::sha256::sha256;
 use crate::span::Span;
+pub use split::split_around_calls;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -217,6 +226,7 @@ pub fn optimize_cached(
             }
         }
     }
+    retargeted.extend(regions::place(program));
     remove_uncalled(program, &retargeted);
     // each value a variable holds gets its own vreg, and so its own interval
     for function in &mut program.functions {
@@ -436,45 +446,74 @@ pub(crate) fn callees_first(program: &Program) -> Vec<usize> {
     order
 }
 
-/// Removes every copy that checks no precondition that no call calls, and every function of
-/// `retargeted` that nothing calls or names any more since its calls went to its copy.
+/// Removes every copy that checks no precondition, and every function of `retargeted`, since its
+/// calls went to a copy, that no function that stays calls or names, directly or through others
+/// that do. A function that only calls itself goes too.
 fn remove_uncalled(program: &mut Program, retargeted: &HashSet<String>) {
-    let mut named: HashSet<String> = HashSet::new();
-    for inst in program
+    let names = |function: &Function| -> Vec<String> {
+        let mut named = Vec::new();
+        for inst in function.blocks.iter().flat_map(|block| &block.insts) {
+            match inst {
+                Inst::Call {
+                    callee: Callee::User(label),
+                    ..
+                } => named.push(label.clone()),
+                Inst::Call {
+                    callee: Callee::Helper(label),
+                    ..
+                }
+                | Inst::FunctionAddress { label, .. }
+                | Inst::FunctionStatic { label, .. } => {
+                    let label = label
+                        .strip_prefix(crate::codegen::context::FUNCTION_PREFIX)
+                        .unwrap_or(label);
+                    named.push(label.to_string());
+                }
+                _ => {}
+            }
+        }
+        named
+    };
+    let suffix = proven_label("");
+    let position: HashMap<String, usize> = program
         .functions
         .iter()
-        .flat_map(|function| &function.blocks)
-        .flat_map(|block| &block.insts)
-    {
-        match inst {
-            Inst::Call {
-                callee: Callee::User(label),
-                ..
-            } => {
-                named.insert(label.clone());
+        .enumerate()
+        .filter_map(|(i, function)| Some((function.name.clone()?, i)))
+        .collect();
+    // what stays whatever calls it, and what a table of methods names
+    let mut pending: Vec<usize> = program
+        .functions
+        .iter()
+        .enumerate()
+        .filter(|(_, function)| {
+            function
+                .name
+                .as_ref()
+                .is_none_or(|name| !name.ends_with(&suffix) && !retargeted.contains(name))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    pending.extend(
+        program
+            .tables
+            .iter()
+            .flat_map(|(_, entries)| entries)
+            .filter_map(|label| position.get(label).copied()),
+    );
+    let mut kept = vec![false; program.functions.len()];
+    while let Some(i) = pending.pop() {
+        if std::mem::replace(&mut kept[i], true) {
+            continue;
+        }
+        for label in names(&program.functions[i]) {
+            if let Some(&j) = position.get(&label) {
+                pending.push(j);
             }
-            Inst::Call {
-                callee: Callee::Helper(label),
-                ..
-            }
-            | Inst::FunctionAddress { label, .. }
-            | Inst::FunctionStatic { label, .. } => {
-                let label = label
-                    .strip_prefix(crate::codegen::context::FUNCTION_PREFIX)
-                    .unwrap_or(label);
-                named.insert(label.to_string());
-            }
-            _ => {}
         }
     }
-    let suffix = proven_label("");
-    program.functions.retain(|function| {
-        let Some(name) = &function.name else {
-            return true;
-        };
-        let removable = name.ends_with(&suffix) || retargeted.contains(name);
-        !removable || named.contains(name)
-    });
+    let mut kept = kept.into_iter();
+    program.functions.retain(|_| kept.next().unwrap_or(true));
 }
 
 /// Removes every [`Inst::Never`] that stands for a precondition the callers proved, which a
@@ -503,9 +542,13 @@ fn optimize_function(function: &mut Function, options: Options, callees: &facts:
             while forward_copies(function) {}
         }
         while hoist_unique(function) {}
+        if reserve::reserve_appends(function) {
+            while hoist_unique(function) {}
+        }
         while hoist_checks(function) {}
         eliminate(function);
         while forward_copies(function) {}
+        counts::borrow_values(function);
         fold_offsets(function);
         while dead::remove_dead(function)
             | dead::remove_dead_loops(function)
@@ -522,7 +565,11 @@ fn optimize_function(function: &mut Function, options: Options, callees: &facts:
         while counters::coalesce_counters(function) {}
         rotate_loops(function);
         hoist_data(function);
+        sum::vector_sums(function);
         expand_rows(function);
+        pair::pair_turns(function);
+        escape::stack_values(function);
+        bytes::byte_lists(function, options);
     }
 }
 
@@ -1002,6 +1049,7 @@ fn transfer(facts: &mut HashSet<Fact>, inst: &Inst) {
             | Inst::ListInit { .. }
             | Inst::Packed { .. }
             | Inst::FieldInit { .. }
+            | Inst::StackEnum { .. }
             | Inst::ListUnique { .. }
             | Inst::Release { .. }
     );
@@ -1556,7 +1604,8 @@ fn loops(function: &Function, preds: &[Vec<usize>]) -> Vec<Loop> {
 ///
 /// Inside such a loop, nothing but making the list unique writes the variable, and nothing calls
 /// out, retains a value (which may be the same list), or releases the variable, so once the list
-/// is unique it stays unique for the whole loop.
+/// is unique it stays unique for the whole loop. Appending to the list itself, or reserving room
+/// in it, keeps it unique, as long as the list is not also what is appended.
 fn hoist_unique(function: &mut Function) -> bool {
     let preds = predecessors(function);
     for l in loops(function, &preds) {
@@ -1564,6 +1613,14 @@ fn hoist_unique(function: &mut Function) -> bool {
             continue;
         };
         let shares = |inst: &Inst, list: VReg| match inst {
+            // appending to the list itself keeps it unique, if it is not also the value
+            Inst::Call {
+                callee: Callee::Runtime("stone.list_append" | "stone.list_reserve"),
+                args,
+                ..
+            } if args.first() == Some(&Operand::Reg(list)) => {
+                args[1..].contains(&Operand::Reg(list))
+            }
             Inst::Call { .. } | Inst::Retain { .. } => true,
             Inst::Release { src, .. } => *src == Operand::Reg(list),
             _ => false,
@@ -1723,6 +1780,7 @@ fn hoist_data(function: &mut Function) {
                         data: Operand::Reg(addresses[&list]),
                         index,
                         offset,
+                        bytes: false,
                     },
                     Inst::ListSet {
                         list: Operand::Reg(list),
@@ -1734,6 +1792,7 @@ fn hoist_data(function: &mut Function) {
                         index,
                         value,
                         offset,
+                        bytes: false,
                     },
                     inst => inst,
                 };
@@ -1978,6 +2037,10 @@ pub fn never_negative(function: &Function) -> HashSet<VReg> {
                     Inst::ListLen { .. } | Inst::StrLen { .. } | Inst::BitCount { .. } => true,
                     // eight bytes may set the sign bit
                     Inst::StrByte { width, .. } => *width < 8,
+                    // a sum moves its counter on from `from`, never back
+                    Inst::IntSum {
+                        done, from: start, ..
+                    } => done == reg && from(start),
                     Inst::Binary {
                         op: BinOp::Add,
                         lhs,
@@ -2042,6 +2105,7 @@ fn is_pure(inst: &Inst) -> bool {
                 | Inst::DataSet { .. }
                 | Inst::ListInit { .. }
                 | Inst::FieldInit { .. }
+                | Inst::StackEnum { .. }
                 | Inst::Retain { .. }
                 | Inst::Release { .. }
                 | Inst::ListUnique { .. }
@@ -2281,8 +2345,11 @@ mod tests {
     }
 
     #[test]
-    fn a_loop_that_appends_or_shares_keeps_its_uniqueness_checks() {
-        for body in ["ps.append(ps[0])", "qs = ps\n        print(qs.len())"] {
+    fn a_loop_that_shares_its_list_keeps_its_uniqueness_checks() {
+        for body in [
+            "qs = ps\n        print(qs.len())",
+            "rows = [ps]\n        print(rows.len())",
+        ] {
             let f = optimized(
                 &format!(
                     "{POINT}fn f(ps: list[P], n: int) -> list[P]:\n    for i in range(n):\n        \
@@ -2292,6 +2359,230 @@ mod tests {
             );
             assert!(count(&f, is_unique).0 >= 1, "{f}");
         }
+    }
+
+    #[test]
+    fn appending_to_the_list_itself_keeps_it_unique() {
+        let f = optimized(
+            &format!(
+                "{POINT}fn f(ps: list[P], n: int) -> list[P]:\n    for i in range(n):\n        \
+                 ps[0].x += 1.0\n        ps.append(ps[0])\n    ret ps\n"
+            ),
+            "f",
+        );
+        assert_eq!(count(&f, is_unique).0, 0, "{f}");
+    }
+
+    fn is_reserve(inst: &Inst) -> bool {
+        matches!(
+            inst,
+            Inst::Call {
+                callee: Callee::Runtime("stone.list_reserve"),
+                ..
+            }
+        )
+    }
+
+    #[test]
+    fn a_loop_that_appends_on_every_turn_reserves_room_before_it() {
+        for source in [
+            "fn f(n: int) -> list[int]:\n    xs = []\n    for i in range(n):\n        \
+             xs.append(i * 2)\n    ret xs\n",
+            "fn f(xs: list[int], n: int) -> list[int]:\n    for i in range(3, n):\n        \
+             xs.append(i)\n    ret xs\n",
+            "fn f(n: int) -> list[str]:\n    xs = []\n    i = 0\n    while i < n:\n        \
+             xs.append(\"a\")\n        i += 1\n    ret xs\n",
+        ] {
+            let f = optimized(source, "f");
+            assert_eq!(count(&f, is_reserve), (0, 1), "{source}\n{f}");
+            // a string appended is retained first, which may share any list
+            if !source.contains("str") {
+                assert_eq!(count(&f, is_unique).0, 0, "{f}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_element_of_several_values_reserves_room_for_each() {
+        let f = optimized(
+            "fn f(n: int) -> list[tuple[int, str]]:\n    xs = []\n    for i in range(n):\n        \
+             xs.append((i, \"a\"))\n    ret xs\n",
+            "f",
+        );
+        let text = f.to_string();
+        assert!(
+            text.contains("stone.list_reserve(") && text.contains(", 2)"),
+            "{f}"
+        );
+    }
+
+    #[test]
+    fn a_loop_that_may_append_less_reserves_nothing() {
+        for body in [
+            "if i % 2 == 0:\n            xs.append(i)",
+            "xs.append(i)\n        if i == 5:\n            break",
+            "xs.append(i)\n        if i == 5:\n            ret xs",
+            "for j in range(i):\n            xs.append(j)",
+        ] {
+            let f = optimized(
+                &format!(
+                    "fn f(n: int) -> list[int]:\n    xs = []\n    for i in range(n):\n        \
+                     {body}\n    ret xs\n"
+                ),
+                "f",
+            );
+            let (inside, outside) = count(&f, is_reserve);
+            assert_eq!(outside, 0, "{body}\n{f}");
+            // the inner loop may reserve for itself
+            assert!(inside <= 1, "{body}\n{f}");
+        }
+    }
+
+    /// Returns how many [`Inst::FloatPair`]s of square roots and of divisions `function` has.
+    fn pairs(function: &Function) -> (usize, usize) {
+        let of = |sqrt: bool| {
+            count(
+                function,
+                |inst| matches!(inst, Inst::FloatPair { op, .. } if op.is_none() == sqrt),
+            )
+            .0
+        };
+        (of(true), of(false))
+    }
+
+    #[test]
+    fn a_loop_of_independent_square_roots_and_divisions_runs_two_turns_at_once() {
+        for body in [
+            "t += 1.0 / math.sqrt(xs[j] * xs[j] + 1.0)",
+            "d = xs[j] - xs[0]\n        t += d / (d * d * math.sqrt(d * d) + 1.0)",
+        ] {
+            let source = format!(
+                "use math\nfn f(xs: list[float]) -> float:\n    t = 0.0\n    \
+                 for j in range(xs.len()):\n        {body}\n    ret t\n"
+            );
+            let f = optimized(&source, "f");
+            assert_eq!(pairs(&f), (1, 1), "{source}\n{f}");
+            // the original loop still runs the turn left over
+            let singles = count(&f, |inst| matches!(inst, Inst::FloatSqrt { .. })).0;
+            assert_eq!(singles, 1, "{f}");
+        }
+    }
+
+    #[test]
+    fn a_load_moves_above_a_store_only_to_other_fields() {
+        let body = |field: &str| {
+            format!(
+                "use math\n{POINT}fn f(ps: list[P]) -> list[P]:\n    \
+                 for j in range(ps.len()):\n        x = ps[j].x\n        ps[j].{field} = 1.0 / math.sqrt(x * x)\n    \
+                 ret ps\n"
+            )
+        };
+        // y is never read, so turn j + 1's x is the same before turn j's store as after it
+        let f = optimized(&body("y"), "f");
+        assert_eq!(pairs(&f), (1, 1), "{f}");
+        // with x the turns touch different elements, but the pass cannot see that
+        let f = optimized(&body("x"), "f");
+        assert_eq!(pairs(&f), (0, 0), "{f}");
+    }
+
+    #[test]
+    fn turns_that_depend_on_each_other_or_call_out_run_one_at_a_time() {
+        for body in [
+            // each square root needs the one before
+            "t = math.sqrt(t + xs[j])",
+            "print(1.0 / xs[j])\n        t += 1.0 / xs[j]",
+            // nothing slow to pair
+            "t += xs[j] * 2.0",
+        ] {
+            let source = format!(
+                "use math\nfn f(xs: list[float]) -> float:\n    t = 0.0\n    \
+                 for j in range(xs.len()):\n        {body}\n    ret t\n"
+            );
+            let f = optimized(&source, "f");
+            assert_eq!(pairs(&f), (0, 0), "{source}\n{f}");
+        }
+    }
+
+    fn is_int_sum(inst: &Inst) -> bool {
+        matches!(inst, Inst::IntSum { .. })
+    }
+
+    #[test]
+    fn a_loop_that_sums_a_list_of_ints_adds_vectors_before_it() {
+        for body in [
+            "for x in xs:\n        t += x",
+            "for i in range(xs.len()):\n        t += xs[i]",
+            "for i in range(xs.len()):\n        t = xs[i] + t",
+            "for i in range(2, xs.len()):\n        t += xs[i]",
+            // only the copy of the loop for a long enough ys, which checks nothing
+            "for i in range(xs.len()):\n        t += ys[i]",
+        ] {
+            let source = format!(
+                "fn f(xs: list[int], ys: list[int]) -> int:\n    t = 5\n    {body}\n    ret t\n"
+            );
+            let f = optimized(&source, "f");
+            // outside the loop, which still adds the last few
+            assert_eq!(count(&f, is_int_sum), (0, 1), "{source}\n{f}");
+            assert!(f.to_string().contains("data_get"), "{f}");
+        }
+    }
+
+    #[test]
+    fn a_loop_that_does_more_than_add_up_ints_sums_one_at_a_time() {
+        for (params, body) in [
+            // floats would round differently in another order
+            ("xs: list[float]", "for x in xs:\n        t += x"),
+            ("xs: list[int]", "for x in xs:\n        t += x * 2"),
+            (
+                "xs: list[int]",
+                "for x in xs:\n        t += x\n        if t > 9:\n            ret t",
+            ),
+            (
+                "xs: list[int]",
+                "for i in range(xs.len()):\n        t += xs[i]\n        xs[i] = 0",
+            ),
+        ] {
+            let ty = if params.contains("float") {
+                "float"
+            } else {
+                "int"
+            };
+            let zero = if ty == "float" { "0.0" } else { "0" };
+            let source =
+                format!("fn f({params}) -> {ty}:\n    t = {zero}\n    {body}\n    ret t\n");
+            let f = optimized(&source, "f");
+            assert_eq!(count(&f, is_int_sum), (0, 0), "{source}\n{f}");
+        }
+    }
+
+    #[test]
+    fn turns_with_more_floats_than_registers_run_one_at_a_time() {
+        // nbody's inner loop: two turns at once would hold 16 floats, and spilling costs more
+        let f = optimized(
+            "use math\nstruct B:\n    x: float\n    y: float\n    z: float\n    vx: float\n    \
+             vy: float\n    vz: float\n    m: float\n\
+             fn f(bs: list[B], dt: float) -> list[B]:\n    \
+             for i in range(bs.len()):\n        for j in range(i + 1, bs.len()):\n            \
+             dx = bs[i].x - bs[j].x\n            dy = bs[i].y - bs[j].y\n            \
+             dz = bs[i].z - bs[j].z\n            d2 = dx * dx + dy * dy + dz * dz\n            \
+             mag = dt / (d2 * math.sqrt(d2))\n            mj = bs[j].m * mag\n            \
+             bs[i].vx -= dx * mj\n            bs[i].vy -= dy * mj\n            bs[i].vz -= dz * mj\n            \
+             mi = bs[i].m * mag\n            bs[j].vx += dx * mi\n            bs[j].vy += dy * mi\n            \
+             bs[j].vz += dz * mi\n    ret bs\n",
+            "f",
+        );
+        assert_eq!(pairs(&f), (0, 0), "{f}");
+        // the same loop with one coordinate fits
+        let f = optimized(
+            "use math\nstruct B:\n    x: float\n    vx: float\n    m: float\n\
+             fn f(bs: list[B], dt: float) -> list[B]:\n    \
+             for i in range(bs.len()):\n        for j in range(i + 1, bs.len()):\n            \
+             dx = bs[i].x - bs[j].x\n            d2 = dx * dx\n            \
+             mag = dt / (d2 * math.sqrt(d2))\n            bs[i].vx -= dx * bs[j].m * mag\n            \
+             bs[j].vx += dx * bs[i].m * mag\n    ret bs\n",
+            "f",
+        );
+        assert_eq!(pairs(&f), (1, 1), "{f}");
     }
 
     #[test]
@@ -3240,5 +3531,306 @@ mod tests {
         let functions = optimized_program(source, Options::default());
         let show = &functions["show"];
         assert_eq!(count(show, is_checked_read), (0, 0), "{show}");
+    }
+
+    fn is_count(inst: &Inst) -> bool {
+        matches!(inst, Inst::Retain { .. } | Inst::Release { .. })
+    }
+
+    #[test]
+    fn a_loop_over_strings_it_only_reads_counts_nothing() {
+        let source = "fn longest(words: list[str]) -> int:\n    best = 0\n    for w in words:\n        \
+                      if w.len() > best:\n            best = w.len()\n    ret best\n\
+                      fn total(xs: list[list[int]]) -> int:\n    t = 0\n    \
+                      for i in range(xs.len()):\n        row = xs[i]\n        t += row.len() + row[0]\n    \
+                      ret t\n";
+        for name in ["longest", "total"] {
+            let f = optimized(source, name);
+            assert_eq!(count(&f, is_count), (0, 0), "{f}");
+        }
+    }
+
+    #[test]
+    fn an_element_held_while_anything_could_free_it_keeps_its_count() {
+        // a call, a change of the list, and the end of the list it came from
+        let source = "fn show(words: list[str]) -> int:\n    t = 0\n    for w in words:\n        \
+                      print(w)\n        t += w.len()\n    ret t\n\
+                      fn swap(words: list[str]) -> int:\n    w = words[0]\n    words[0] = \"b\"\n    \
+                      ret w.len() + words.len()\n\
+                      fn fresh(n: int) -> int:\n    w = [str(n)][0]\n    ret w.len()\n";
+        for name in ["show", "swap", "fresh"] {
+            let f = optimized(source, name);
+            let (inside, outside) = count(&f, |inst| matches!(inst, Inst::Retain { .. }));
+            assert!(inside + outside > 0, "{f}");
+        }
+    }
+
+    #[test]
+    fn a_parameter_the_function_lets_go_of_keeps_its_counts() {
+        // `xs` is changed, so the caller gives it a reference that the function releases
+        let source = "fn f(xs: list[int]) -> int:\n    xs.append(1)\n    t = 0\n    for x in xs:\n        \
+                      t += x\n    ret t\n";
+        let f = optimized(source, "f");
+        let releases = count(&f, |inst| matches!(inst, Inst::Release { .. }));
+        assert!(releases.0 + releases.1 > 0, "{f}");
+    }
+
+    const TREE: &str = "enum tree:\n    leaf(int)\n    node(tree, tree)\n\
+                        fn depth(t: tree) -> int:\n    match t:\n        case tree.leaf(n):\n            \
+                        ret 1\n        case tree.node(l, r):\n            ret 1 + depth(l)\n";
+
+    fn is_stack_enum(inst: &Inst) -> bool {
+        matches!(inst, Inst::StackEnum { .. })
+    }
+
+    fn is_enum_new(inst: &Inst) -> bool {
+        matches!(
+            inst,
+            Inst::Call {
+                callee: Callee::Runtime("stone.enum_new"),
+                ..
+            }
+        )
+    }
+
+    #[test]
+    fn a_value_made_and_matched_in_a_loop_lives_on_the_stack() {
+        let source = format!(
+            "{TREE}fn pairs(n: int) -> int:\n    t = 0\n    for i in range(n):\n        \
+             x = tree.node(tree.leaf(i), tree.leaf(i + 1))\n        match x:\n            \
+             case tree.node(l, r):\n                t += 1\n            case tree.leaf(v):\n                \
+             t += v\n    ret t\n"
+        );
+        let f = optimized(&source, "pairs");
+        // the leaves are stored in the node, so only the node moves
+        assert_eq!(count(&f, is_stack_enum), (1, 0), "{f}");
+        assert_eq!(count(&f, is_enum_new), (2, 0), "{f}");
+    }
+
+    #[test]
+    fn a_value_that_leaves_the_function_stays_on_the_heap() {
+        let source = format!(
+            "{TREE}fn make(i: int) -> tree:\n    ret tree.leaf(i)\n\
+             fn store(n: int) -> int:\n    xs = [tree.leaf(0)]\n    for i in range(n):\n        \
+             xs.append(tree.leaf(i))\n    ret xs.len()\n\
+             fn give(n: int) -> int:\n    t = 0\n    for i in range(n):\n        \
+             t += depth(tree.leaf(i))\n    ret t\n"
+        );
+        for name in ["make", "store", "give"] {
+            let f = optimized(&source, name);
+            assert_eq!(count(&f, is_stack_enum), (0, 0), "{f}");
+        }
+    }
+
+    #[test]
+    fn a_value_still_needed_when_it_is_made_again_stays_on_the_heap() {
+        // each turn's value is read in the next turn, while the next is made
+        let source = format!(
+            "{TREE}fn chain(n: int) -> int:\n    prev = tree.leaf(0)\n    t = 0\n    \
+             for i in range(n):\n        x = tree.leaf(i)\n        match prev:\n            \
+             case tree.leaf(v):\n                t += v\n            case tree.node(l, r):\n                \
+             t += 1\n        prev = x\n    ret t\n"
+        );
+        let f = optimized(&source, "chain");
+        assert_eq!(count(&f, is_enum_new).0, 1, "{f}");
+        // the first, made before the loop, is gone before the loop makes another
+        assert_eq!(count(&f, is_stack_enum), (0, 1), "{f}");
+    }
+
+    const BUILD: &str = "enum tree:\n    leaf\n    node(tree, tree)\n\
+                         fn make(d: int) -> tree:\n    if d == 0:\n        \
+                         ret tree.node(tree.leaf, tree.leaf)\n    \
+                         ret tree.node(make(d - 1), make(d - 1))\n\
+                         fn check(t: tree) -> int:\n    match t:\n        case tree.leaf:\n            \
+                         ret 0\n        case tree.node(l, r):\n            \
+                         ret 1 + check(l) + check(r)\n";
+
+    fn calls_runtime(label: &'static str) -> impl Fn(&Inst) -> bool {
+        move |inst| matches!(inst, Inst::Call { callee: Callee::Runtime(found), .. } if *found == label)
+    }
+
+    fn total(counts: (usize, usize)) -> usize {
+        counts.0 + counts.1
+    }
+
+    #[test]
+    fn a_tree_made_for_one_statement_is_made_in_a_region() {
+        let source = format!(
+            "{BUILD}fn total(n: int) -> int:\n    t = 0\n    for i in range(n):\n        \
+             t += check(make(4))\n    ret t\n"
+        );
+        let program = optimized_program(&source, Options::default());
+        let f = &program["total"];
+        assert_eq!(called(f), ["make..0region", "check"], "{f}");
+        assert_eq!(count(f, calls_runtime("stone.region_begin")), (1, 0), "{f}");
+        assert_eq!(count(f, calls_runtime("stone.region_end")), (1, 0), "{f}");
+        assert_eq!(
+            total(count(f, |inst| matches!(inst, Inst::Release { .. }))),
+            0
+        );
+        // the copy makes its values in the region and counts none of them
+        let copy = &program["make..0region"];
+        assert!(called(copy).iter().all(|label| label == "make..0region"));
+        assert_eq!(total(count(copy, calls_runtime("stone.region_enum"))), 2);
+        assert_eq!(total(count(copy, is_enum_new)), 0);
+        let counting = |inst: &Inst| matches!(inst, Inst::Retain { .. } | Inst::Release { .. });
+        assert_eq!(total(count(copy, counting)), 0, "{copy}");
+        // nothing calls the original any more
+        assert!(!program.contains_key("make"));
+    }
+
+    #[test]
+    fn a_tree_that_outlives_its_statement_stays_on_the_heap() {
+        let cases = [
+            // the list keeps it
+            "fn keep(n: int) -> int:\n    xs = [make(1)]\n    xs.append(make(n))\n    \
+             ret xs.len()\n",
+            // what it returns is part of its argument
+            "fn first(t: tree) -> tree:\n    match t:\n        case tree.leaf:\n            \
+             ret t\n        case tree.node(l, _r):\n            ret l\n\
+             fn keep(n: int) -> int:\n    ret check(first(make(n)))\n",
+            // the tree it builds holds its argument
+            "fn grow(t: tree, d: int) -> tree:\n    if d == 0:\n        ret t\n    \
+             ret tree.node(grow(t, d - 1), tree.leaf)\n\
+             fn keep(n: int) -> int:\n    ret check(grow(make(1), n))\n",
+            // it lets go of a tree it made, which would stay in the region
+            "fn waste(d: int) -> tree:\n    _a = make(d)\n    ret make(d)\n\
+             fn keep(n: int) -> int:\n    ret check(waste(n))\n",
+        ];
+        for case in cases {
+            let program = optimized_program(&format!("{BUILD}{case}"), Options::default());
+            let f = &program["keep"];
+            assert_eq!(
+                total(count(f, calls_runtime("stone.region_begin"))),
+                0,
+                "{f}"
+            );
+        }
+    }
+
+    /// A sieve's list, which holds only 0 and 1 and never leaves `count`.
+    const SIEVE: &str = "fn count(n: int) -> int:\n    flags = []\n    for i in range(n):\n        \
+                         flags.append(1)\n    flags[0] = 0\n    p = 2\n    while p * p < n:\n        \
+                         if flags[p] == 1:\n            m = p * p\n            while m < n:\n                \
+                         flags[m] = 0\n                m += p\n        p += 1\n    total = 0\n    \
+                         for i in range(n):\n        total += flags[i]\n    ret total\n";
+
+    /// Returns whether `inst` reads or writes the slots of a list, rather than its bytes.
+    fn reads_slots(inst: &Inst) -> bool {
+        matches!(
+            inst,
+            Inst::ListLoad { .. }
+                | Inst::ListStore { .. }
+                | Inst::ListGet { .. }
+                | Inst::ListSet { .. }
+                | Inst::ListUnique { .. }
+                | Inst::DataGet { bytes: false, .. }
+                | Inst::DataSet { bytes: false, .. }
+                | Inst::IntSum { bytes: false, .. }
+        )
+    }
+
+    #[test]
+    fn a_list_of_zeros_and_ones_keeps_a_byte_for_each() {
+        let f = optimized(SIEVE, "count");
+        assert_eq!(
+            total(count(&f, calls_runtime("stone.byte_list_new"))),
+            1,
+            "{f}"
+        );
+        assert_eq!(total(count(&f, calls_runtime("stone.list_new"))), 0, "{f}");
+        assert_eq!(
+            total(count(&f, calls_runtime("stone.byte_list_append"))),
+            1,
+            "{f}"
+        );
+        assert_eq!(
+            total(count(&f, calls_runtime("stone.byte_list_reserve"))),
+            1,
+            "{f}"
+        );
+        assert_eq!(total(count(&f, reads_slots)), 0, "{f}");
+        let bytes = |inst: &Inst| matches!(inst, Inst::DataGet { bytes: true, .. });
+        assert!(total(count(&f, bytes)) >= 2, "{f}");
+        let stores = |inst: &Inst| matches!(inst, Inst::DataSet { bytes: true, .. });
+        assert!(total(count(&f, stores)) >= 2, "{f}");
+        let sums = |inst: &Inst| matches!(inst, Inst::IntSum { bytes: true, .. });
+        assert_eq!(total(count(&f, sums)), 1, "{f}");
+    }
+
+    #[test]
+    fn bools_and_values_the_facts_bound_fit_in_a_byte() {
+        let cases = [
+            "fn keep(n: int) -> int:\n    xs = []\n    for i in range(n):\n        \
+             xs.append(i < 5)\n    xs[0] = false\n    t = 0\n    for i in range(n):\n        \
+             if xs[i]:\n            t += 1\n    ret t\n",
+            // a `for` loop holds it too, but nothing makes it unique
+            "fn keep(n: int) -> int:\n    xs = [1, 0, 1]\n    t = 0\n    for x in xs:\n        \
+             t += x\n    ret t + n\n",
+            "fn keep(n: int) -> int:\n    xs = [0, 1, 255]\n    for i in range(200):\n        \
+             xs.append(i % 7)\n    xs[1] = n & 255\n    ret xs[n] + xs.len()\n",
+        ];
+        for case in cases {
+            let f = optimized(case, "keep");
+            assert_eq!(
+                total(count(&f, calls_runtime("stone.byte_list_new"))),
+                1,
+                "{f}"
+            );
+            assert_eq!(total(count(&f, reads_slots)), 0, "{f}");
+        }
+    }
+
+    #[test]
+    fn a_list_that_may_hold_more_than_a_byte_keeps_its_slots() {
+        let cases = [
+            // a value past a byte
+            "fn keep(n: int) -> int:\n    xs = []\n    for i in range(n):\n        \
+             xs.append(1)\n    xs[0] = 256\n    ret xs[n]\n",
+            // a negative one
+            "fn keep(n: int) -> int:\n    xs = [0, 1]\n    xs.append(-1)\n    ret xs[n]\n",
+            // one the facts bound, but past a byte
+            "fn keep(n: int) -> int:\n    xs = [0, 1]\n    for i in range(n):\n        \
+             xs.append(i % 300)\n    ret xs[1]\n",
+            // one the facts know nothing of
+            "fn keep(n: int) -> int:\n    xs = [0, 1]\n    xs.append(n)\n    ret xs[1]\n",
+            // it leaves the function
+            "fn keep(n: int) -> list[int]:\n    xs = [0, 1]\n    xs.append(1)\n    ret xs\n",
+            // it is printed
+            "fn keep(n: int) -> int:\n    xs = [0, 1]\n    print(xs)\n    ret n\n",
+            // a function reads it
+            "fn sum(xs: list[int]) -> int:\n    ret xs[0]\n\
+             fn keep(n: int) -> int:\n    xs = [0, 1]\n    ret sum(xs) + n\n",
+            // a method that only knows slots changes it
+            "fn keep(n: int) -> int:\n    xs = [0, 1]\n    xs.insert(0, 1)\n    ret xs[n]\n",
+            // another variable shares it
+            "fn keep(n: int) -> int:\n    xs = [0, 1]\n    ys = xs\n    ys.append(1)\n    \
+             ret xs[n] + ys[n]\n",
+            // its elements are floats
+            "fn keep(n: int) -> float:\n    xs = [0.0, 1.0]\n    ret xs[n]\n",
+        ];
+        for case in cases {
+            let program = optimized_program(case, Options::default());
+            let f = &program["keep"];
+            assert_eq!(
+                total(count(f, calls_runtime("stone.byte_list_new"))),
+                0,
+                "{f}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_build_that_verifies_facts_checks_each_byte_it_was_told_fits() {
+        let source = "fn keep(n: int) -> int:\n    xs = [0, 1]\n    for i in range(200):\n        \
+                      xs.append(i % 7)\n    ret xs[n]\n";
+        let f = optimized_with(source, "keep", Options { verify: true });
+        assert_eq!(
+            total(count(&f, calls_runtime("stone.byte_list_new"))),
+            1,
+            "{f}"
+        );
+        // the check before the append, which the build then turns into compares
+        assert!(f.to_string().contains("bytes"), "{f}");
     }
 }

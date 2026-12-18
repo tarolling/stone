@@ -1,0 +1,50 @@
+// string search scans 16 bytes at a time, so these place matches, near misses, and the text's
+// end at every offset from a block's start, and cross a page with a long text
+fn pad(n: int) -> str:
+    s = ""
+    for _ in range(n):
+        s += "x"
+    ret s
+
+// a match at every offset, after bytes equal to the pattern's first
+found = []
+for k in range(40):
+    text = pad(k) + "nnneedle" + pad(3)
+    found.append(text.find("needle").unwrap() - k)
+print(found)
+
+// no match, with the text ending at every offset
+missing = 0
+for k in range(40):
+    text = pad(k) + "needl"
+    if text.find("needle").is_none() and "needle" not in text:
+        missing += 1
+print(missing)
+
+// the pattern's first byte as the text's last byte
+ends = 0
+for k in range(40):
+    if (pad(k) + "n").find("ne").is_none():
+        ends += 1
+print(ends)
+
+// a text longer than a page
+long = pad(5000)
+print(long.find("y"), (long + "y").find("y"), (long + "xy").find("xxy"))
+print(long.count("xx"), (long + "y").split("y").len())
+
+// overlapping candidates
+print("aaaaab".find("aab"), "abababc".find("ababc"), "aaaa".count("aa"))
+
+// text whose bytes are not ASCII; positions count bytes
+word = "héllo wörld, ünïcode ö"
+print(word.find("wö"), word.find("ö"), word.rfind("ö"), word.count("ö"))
+print(word.replace("ö", "o"), word.split("ö"), "ünï" in word, "üni" in word)
+
+// empty patterns and patterns longer than the text
+print("abc".find(""), "".find(""), "abc".count(""), "abc".replace("", "-"))
+print("ab".find("abc"), "".find("a"), "abc" in "ab", "" in "")
+
+// replace and split find every match
+print("a,b,,c,".split(","), "one two  three".replace(" ", "_"))
+print((pad(20) + "," + pad(30) + ",").split(",")[1] == pad(30))

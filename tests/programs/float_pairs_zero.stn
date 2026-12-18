@@ -1,0 +1,13 @@
+// a zero divisor in the second of two turns computed at once fails as that turn would
+use math
+
+fn scaled(xs: list[float]) -> float:
+    t = 0.0
+    for j in range(xs.len()):
+        d = xs[j]
+        t += 1.0 / (d * math.sqrt(d * d))
+    ret t
+
+print(scaled([1.0, 2.0, 4.0]))
+print(scaled([1.0, 2.0, 4.0, 0.0, 8.0]))
+print("never")

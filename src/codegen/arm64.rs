@@ -157,6 +157,9 @@ impl AssemblyGenerator for Arm64Generator {
                 let tasks = self.ctx.uses(&["stone.task_spawn"]);
                 let unique = self.ctx.uses(&["stone.enum_unique"]);
                 builtins::enum_runtime(self, sockets, tasks, unique);
+                if self.ctx.uses(&["stone.region_begin"]) {
+                    builtins::region_runtime(self);
+                }
                 if tasks {
                     let features = crate::codegen::x64::thread::Features {
                         walks: self.ctx.walks_calls(),
@@ -1184,6 +1187,31 @@ mod tests {
         assert!(constant.contains("\tsmulh\t"), "{constant}");
         assert!(!constant.contains("\tsdiv\t"), "{constant}");
         assert!(!constant.contains("division by zero"), "{constant}");
+    }
+
+    #[test]
+    fn a_float_that_crosses_calls_gets_a_vector_register_in_a_loop_that_calls_nothing() {
+        let source = "fn scale(xs: list[float], k: float, m: float) -> float:\n    print(\"start\")\n    \
+                      t = 0.0\n    for x in xs:\n        t += x * k + m\n    print(\"end\")\n    \
+                      ret t * k + m\n\
+                      print(scale([1.0, 2.0], 2.0, 0.5))\n";
+        let scale = function_text(&assemble(source).unwrap(), "scale");
+        // the loop's block, from its label to the next, reads `k`, `m`, and `t` from vector
+        // registers, so it moves no float in from a general register
+        let lines: Vec<&str> = scale.lines().collect();
+        let at = lines
+            .iter()
+            .position(|line| line.contains("\tfmul"))
+            .unwrap();
+        let start = (0..at).rev().find(|&i| lines[i].ends_with(':')).unwrap();
+        let end = (at..lines.len())
+            .find(|&i| lines[i].ends_with(':'))
+            .unwrap_or(lines.len());
+        let body = lines[start..end].join("\n");
+        let moves_in = body
+            .lines()
+            .any(|line| line.contains("\tfmov\td") && line.contains(", x"));
+        assert!(!moves_in, "{scale}");
     }
 
     #[test]

@@ -11,13 +11,12 @@ use super::{ARG_REGS, X64Generator};
 use crate::codegen::context::{
     FALLIBLE_ROUTINES, REDUCE_PIO2, function_label, function_static, global_label, variant_label,
 };
-use crate::codegen::ir::liveness::analyze;
 use crate::codegen::ir::opt::never_negative;
 use crate::codegen::ir::{
     BinOp, BlockId, Callee, Cond, EarlyReturn, FIELDS_OFFSET, Function, Inst, Kernel, Operand,
     RcKind, Rounding, Terminator, VReg, variable_of,
 };
-use crate::codegen::regalloc::{Location, float_vregs, hints, linear_scan, parallel_moves};
+use crate::codegen::regalloc::{Location, allocate, parallel_moves};
 use crate::codegen::thread_block::{CALL_DEPTH, PROBE_FRAME, PROBE_STEP, STACK_SIZE};
 use crate::codegen::{AssemblyGenerator, magic_signed};
 use crate::stdlib::{INDEX_RANGE, MAX_CALL_DEPTH};
@@ -102,6 +101,21 @@ fn dword_reg(reg: &str) -> String {
         format!("{reg}d")
     } else {
         format!("e{}", &reg[1..])
+    }
+}
+
+/// Returns the name of the low byte of the general register `reg`, such as `bl` for `rbx`, `sil`
+/// for `rsi`, or `r12b` for `r12`.
+fn byte_reg(reg: &str) -> String {
+    if reg[1..].starts_with(|c: char| c.is_ascii_digit()) {
+        return format!("{reg}b");
+    }
+    match reg {
+        "rsi" => "sil".to_string(),
+        "rdi" => "dil".to_string(),
+        "rsp" => "spl".to_string(),
+        "rbp" => "bpl".to_string(),
+        _ => format!("{}l", &reg[1..2]),
     }
 }
 
@@ -216,6 +230,9 @@ struct Frame {
     /// How many parameters arrive on the stack, above which the caller reserves room for the
     /// results past [`RESULT_REGS`].
     stack_params: usize,
+    /// How far below `rbp` the room for values made in the frame starts (see
+    /// [`Inst::StackEnum`]), under the saved registers and the spill slots.
+    room: i64,
     /// The vregs that never hold an index counted from the end (see [`never_negative`]).
     natural: HashSet<VReg>,
 }
@@ -274,24 +291,21 @@ impl X64Generator {
 
     /// Allocates registers for `function` and emits it, from its label through its epilogue.
     pub(super) fn emit_function(&mut self, function: &Function) -> Result<(), String> {
-        let liveness = analyze(function);
-        let allocation = linear_scan(
-            &liveness.intervals,
-            &CALLEE_SAVED,
-            &CALLER_SAVED,
-            &VECTOR,
-            &float_vregs(function),
-            &hints(function, &ARG_REGS),
-        );
+        let (function, liveness, allocation) =
+            allocate(function, &CALLEE_SAVED, &CALLER_SAVED, &VECTOR, &ARG_REGS);
+        let function: &Function = &function;
         crate::debug!("{function}");
         crate::debug!("allocation: {:?}", allocation.locations);
 
+        let saved = allocation.used_callee_saved.len();
+        let locals = 8 * allocation.spill_slots as i64 + function.stack_room() as i64;
         let blocks = (0..function.blocks.len())
             .map(|_| self.ctx.new_label("block"))
             .collect();
         let frame = Frame {
             locations: allocation.locations,
-            saved: allocation.used_callee_saved.len(),
+            saved,
+            room: 8 * saved as i64 + locals,
             blocks,
             epilogue: self.ctx.new_label("return"),
             is_main: function.name.is_none(),
@@ -326,8 +340,8 @@ impl X64Generator {
         for reg in &allocation.used_callee_saved {
             self.emit(&format!("\tpush\t{reg}"));
         }
-        if allocation.spill_slots > 0 {
-            self.lower_stack(8 * allocation.spill_slots as i64);
+        if locals > 0 {
+            self.lower_stack(locals);
         }
 
         if !frame.is_main && !function.helper {
@@ -512,6 +526,79 @@ impl X64Generator {
         if vectors != Vectors::Sse2 {
             self.emit("\tvzeroupper");
         }
+        self.store(done, "rcx");
+        Ok(())
+    }
+
+    /// Emits an [`Inst::IntSum`]: with SSE2, two slots at a time into `xmm0`; at x86-64 `v3` and
+    /// above, four at a time into `ymm0` (AVX-512 too, since the loop waits on its loads, not its
+    /// adds), then the halves added together. `rcx` counts the slots, `rdx` holds where the
+    /// whole vectors end, and `rax` holds a pointer that was spilled and then the sum. Over a list
+    /// of bytes (`bytes`), each vector is sixteen bytes, which `psadbw` against the zeros in
+    /// `xmm2` adds into the two halves of `xmm1`, at every level.
+    fn int_sum(
+        &mut self,
+        frame: &Frame,
+        [sum, done]: [VReg; 2],
+        data: Operand,
+        from: Operand,
+        to: Operand,
+        bytes: bool,
+    ) -> Result<(), String> {
+        let (sum, done) = (frame.reg(sum)?, frame.reg(done)?);
+        let (data, from, to) = (frame.value(data)?, frame.value(from)?, frame.value(to)?);
+        let wide = self.vectors() != Vectors::Sse2 && !bytes;
+        let lanes = match (bytes, wide) {
+            (true, _) => 16,
+            (false, true) => 4,
+            (false, false) => 2,
+        };
+        let (top, end) = (self.ctx.new_label("sum"), self.ctx.new_label("sum_done"));
+        self.load("rcx", from);
+        self.load("rdx", to);
+        self.emit(match wide {
+            true => "\tvpxor\tymm0, ymm0, ymm0",
+            false => "\tpxor\txmm0, xmm0",
+        });
+        // nothing when `to` is not past `from`, else whole vectors that leave at least one slot;
+        // a count too large to be one wraps negative and adds nothing
+        self.emit("\tcmp\trcx, rdx");
+        self.emit(&format!("\tjge\t{end}"));
+        self.emit("\tsub\trdx, rcx");
+        self.emit("\tsub\trdx, 1");
+        self.emit(&format!("\tand\trdx, -{lanes}"));
+        self.emit(&format!("\tjle\t{end}"));
+        self.emit("\tadd\trdx, rcx");
+        let base = self.base(data, "rax");
+        if bytes {
+            self.emit("\tpxor\txmm2, xmm2");
+        }
+        self.emit(&format!("{top}:"));
+        if bytes {
+            self.emit(&format!("\tmovupd\txmm1, XMMWORD PTR [{base} + rcx]"));
+            self.emit("\tpsadbw\txmm1, xmm2");
+            self.emit("\tpaddq\txmm0, xmm1");
+        } else if wide {
+            self.emit(&format!("\tvmovupd\tymm1, YMMWORD PTR [{base} + rcx * 8]"));
+            self.emit("\tvpaddq\tymm0, ymm0, ymm1");
+        } else {
+            self.emit(&format!("\tmovupd\txmm1, XMMWORD PTR [{base} + rcx * 8]"));
+            self.emit("\tpaddq\txmm0, xmm1");
+        }
+        self.emit(&format!("\tadd\trcx, {lanes}"));
+        self.emit("\tcmp\trcx, rdx");
+        self.emit(&format!("\tjl\t{top}"));
+        self.emit(&format!("{end}:"));
+        if wide {
+            self.emit("\tvextracti128\txmm1, ymm0, 1");
+            self.emit("\tvpaddq\txmm0, xmm0, xmm1");
+            self.emit("\tvzeroupper");
+        }
+        self.emit("\tmovapd\txmm1, xmm0");
+        self.emit("\tunpckhpd\txmm1, xmm1");
+        self.emit("\tpaddq\txmm0, xmm1");
+        self.emit("\tmovq\trax, xmm0");
+        self.store(sum, "rax");
         self.store(done, "rcx");
         Ok(())
     }
@@ -1053,6 +1140,22 @@ impl X64Generator {
                 data,
                 index,
                 offset,
+                bytes: true,
+            } => {
+                let (dst, data, index) =
+                    (frame.reg(*dst)?, frame.value(*data)?, frame.value(*index)?);
+                let byte = self.byte_slot(data, index, *offset);
+                let target = self.target(dst, None);
+                self.emit(&format!("\tmovzx\t{target}, byte ptr {byte}"));
+                self.store(dst, target);
+            }
+
+            Inst::DataGet {
+                dst,
+                data,
+                index,
+                offset,
+                bytes: false,
             } => {
                 let (dst, data, index) =
                     (frame.reg(*dst)?, frame.value(*data)?, frame.value(*index)?);
@@ -1072,14 +1175,20 @@ impl X64Generator {
                 index,
                 value,
                 offset,
+                bytes,
             } => {
                 let (data, index, value) = (
                     frame.value(*data)?,
                     frame.value(*index)?,
                     frame.value(*value)?,
                 );
-                let slot = self.data_slot(data, index, *offset);
-                self.store_qword(&slot, value);
+                if *bytes {
+                    let byte = self.byte_slot(data, index, *offset);
+                    self.store_byte(&byte, value);
+                } else {
+                    let slot = self.data_slot(data, index, *offset);
+                    self.store_qword(&slot, value);
+                }
             }
 
             Inst::DepthCheck => self.depth_check(),
@@ -1407,6 +1516,46 @@ impl X64Generator {
                 self.store(dst, target);
             }
 
+            Inst::IntSum {
+                sum,
+                done,
+                data,
+                from,
+                to,
+                bytes,
+            } => self.int_sum(frame, [*sum, *done], *data, *from, *to, *bytes)?,
+
+            Inst::FloatPair { op, dsts, lhs, rhs } => {
+                let lhs = [frame.value(lhs[0])?, frame.value(lhs[1])?];
+                let rhs = [frame.value(rhs[0])?, frame.value(rhs[1])?];
+                let dsts = [frame.reg(dsts[0])?, frame.reg(dsts[1])?];
+                // lane 0's zero divisor fails first, as its turn came first
+                if *op == Some(BinOp::Div) {
+                    for divisor in rhs {
+                        self.load_xmm("xmm1", divisor);
+                        self.fail_on_float_zero("xmm1");
+                    }
+                }
+                // lane 0 in the low half and lane 1 in the high half of xmm0, and the right
+                // operands likewise in xmm1
+                self.load_xmm("xmm0", lhs[0]);
+                self.load_xmm("xmm1", lhs[1]);
+                self.emit("\tunpcklpd\txmm0, xmm1");
+                match op {
+                    None => self.emit("\tsqrtpd\txmm0, xmm0"),
+                    Some(BinOp::Div | BinOp::DivUnchecked) => {
+                        self.load_xmm("xmm1", rhs[0]);
+                        self.load_xmm("xmm2", rhs[1]);
+                        self.emit("\tunpcklpd\txmm1, xmm2");
+                        self.emit("\tdivpd\txmm0, xmm1");
+                    }
+                    Some(op) => return Err(format!("no pair of float {op:?}")),
+                }
+                self.store_xmm(dsts[0], "xmm0");
+                self.emit("\tunpckhpd\txmm0, xmm0");
+                self.store_xmm(dsts[1], "xmm0");
+            }
+
             Inst::FloatSqrt { dst, src } => {
                 let (dst, src) = (frame.reg(*dst)?, frame.value(*src)?);
                 let result = match dst {
@@ -1567,6 +1716,27 @@ impl X64Generator {
                 let base = self.base(value, "rax");
                 let offset = FIELDS_OFFSET + 8 * *slot as i64;
                 self.store_qword(&format!("[{base} + {offset}]"), src);
+            }
+
+            Inst::StackEnum {
+                dst,
+                tag,
+                kinds,
+                at,
+                ..
+            } => {
+                // the allocator header 0 says it is in a frame, then the count, tag, and kinds
+                let header = frame.room - *at as i64;
+                self.emit(&format!("\tmov\tQWORD PTR [rbp - {header}], 0"));
+                self.emit(&format!("\tmov\tQWORD PTR [rbp - {}], 1", header - 8));
+                let tag = frame.value(*tag)?;
+                self.store_qword(&format!("[rbp - {}]", header - 16), tag);
+                let kinds = Value::Imm(*kinds);
+                self.store_qword(&format!("[rbp - {}]", header - 24), kinds);
+                let dst = frame.reg(*dst)?;
+                let target = self.target(dst, None);
+                self.emit(&format!("\tlea\t{target}, [rbp - {}]", header - 16));
+                self.store(dst, target);
             }
 
             Inst::VariantStatic { dst, tag } => {
@@ -1896,7 +2066,10 @@ impl X64Generator {
                 }
                 match callee {
                     Callee::Runtime("stone.list_append") if dsts.is_empty() => {
-                        self.append_inline();
+                        self.append_inline(false);
+                    }
+                    Callee::Runtime("stone.byte_list_append") if dsts.is_empty() => {
+                        self.append_inline(true);
                     }
                     _ => self.emit(&format!("\tcall\t{label}")),
                 }
@@ -1983,19 +2156,24 @@ impl X64Generator {
     }
 
     /// Appends the slot in `rsi` to the list in `rdi` without a call when it has room, and calls
-    /// `stone.list_append` to grow it otherwise. This uses `rax` and `rcx`.
-    fn append_inline(&mut self) {
+    /// `stone.list_append` to grow it otherwise, or for a list of bytes (`bytes`) the low byte of
+    /// `rsi` and `stone.byte_list_append`. This uses `rax` and `rcx`.
+    fn append_inline(&mut self, bytes: bool) {
         let grow = self.ctx.new_label("append_grow");
         let done = self.ctx.new_label("appended");
         self.emit("\tmov\trax, QWORD PTR [rdi]");
         self.emit("\tcmp\trax, QWORD PTR [rdi + 8]"); // the capacity
         self.emit(&format!("\tjge\t{grow}"));
         self.emit("\tmov\trcx, QWORD PTR [rdi + 16]");
-        self.emit("\tmov\tQWORD PTR [rcx + rax * 8], rsi");
+        let (store, routine) = match bytes {
+            true => ("\tmov\tBYTE PTR [rcx + rax], sil", "stone.byte_list_append"),
+            false => ("\tmov\tQWORD PTR [rcx + rax * 8], rsi", "stone.list_append"),
+        };
+        self.emit(store);
         self.emit("\tinc\tQWORD PTR [rdi]");
         self.emit(&format!("\tjmp\t{done}"));
         self.emit(&format!("{grow}:"));
-        self.emit("\tcall\tstone.list_append");
+        self.emit(&format!("\tcall\t{routine}"));
         self.emit(&format!("{done}:"));
     }
 
@@ -2226,6 +2404,39 @@ impl X64Generator {
             Value::Imm(n) => format!("[{base} + {}]", 8 * (n + offset as i64)),
             _ if offset == 0 => format!("[{base} + {index} * 8]"),
             _ => format!("[{base} + {index} * 8 + {}]", 8 * offset),
+        }
+    }
+
+    /// Returns the memory operand of byte `index + offset` of the list of bytes whose first
+    /// element is at `data`, loading a spilled index into `rcx` and a spilled `data` into `rax`.
+    ///
+    /// For example, `data` in `r8` and `index` in `rsi` give `[r8 + rsi]`.
+    fn byte_slot(&mut self, data: Value, index: Value, offset: usize) -> String {
+        let index = match index {
+            Value::Stack(_) | Value::Xmm(_) => {
+                self.load("rcx", index);
+                Value::Reg("rcx")
+            }
+            _ => index,
+        };
+        let base = self.base(data, "rax");
+        match index {
+            Value::Imm(n) => format!("[{base} + {}]", n + offset as i64),
+            _ if offset == 0 => format!("[{base} + {index}]"),
+            _ => format!("[{base} + {index} + {offset}]"),
+        }
+    }
+
+    /// Writes the low byte of `value` to the memory operand `byte`, through `rdx` unless it is a
+    /// general register or an immediate.
+    fn store_byte(&mut self, byte: &str, value: Value) {
+        match value {
+            Value::Reg(reg) => self.emit(&format!("\tmov\tBYTE PTR {byte}, {}", byte_reg(reg))),
+            Value::Imm(n) => self.emit(&format!("\tmov\tBYTE PTR {byte}, {}", n as u8)),
+            _ => {
+                self.load("rdx", value);
+                self.emit(&format!("\tmov\tBYTE PTR {byte}, dl"));
+            }
         }
     }
 

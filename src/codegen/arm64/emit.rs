@@ -16,13 +16,12 @@ use crate::codegen::asm::arm64::{float_imm, logical_imm};
 use crate::codegen::context::{
     FALLIBLE_ROUTINES, REDUCE_PIO2, function_label, function_static, global_label, variant_label,
 };
-use crate::codegen::ir::liveness::analyze;
 use crate::codegen::ir::opt::never_negative;
 use crate::codegen::ir::{
     BinOp, BlockId, Callee, Cond, EarlyReturn, FIELDS_OFFSET, Function, Inst, Kernel, Operand,
     RcKind, Rounding, Terminator, VReg, variable_of,
 };
-use crate::codegen::regalloc::{Location, float_vregs, hints, linear_scan, parallel_moves};
+use crate::codegen::regalloc::{Location, allocate, parallel_moves};
 use crate::codegen::thread_block::{PROBE_FRAME, PROBE_STEP};
 use crate::codegen::{AssemblyGenerator, magic_signed};
 use crate::stdlib::{INDEX_RANGE, MAX_CALL_DEPTH};
@@ -154,6 +153,9 @@ struct Frame {
     /// The bytes at the bottom of the frame for arguments past the eighth, and results past
     /// [`RESULT_REGS`], of the calls the function makes, below the spill slots.
     outgoing: i64,
+    /// Where the room for values made in the frame starts above `sp` (see [`Inst::StackEnum`]),
+    /// above the spill slots.
+    room: i64,
     blocks: Vec<String>,
     epilogue: String,
     /// How many parameters arrive on the stack, above which the caller has room for the results
@@ -205,15 +207,9 @@ impl Arm64Generator {
 
     /// Allocates registers for `function` and emits it, from its label through its epilogue.
     pub(super) fn emit_function(&mut self, function: &Function) -> Result<(), String> {
-        let liveness = analyze(function);
-        let allocation = linear_scan(
-            &liveness.intervals,
-            &CALLEE_SAVED,
-            &CALLER_SAVED,
-            &VECTOR,
-            &float_vregs(function),
-            &hints(function, &ARG_REGS),
-        );
+        let (function, liveness, allocation) =
+            allocate(function, &CALLEE_SAVED, &CALLER_SAVED, &VECTOR, &ARG_REGS);
+        let function: &Function = &function;
         crate::debug!("{function}");
         crate::debug!("allocation: {:?}", allocation.locations);
 
@@ -231,7 +227,8 @@ impl Arm64Generator {
             .max()
             .unwrap_or(0);
         let outgoing = align16(8 * stack_args as i64);
-        let locals = outgoing + align16(8 * allocation.spill_slots as i64);
+        let room = outgoing + align16(8 * allocation.spill_slots as i64);
+        let locals = room + function.stack_room() as i64;
 
         let blocks = (0..function.blocks.len())
             .map(|_| self.ctx.new_label("block"))
@@ -239,6 +236,7 @@ impl Arm64Generator {
         let frame = Frame {
             locations: allocation.locations,
             outgoing,
+            room,
             blocks,
             epilogue: self.ctx.new_label("return"),
             stack_params: function.params.len().saturating_sub(ARG_REGS.len()),
@@ -1001,6 +999,23 @@ impl Arm64Generator {
                 data,
                 index,
                 offset,
+                bytes: true,
+            } => {
+                let (dst, data, index) =
+                    (frame.reg(*dst)?, frame.value(*data)?, frame.value(*index)?);
+                let byte = self.byte_slot(data, index, *offset);
+                let target = self.target(dst);
+                // a byte load into the low half clears the rest
+                self.emit(&format!("\tldrb\tw{}, {byte}", &target[1..]));
+                self.store(dst, target);
+            }
+
+            Inst::DataGet {
+                dst,
+                data,
+                index,
+                offset,
+                bytes: false,
             } => {
                 let (dst, data, index) =
                     (frame.reg(*dst)?, frame.value(*data)?, frame.value(*index)?);
@@ -1018,6 +1033,27 @@ impl Arm64Generator {
                 index,
                 value,
                 offset,
+                bytes: true,
+            } => {
+                let (data, index, value) = (
+                    frame.value(*data)?,
+                    frame.value(*index)?,
+                    frame.value(*value)?,
+                );
+                let byte = self.byte_slot(data, index, *offset);
+                let reg = match self.operand(value, "x16") {
+                    "xzr" => "wzr".to_string(),
+                    reg => format!("w{}", &reg[1..]),
+                };
+                self.emit(&format!("\tstrb\t{reg}, {byte}"));
+            }
+
+            Inst::DataSet {
+                data,
+                index,
+                value,
+                offset,
+                bytes: false,
             } => {
                 let (data, index, value) = (
                     frame.value(*data)?,
@@ -1426,6 +1462,33 @@ impl Arm64Generator {
                 self.emit(&format!("\tstr\t{reg}, [{base}, #{offset}]"));
             }
 
+            Inst::StackEnum {
+                dst,
+                tag,
+                kinds,
+                at,
+                ..
+            } => {
+                // the allocator header 0 says it is in a frame, then the count, tag, and kinds
+                let header = frame.room + *at as i64;
+                if fits_arith(header) {
+                    self.emit(&format!("\tadd\tx16, sp, #{header}"));
+                } else {
+                    self.mov_imm("x17", header);
+                    self.emit("\tadd\tx16, sp, x17");
+                }
+                self.emit("\tmov\tx17, #1");
+                self.emit("\tstp\txzr, x17, [x16]");
+                self.load("x17", frame.value(*tag)?);
+                self.emit("\tstr\tx17, [x16, #16]");
+                self.mov_imm("x17", *kinds);
+                self.emit("\tstr\tx17, [x16, #24]");
+                let dst = frame.reg(*dst)?;
+                let target = self.target(dst);
+                self.emit(&format!("\tadd\t{target}, x16, #{FIELDS_OFFSET}"));
+                self.store(dst, target);
+            }
+
             Inst::VariantStatic { dst, tag } => {
                 let dst = frame.reg(*dst)?;
                 let target = self.target(dst);
@@ -1631,6 +1694,85 @@ impl Arm64Generator {
                 self.store(dst, "x9");
             }
 
+            Inst::IntSum {
+                sum,
+                done,
+                data,
+                from,
+                to,
+                bytes,
+            } => {
+                // two slots at a time into v16, which holds no vreg; x9 counts the slots, x10
+                // holds where the whole pairs end, and x17 points at the next pair; over bytes,
+                // sixteen at a time, which `uaddlv` adds into the low lane of v17
+                let (lanes, scale) = if *bytes { (16, "") } else { (2, ", lsl #3") };
+                let (sum, done) = (frame.reg(*sum)?, frame.reg(*done)?);
+                let (data, from, to) =
+                    (frame.value(*data)?, frame.value(*from)?, frame.value(*to)?);
+                let (top, end) = (self.ctx.new_label("sum"), self.ctx.new_label("sum_done"));
+                self.load("x9", from);
+                self.load("x10", to);
+                self.emit("\teor\tv16.16b, v16.16b, v16.16b");
+                // nothing when `to` is not past `from`, else whole pairs that leave at least one
+                // slot; a count too large to be one wraps negative and adds nothing
+                self.emit("\tcmp\tx9, x10");
+                self.emit(&format!("\tb.ge\t{end}"));
+                self.emit("\tsub\tx10, x10, x9");
+                self.emit("\tsub\tx10, x10, #1");
+                self.emit(&format!("\tands\tx10, x10, #-{lanes}"));
+                self.emit(&format!("\tb.le\t{end}"));
+                self.emit("\tadd\tx10, x10, x9");
+                let base = self.base(data, "x11");
+                self.emit(&format!("\tadd\tx17, {base}, x9{scale}"));
+                self.emit(&format!("{top}:"));
+                self.emit("\tldr\tq17, [x17]");
+                if *bytes {
+                    // writing the low lane clears the rest of the register
+                    self.emit("\tuaddlv\th17, v17.16b");
+                }
+                self.emit("\tadd\tv16.2d, v16.2d, v17.2d");
+                self.emit("\tadd\tx17, x17, #16");
+                self.emit(&format!("\tadd\tx9, x9, #{lanes}"));
+                self.emit("\tcmp\tx9, x10");
+                self.emit(&format!("\tb.lt\t{top}"));
+                self.emit(&format!("{end}:"));
+                self.emit("\taddp\td16, v16.2d");
+                self.emit("\tfmov\tx11, d16");
+                self.store(sum, "x11");
+                self.store(done, "x9");
+            }
+
+            Inst::FloatPair { op, dsts, lhs, rhs } => {
+                let lhs = [frame.value(lhs[0])?, frame.value(lhs[1])?];
+                let rhs = [frame.value(rhs[0])?, frame.value(rhs[1])?];
+                let dsts = [frame.reg(dsts[0])?, frame.reg(dsts[1])?];
+                // lane 0's zero divisor fails first, as its turn came first
+                if *op == Some(BinOp::Div) {
+                    for divisor in rhs {
+                        self.load_float("d1", divisor);
+                        self.fail_on_float_zero("d1");
+                    }
+                }
+                // lane 0 in the low half and lane 1 in the high half of v0, and the right
+                // operands likewise in v1
+                self.load_float("d0", lhs[0]);
+                self.load_float("d2", lhs[1]);
+                self.emit("\tins\tv0.d[1], v2.d[0]");
+                match op {
+                    None => self.emit("\tfsqrt\tv0.2d, v0.2d"),
+                    Some(BinOp::Div | BinOp::DivUnchecked) => {
+                        self.load_float("d1", rhs[0]);
+                        self.load_float("d2", rhs[1]);
+                        self.emit("\tins\tv1.d[1], v2.d[0]");
+                        self.emit("\tfdiv\tv0.2d, v0.2d, v1.2d");
+                    }
+                    Some(op) => return Err(format!("no pair of float {op:?}")),
+                }
+                self.emit("\tdup\td1, v0.d[1]");
+                self.store_float(dsts[0], "d0");
+                self.store_float(dsts[1], "d1");
+            }
+
             Inst::FloatSqrt { dst, src } => {
                 let (dst, src) = (frame.reg(*dst)?, frame.value(*src)?);
                 let src = self.float_operand(src, "d0");
@@ -1739,7 +1881,10 @@ impl Arm64Generator {
                 match callee {
                     Callee::Value(_) => self.emit(&format!("\tblr\t{label}")),
                     Callee::Runtime("stone.list_append") if dsts.is_empty() => {
-                        self.append_inline();
+                        self.append_inline(false);
+                    }
+                    Callee::Runtime("stone.byte_list_append") if dsts.is_empty() => {
+                        self.append_inline(true);
                     }
                     _ => self.emit(&format!("\tbl\t{label}")),
                 }
@@ -1894,20 +2039,25 @@ impl Arm64Generator {
     }
 
     /// Appends the slot in `x1` to the list in `x0` without a call when it has room, and calls
-    /// `stone.list_append` to grow it otherwise. This uses `x9` and `x10`.
-    fn append_inline(&mut self) {
+    /// `stone.list_append` to grow it otherwise, or for a list of bytes (`bytes`) the low byte of
+    /// `x1` and `stone.byte_list_append`. This uses `x9` and `x10`.
+    fn append_inline(&mut self, bytes: bool) {
         let grow = self.ctx.new_label("append_grow");
         let done = self.ctx.new_label("appended");
         self.emit("\tldp\tx9, x10, [x0]"); // length and capacity
         self.emit("\tcmp\tx9, x10");
         self.emit(&format!("\tb.ge\t{grow}"));
         self.emit("\tldr\tx10, [x0, #16]");
-        self.emit("\tstr\tx1, [x10, x9, lsl #3]");
+        let (store, routine) = match bytes {
+            true => ("\tstrb\tw1, [x10, x9]", "stone.byte_list_append"),
+            false => ("\tstr\tx1, [x10, x9, lsl #3]", "stone.list_append"),
+        };
+        self.emit(store);
         self.emit("\tadd\tx9, x9, #1");
         self.emit("\tstr\tx9, [x0]");
         self.emit(&format!("\tb\t{done}"));
         self.emit(&format!("{grow}:"));
-        self.emit("\tbl\tstone.list_append");
+        self.emit(&format!("\tbl\t{routine}"));
         self.emit(&format!("{done}:"));
     }
 
@@ -2013,6 +2163,29 @@ impl Arm64Generator {
         }
         self.emit(&format!("\tadd\tx17, {base}, #{}", 8 * offset));
         format!("[x17, {index}, lsl #3]")
+    }
+
+    /// Returns the memory operand of byte `index + offset` of the list of bytes whose first
+    /// element is at `data`, loading a spilled `data` into `x17` and a spilled index into `x11`.
+    ///
+    /// For example, `data` in `x19` and `index` in `x20` give `[x19, x20]`.
+    fn byte_slot(&mut self, data: Value, index: Value, offset: usize) -> String {
+        let base = self.base(data, "x17");
+        let index = match index {
+            Value::Imm(n) if (0..4096).contains(&(n + offset as i64)) => {
+                return format!("[{base}, #{}]", n + offset as i64);
+            }
+            Value::Reg(reg) => reg,
+            _ => {
+                self.load("x11", index);
+                "x11"
+            }
+        };
+        if offset == 0 {
+            return format!("[{base}, {index}]");
+        }
+        self.emit(&format!("\tadd\tx17, {base}, #{offset}"));
+        format!("[x17, {index}]")
     }
 
     /// Jumps to the `division by zero` failure if the float divisor in `float` is 0.0 or -0.0, as

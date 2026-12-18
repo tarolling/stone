@@ -547,24 +547,28 @@ impl<'a> Writer<'a> {
                 data,
                 index,
                 offset,
+                bytes,
             } => {
                 self.byte(27);
                 self.vreg(*dst);
                 self.operand(*data);
                 self.operand(*index);
                 self.usize(*offset);
+                self.bool(*bytes);
             }
             Inst::DataSet {
                 data,
                 index,
                 value,
                 offset,
+                bytes,
             } => {
                 self.byte(28);
                 self.operand(*data);
                 self.operand(*index);
                 self.operand(*value);
                 self.usize(*offset);
+                self.bool(*bytes);
             }
             Inst::Packed {
                 done,
@@ -679,6 +683,49 @@ impl<'a> Writer<'a> {
                 self.vregs(dsts);
                 self.callee(callee);
                 self.operands(args);
+            }
+            Inst::FloatPair { op, dsts, lhs, rhs } => {
+                self.byte(46);
+                self.bool(op.is_some());
+                if let Some(op) = op {
+                    self.bin_op(*op);
+                }
+                for &dst in dsts {
+                    self.vreg(dst);
+                }
+                for &operand in lhs.iter().chain(rhs) {
+                    self.operand(operand);
+                }
+            }
+            Inst::IntSum {
+                sum,
+                done,
+                data,
+                from,
+                to,
+                bytes,
+            } => {
+                self.byte(47);
+                self.vreg(*sum);
+                self.vreg(*done);
+                for operand in [data, from, to] {
+                    self.operand(*operand);
+                }
+                self.bool(*bytes);
+            }
+            Inst::StackEnum {
+                dst,
+                tag,
+                kinds,
+                slots,
+                at,
+            } => {
+                self.byte(48);
+                self.vreg(*dst);
+                self.operand(*tag);
+                self.operand(Operand::Imm(*kinds));
+                self.usize(*slots);
+                self.usize(*at);
             }
         }
     }
@@ -1234,12 +1281,14 @@ impl<'a> Reader<'a> {
                 data: self.operand()?,
                 index: self.operand()?,
                 offset: self.usize()?,
+                bytes: self.bool()?,
             },
             28 => Inst::DataSet {
                 data: self.operand()?,
                 index: self.operand()?,
                 value: self.operand()?,
                 offset: self.usize()?,
+                bytes: self.bool()?,
             },
             29 => Inst::Packed {
                 done: self.vreg()?,
@@ -1327,6 +1376,34 @@ impl<'a> Reader<'a> {
                 dsts: self.vregs()?,
                 callee: self.callee()?,
                 args: self.operands()?,
+            },
+            46 => {
+                let op = match self.bool()? {
+                    true => Some(self.bin_op()?),
+                    false => None,
+                };
+                let dsts = [self.vreg()?, self.vreg()?];
+                let lhs = [self.operand()?, self.operand()?];
+                let rhs = [self.operand()?, self.operand()?];
+                Inst::FloatPair { op, dsts, lhs, rhs }
+            }
+            47 => Inst::IntSum {
+                sum: self.vreg()?,
+                done: self.vreg()?,
+                data: self.operand()?,
+                from: self.operand()?,
+                to: self.operand()?,
+                bytes: self.bool()?,
+            },
+            48 => Inst::StackEnum {
+                dst: self.vreg()?,
+                tag: self.operand()?,
+                kinds: match self.operand()? {
+                    Operand::Imm(kinds) => kinds,
+                    Operand::Reg(_) => return None,
+                },
+                slots: self.usize()?,
+                at: self.usize()?,
             },
             _ => return None,
         })

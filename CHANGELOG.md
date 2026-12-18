@@ -82,6 +82,38 @@ changelog in `editors/vscode/CHANGELOG.md`. The format follows
   left out unused library functions, along with any runtime routines only they needed.
 - A method that changes `self` through a trait value changes the value in place when nothing
   else holds it, instead of making a new object each call.
+- A loop whose test bounds how many times it turns, and that appends to a list on every turn,
+  gives the list room for all of it before it starts, in built programs, and checks once before
+  the loop, rather than on every turn, that nothing else holds the list.
+- A loop whose turns each take a square root or divide floats, and whose next turn needs nothing
+  the turn before changes, computes two turns at once in built programs when both turns' floats
+  fit in registers: both square roots in one instruction, then both divisions, each rounded on
+  its own, so results stay the same bits and a division by zero still fails. A long loop of them
+  runs about 1.4 times as fast. `nbody` is unchanged, since two of its turns need more registers.
+- A loop that sums a list of ints, such as `for x in xs: t += x`, adds two elements at a time in
+  built programs (four with AVX2), then the last few one at a time. Ints wrap, so the sum is the
+  same. A sum of floats still adds in order.
+- `==` and `!=` on lists of ints, bools, or floats, tuples and structs of ints and bools
+  included, compare several slots at a time in built programs, stopping at the first group that
+  differs.
+  Floats still compare as floats, so a list holding nan is not equal to itself.
+- `find`, `in`, `count`, `replace`, and `split` with a separator search 16 bytes at a time in
+  built programs, comparing the rest of the pattern only where its first byte appears.
+- A variable that only reads elements of a list, such as a `for` loop's variable over a list of
+  strings, no longer counts references to them in built programs while nothing that could free
+  them runs, and neither does a loop over a list the function borrowed.
+- A loop that calls nothing keeps values that live across calls elsewhere in registers in built
+  programs, floats in vector registers, rather than reading them from memory or moving them into
+  vector registers on every turn.
+- A value of an enum that holds itself, such as a tree node, lives in the frame of the function
+  that makes it in built programs when the function only reads it and lets go of it, never
+  storing it, passing it to a call, or returning it, so it costs no allocation.
+- A tree that a call builds from numbers alone for one statement, which the rest of the statement
+  only reads, is made in a region in built programs and given back at once when the statement
+  ends, rather than freed node by node, so `binary_trees` runs about 1.5 times as fast.
+- A list that never leaves its function and only ever holds numbers from 0 to 255, such as a
+  sieve's flags, keeps one byte for each element in built programs rather than eight, so
+  `sieve` uses an eighth of the memory and does its work about 4.5 times as fast.
 
 ### Removed
 

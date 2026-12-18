@@ -642,6 +642,23 @@ fn branch(word: u32, kind: FixupKind, target: &str) -> Result<Word> {
     Ok((word, Some((kind, label(target)?))))
 }
 
+/// Parses one of the two doubles of a vector register, returning the register and the index,
+/// such as 16 and 1 from `v16.d[1]`.
+fn lane(text: &str) -> Result<(u32, u32)> {
+    text.strip_prefix('v')
+        .and_then(|rest| rest.split_once(".d["))
+        .and_then(|(num, index)| {
+            let num = num.parse::<u32>().ok().filter(|num| *num < 32)?;
+            let index = index
+                .strip_suffix(']')?
+                .parse::<u32>()
+                .ok()
+                .filter(|i| *i < 2)?;
+            Some((num, index))
+        })
+        .ok_or_else(|| format!("bad register '{text}', expected a v register with .d[0] or .d[1]"))
+}
+
 /// Parses a vector register with the arrangement `arrangement`, such as `v16` from `v16.2d`.
 fn vreg(text: &str, arrangement: &str) -> Result<u32> {
     text.strip_prefix('v')
@@ -657,8 +674,8 @@ fn vreg(text: &str, arrangement: &str) -> Result<u32> {
 ///
 /// These are `ldr`/`str` of a `q` register at `[xN]`, the `.2d` forms of `fadd`, `fsub`,
 /// `fmul`, `fdiv`, `add`, `sub`, `fneg`, `neg`, `dup` from an x register, and `fcmeq` with
-/// `#0.0`, `addp` into a d register, and `mov`, `and`, `orr`, and `eor` of whole `.16b`
-/// registers.
+/// `#0.0`, `addp` into a d register, `uaddlv` of `.16b` into an h register, and `mov`, `and`,
+/// `orr`, and `eor` of whole `.16b` registers.
 fn vector(mnemonic: &str, operands: &[&str]) -> Option<Result<u32>> {
     let first = operands.first()?;
     let q = first
@@ -666,7 +683,7 @@ fn vector(mnemonic: &str, operands: &[&str]) -> Option<Result<u32>> {
         .is_some_and(|num| num.parse::<u32>().is_ok());
     let is_vector = q || (first.starts_with('v') && first.contains('.'));
     // a scalar fneg takes d registers
-    let only_vector = matches!(mnemonic, "dup" | "fcmeq" | "addp")
+    let only_vector = matches!(mnemonic, "dup" | "fcmeq" | "addp" | "uaddlv")
         || (mnemonic == "fneg" && !first.starts_with('d'));
     if !is_vector && !only_vector {
         return None;
@@ -728,10 +745,30 @@ fn vector(mnemonic: &str, operands: &[&str]) -> Option<Result<u32>> {
         "add" => three(0x4ee08400),
         "sub" => three(0x6ee08400),
         "fneg" => two(0x6ee0f800),
+        "fsqrt" => two(0x6ee1f800),
+        "ins" => (|| {
+            count(2)?;
+            let (rd, i) = lane(operands[0])?;
+            let (rn, j) = lane(operands[1])?;
+            Ok(0x6e000400 | (i << 4 | 0b1000) << 16 | j << 14 | rn << 5 | rd)
+        })(),
+        "dup" if first.starts_with('d') => (|| {
+            count(2)?;
+            let (rn, i) = lane(operands[1])?;
+            Ok(0x5e000400 | (i << 4 | 0b1000) << 16 | rn << 5 | dreg(first)?.num)
+        })(),
         "neg" => two(0x6ee0b800),
         "and" => bytes(0x4e201c00),
         "orr" => bytes(0x4ea01c00),
         "eor" => bytes(0x6e201c00),
+        "dup" if first.ends_with(".16b") => (|| {
+            count(2)?;
+            let rn = gpr(operands[1])?;
+            if rn.kind != Kind::W {
+                return Err("dup of bytes takes a w register".to_string());
+            }
+            Ok(0x4e010c00 | rn.num << 5 | vreg(first, "16b")?)
+        })(),
         "dup" => (|| {
             count(2)?;
             let rd = d2(operands[0])?;
@@ -741,16 +778,44 @@ fn vector(mnemonic: &str, operands: &[&str]) -> Option<Result<u32>> {
             }
             Ok(0x4e080c00 | rn.num << 5 | rd)
         })(),
+        "fcmeq" if operands.get(2) != Some(&"#0.0") => three(0x4e60e400),
+        // bytes, for a scan of a string
+        "cmeq" if first.ends_with(".16b") => (|| {
+            count(3)?;
+            let b16 = |text: &str| vreg(text, "16b");
+            let (rd, rn) = (b16(operands[0])?, b16(operands[1])?);
+            match operands[2] {
+                "#0" => Ok(0x4e209800 | rn << 5 | rd),
+                rm => Ok(0x6e208c00 | b16(rm)? << 16 | rn << 5 | rd),
+            }
+        })(),
+        "cmeq" => three(0x6ee08c00),
+        // the high half of each 16-bit lane, shifted by 4, which packs a byte comparison into a
+        // 64-bit mask of 4 bits a byte
+        "shrn" => (|| {
+            count(3)?;
+            if operands[2] != "#4" {
+                return Err("shrn shifts by #4".to_string());
+            }
+            Ok(0x0f0c8400 | vreg(operands[1], "8h")? << 5 | vreg(first, "8b")?)
+        })(),
         "fcmeq" => (|| {
             count(3)?;
-            if operands[2] != "#0.0" {
-                return Err("fcmeq compares with #0.0".to_string());
-            }
             Ok(0x4ee0d800 | d2(operands[1])? << 5 | d2(operands[0])?)
         })(),
         "addp" => (|| {
             count(2)?;
             Ok(0x5ef1b800 | d2(operands[1])? << 5 | dreg(operands[0])?.num)
+        })(),
+        // the sum of sixteen bytes, into the low lane of an h register
+        "uaddlv" => (|| {
+            count(2)?;
+            let rd = operands[0]
+                .strip_prefix('h')
+                .and_then(|num| num.parse::<u32>().ok())
+                .filter(|num| *num < 32)
+                .ok_or_else(|| format!("bad register '{}', expected an h register", operands[0]))?;
+            Ok(0x6e303800 | vreg(operands[1], "16b")? << 5 | rd)
         })(),
         "mov" => (|| {
             count(2)?;
@@ -1435,6 +1500,9 @@ mod tests {
     #[test]
     fn moves_and_arithmetic_match_gnu_as() {
         check(&[
+            ("add x16, sp, #0", "910003f0"),
+            ("add x16, sp, #4000", "913e83f0"),
+            ("add x16, sp, x17", "8b3163f0"),
             ("mov x0, x1", "aa0103e0"),
             ("mov w10, w11", "2a0b03ea"),
             ("mov x29, sp", "910003fd"),
@@ -1581,6 +1649,8 @@ mod tests {
     #[test]
     fn loads_and_stores_match_gnu_as() {
         check(&[
+            ("stp xzr, x17, [x16]", "a900461f"),
+            ("ldur x9, [x19, #-16]", "f85f0269"),
             ("ldr x0, [x1]", "f9400020"),
             ("ldr x0, [x1, #8]", "f9400420"),
             ("ldr x0, [x1, #-8]", "f85f8020"),
@@ -1641,8 +1711,41 @@ mod tests {
             ("neg v16.2d, v17.2d", "6ee0ba30"),
             ("dup v16.2d, x0", "4e080c10"),
             ("dup v31.2d, x16", "4e080e1f"),
+            ("fsqrt v0.2d, v0.2d", "6ee1f800"),
+            ("fsqrt v5.2d, v6.2d", "6ee1f8c5"),
+            ("ins v0.d[1], v1.d[0]", "6e180420"),
+            ("ins v0.d[1], v31.d[0]", "6e1807e0"),
+            ("ins v1.d[1], v2.d[0]", "6e180441"),
+            ("ins v3.d[0], v4.d[1]", "6e084483"),
+            ("dup d0, v0.d[1]", "5e180400"),
+            ("dup d17, v0.d[1]", "5e180411"),
+            ("dup d1, v3.d[0]", "5e080461"),
+            ("cmeq v16.2d, v16.2d, v17.2d", "6ef18e10"),
+            ("cmeq v0.2d, v1.2d, v31.2d", "6eff8c20"),
+            ("dup v17.16b, w10", "4e010d51"),
+            ("dup v1.16b, w2", "4e010c41"),
+            ("cmeq v18.16b, v16.16b, #0", "4e209a12"),
+            ("cmeq v16.16b, v16.16b, v17.16b", "6e318e10"),
+            ("shrn v16.8b, v16.8h, #4", "0f0c8610"),
+            ("shrn v2.8b, v3.8h, #4", "0f0c8462"),
+            ("rbit x10, x10", "dac0014a"),
+            ("clz x10, x10", "dac0114a"),
+            ("lsr x10, x10, x11", "9acb254a"),
+            ("add x0, x9, x10, lsr #2", "8b4a0920"),
+            ("and x9, x0, #-16", "927cec09"),
+            ("orr v16.16b, v16.16b, v18.16b", "4eb21e10"),
+            ("fcmeq v16.2d, v16.2d, v17.2d", "4e71e610"),
+            ("fcmeq v3.2d, v4.2d, v5.2d", "4e65e483"),
+            ("add x17, x11, x9, lsl #3", "8b090d71"),
+            ("and x16, x16, #-2", "927ffa10"),
+            ("cmn x11, #2", "b100097f"),
+            ("ands x10, x10, #-2", "f27ff94a"),
+            ("sub x10, x10, #1", "d100054a"),
+            ("eor v16.16b, v16.16b, v16.16b", "6e301e10"),
             ("fcmeq v17.2d, v16.2d, #0.0", "4ee0da11"),
             ("addp d17, v17.2d", "5ef1ba31"),
+            ("uaddlv h17, v17.16b", "6e303a31"),
+            ("uaddlv h0, v31.16b", "6e303be0"),
             ("fmov x16, d17", "9e660230"),
             ("fneg d3, d17", "1e614223"),
             ("fabs d3, d16", "1e60c203"),

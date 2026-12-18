@@ -402,6 +402,34 @@ pub enum Inst {
     FloatAbs { dst: VReg, src: Operand },
     /// The correctly rounded square root of a float, which is nan for a negative one.
     FloatSqrt { dst: VReg, src: Operand },
+    /// Two float operations of one kind side by side in one vector register, which only the
+    /// optimizer's `pair` pass writes: the square roots of `lhs` when `op` is `None`, else
+    /// `lhs op rhs` for `Div` or `DivUnchecked`, lane 0 into `dsts[0]` and lane 1 into `dsts[1]`.
+    /// Each lane rounds on its own, as the scalar instruction would, and a checked division
+    /// fails for lane 0's zero divisor before lane 1's, as `v4, v9 = fdiv2 [v1, v1], [v3, v8]`.
+    FloatPair {
+        op: Option<BinOp>,
+        dsts: [VReg; 2],
+        lhs: [Operand; 2],
+        rhs: [Operand; 2],
+    },
+    /// The sum of the ints at slots `from` to below `done` of the list whose first element is at
+    /// `data`, added a vector at a time, which only the optimizer's `sum` pass writes: `done` is
+    /// `from` plus the most whole vectors that leave at least one slot below `to`, or `from` when
+    /// `to` is not past it, for the loop that follows, which always runs a turn, to add the rest
+    /// one at a time. Ints wrap, so adding them in any order
+    /// gives the same sum. It is not a call: it uses only scratch registers. For example,
+    /// `v7, v3 = int_sum v6, v3, v4` adds `data[v3]` up to below `v4` and moves `v3` on. Over a
+    /// list of bytes (`bytes`), as in `v7, v3 = byte_sum v6, v3, v4`, each element is a byte
+    /// from 0 to 255 and a vector holds sixteen.
+    IntSum {
+        sum: VReg,
+        done: VReg,
+        data: Operand,
+        from: Operand,
+        to: Operand,
+        bytes: bool,
+    },
     /// A call of a trigonometric function of `math` on floats, as `v3 = sin v2` or
     /// `v5 = atan2 v1, v2`, which only lowering writes: [`trig::share`] computes each value once,
     /// and [`trig::expand`] then replaces each with inline code before inlining, so nothing
@@ -518,20 +546,25 @@ pub enum Inst {
     ListData { dst: VReg, list: Operand },
     /// `dst = data[index + offset]`, an element of the list whose first element is at `data`,
     /// from [`Inst::ListData`], at a slot already known to be in range. Only the optimizer makes
-    /// it, for a list a loop reads without changing where its elements are.
+    /// it, for a list a loop reads without changing where its elements are, and for a list of
+    /// bytes (`bytes`), whose elements are one byte each rather than a slot of eight, which it
+    /// reads from 0 to 255, as in `v4 = byte_get v2, v3`.
     DataGet {
         dst: VReg,
         data: Operand,
         index: Operand,
         offset: usize,
+        bytes: bool,
     },
     /// `data[index + offset] = value`, the store [`Inst::DataGet`] pairs with, into a list whose
-    /// elements are not counted.
+    /// elements are not counted. Into a list of bytes (`bytes`), it stores the low byte of a
+    /// value the optimizer proved is from 0 to 255, as in `byte_set v2, v3, 1`.
     DataSet {
         data: Operand,
         index: Operand,
         value: Operand,
         offset: usize,
+        bytes: bool,
     },
     /// Computes `kernel` for the elements of lists two at a time, with packed (SIMD) instructions,
     /// on floats if `float` and ints otherwise, writing each result to the same position of the
@@ -592,6 +625,20 @@ pub enum Inst {
         value: Operand,
         slot: usize,
         src: Operand,
+    },
+    /// Makes a new value laid out as an enum value in the function's own frame, which only the
+    /// optimizer's `escape` pass writes, in place of a `stone.enum_new` whose value never
+    /// outlives the function or the next run of the instruction: `dst` points at it, with the
+    /// tag `tag`, the slot kinds `kinds`, room for `slots` slots, and a count of 1. Its header
+    /// starts `at` bytes into the frame's room for such values. Releases count it as any value,
+    /// and freeing it releases its slots but gives no memory back. For example,
+    /// `v3 = stack_enum 1, 15, 2 @0` stands for `v3 = call stone.enum_new(1, 15, 2)`.
+    StackEnum {
+        dst: VReg,
+        tag: Operand,
+        kinds: i64,
+        slots: usize,
+        at: usize,
     },
     /// The address of the value of a variant without values whose tag is `tag`, which lives as
     /// long as the program, like a string literal, so it is borrowed.
@@ -656,6 +703,8 @@ impl Inst {
         match self {
             Inst::Call { dsts, .. } => dsts.clone(),
             Inst::ReducePio2 { n, hi, lo, .. } => vec![*n, *hi, *lo],
+            Inst::FloatPair { dsts, .. } => dsts.to_vec(),
+            Inst::IntSum { sum, done, .. } => vec![*sum, *done],
             Inst::SinCos { sin, cos, .. } => vec![*sin, *cos],
             _ => self.def().into_iter().collect(),
         }
@@ -696,12 +745,15 @@ impl Inst {
             | Inst::EnumTag { dst, .. }
             | Inst::FieldGet { dst, .. }
             | Inst::FunctionAddress { dst, .. }
+            | Inst::StackEnum { dst, .. }
             | Inst::FunctionStatic { dst, .. }
             | Inst::VariantStatic { dst, .. } => Some(*dst),
             Inst::Call { dsts, .. } => dsts.first().copied(),
             Inst::ReducePio2 { n, .. } => Some(*n),
             Inst::Trig { dst, .. } => Some(*dst),
             Inst::SinCos { sin, .. } => Some(*sin),
+            Inst::FloatPair { dsts, .. } => Some(dsts[0]),
+            Inst::IntSum { sum, .. } => Some(*sum),
             Inst::ListStore { old: dst, .. } => *dst,
             Inst::StoreGlobal { .. }
             | Inst::ListInit { .. }
@@ -735,7 +787,11 @@ impl Inst {
             | Inst::Retain { src }
             | Inst::Release { src, .. }
             | Inst::ListUnique { src, .. } => vec![*src],
+            Inst::FloatPair { op: None, lhs, .. } => lhs.to_vec(),
+            Inst::FloatPair { lhs, rhs, .. } => vec![lhs[0], rhs[0], lhs[1], rhs[1]],
+            Inst::IntSum { data, from, to, .. } => vec![*data, *from, *to],
             Inst::EnumTag { value, .. } | Inst::FieldGet { value, .. } => vec![*value],
+            Inst::StackEnum { tag, .. } => vec![*tag],
             Inst::FieldInit { value, src, .. } => vec![*value, *src],
             Inst::VariantStatic { .. }
             | Inst::FunctionAddress { .. }
@@ -973,6 +1029,15 @@ pub fn proven_label(label: &str) -> String {
     format!("{label}..0proven")
 }
 
+/// Returns the label of the copy of the function labeled `label` that makes its values in the
+/// running region, which the optimizer's `regions` pass writes for a call whose result lives no
+/// longer than the statements around it.
+///
+/// For example, `make`'s copy is `make..0region`.
+pub fn region_label(label: &str) -> String {
+    format!("{label}..0region")
+}
+
 /// Returns the copy of `function` that [`proven_label`] names, if it has any preconditions:
 /// each check's block goes straight on, after an [`Inst::Never`] of [`PROVEN_BY_CALLERS`] that
 /// tells the optimizer the precondition holds there and, in a build that verifies facts, still
@@ -1032,6 +1097,23 @@ impl Function {
             at = call.parent;
         }
         calls
+    }
+
+    /// Returns how many bytes of its frame the values it makes there take (see
+    /// [`Inst::StackEnum`]), a multiple of 16.
+    ///
+    /// For example, a function whose only such value is `v3 = stack_enum 1, 15, 2 @0` needs 48
+    /// bytes: its header, count, tag, and kinds, then its two slots.
+    pub fn stack_room(&self) -> usize {
+        self.blocks
+            .iter()
+            .flat_map(|block| &block.insts)
+            .filter_map(|inst| match inst {
+                Inst::StackEnum { slots, at, .. } => Some(at + 32 + 8 * slots),
+                _ => None,
+            })
+            .max()
+            .map_or(0, |end| end.next_multiple_of(16))
     }
 
     /// Returns the return the function takes at once when its first block only tests its
@@ -1212,6 +1294,30 @@ impl fmt::Display for Inst {
             Inst::FloatNeg { dst, src } => write!(f, "{dst} = fneg {src}"),
             Inst::FloatAbs { dst, src } => write!(f, "{dst} = fabs {src}"),
             Inst::FloatSqrt { dst, src } => write!(f, "{dst} = fsqrt {src}"),
+            Inst::IntSum {
+                sum,
+                done,
+                data,
+                from,
+                to,
+                bytes,
+            } => {
+                let name = if *bytes { "byte_sum" } else { "int_sum" };
+                write!(f, "{sum}, {done} = {name} {data}, {from}, {to}")
+            }
+            Inst::FloatPair { op, dsts, lhs, rhs } => {
+                let [a, b] = dsts;
+                match op {
+                    None => write!(f, "{a}, {b} = fsqrt2 [{}]", list(lhs)),
+                    Some(op) => write!(
+                        f,
+                        "{a}, {b} = f{}2 [{}], [{}]",
+                        bin_name(*op),
+                        list(lhs),
+                        list(rhs)
+                    ),
+                }
+            }
             Inst::ReducePio2 { n, hi, lo, src } => write!(f, "{n}, {hi}, {lo} = reduce_pio2 {src}"),
             Inst::Trig { func, dst, args } => {
                 write!(f, "{dst} = {} {}", func.name(), list(args))
@@ -1295,13 +1401,21 @@ impl fmt::Display for Inst {
                 data,
                 index,
                 offset,
-            } => write!(f, "{dst} = data_get {data}, {index}{}", plus(*offset)),
+                bytes,
+            } => {
+                let name = if *bytes { "byte_get" } else { "data_get" };
+                write!(f, "{dst} = {name} {data}, {index}{}", plus(*offset))
+            }
             Inst::DataSet {
                 data,
                 index,
                 value,
                 offset,
-            } => write!(f, "data_set {data}, {index}{}, {value}", plus(*offset)),
+                bytes,
+            } => {
+                let name = if *bytes { "byte_set" } else { "data_set" };
+                write!(f, "{name} {data}, {index}{}, {value}", plus(*offset))
+            }
             Inst::ElementSlot {
                 dst,
                 list,
@@ -1349,6 +1463,13 @@ impl fmt::Display for Inst {
             Inst::FieldInit { value, slot, src } => {
                 write!(f, "field_init {value}[{slot}], {src}")
             }
+            Inst::StackEnum {
+                dst,
+                tag,
+                kinds,
+                slots,
+                at,
+            } => write!(f, "{dst} = stack_enum {tag}, {kinds}, {slots} @{at}"),
             Inst::VariantStatic { dst, tag } => write!(f, "{dst} = variant {tag}"),
             Inst::FunctionAddress { dst, label } => write!(f, "{dst} = fn_addr {label}"),
             Inst::FunctionStatic { dst, label } => write!(f, "{dst} = fn_static {label}"),

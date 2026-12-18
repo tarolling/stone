@@ -1,7 +1,7 @@
 use crate::codegen::context::{CPU_ONLINE, PATH_BUFFER, UTSNAME_FIELD, UTSNAME_SIZE};
 use crate::codegen::context::{
     HEAP_REGION, LARGEST_CLASS, LEAK_PREFIX, LEAK_SUFFIX, OUT_OF_MEMORY, OUT_OF_MEMORY_LENGTH,
-    SMALL_MAP, SMALLEST_CLASS, STDIN_BUFFER, TEXT_BLOCK,
+    REGION_CHUNK, REGION_CHUNK_MOST, SMALL_MAP, SMALLEST_CLASS, STDIN_BUFFER, TEXT_BLOCK,
 };
 pub use crate::codegen::context::{IMMORTAL, immortal_string};
 use crate::codegen::thread_block::{BLOCK_SIZE, GUARD, STACK_SIZE};
@@ -619,6 +619,127 @@ pub fn memory_runtime(r#gen: &mut dyn AssemblyGenerator, enums: bool) {
     r#gen.emit("\tret");
 }
 
+/// Emits the routines behind regions (see the optimizer's `regions` pass), which hand out the
+/// values a statement makes from chunks of memory by moving a pointer along, and take them all
+/// back when it ends. `stone.region_next` is where the next value goes, `stone.region_limit` the
+/// end of the chunk it is in, and `stone.region_chunk` that chunk, which holds the chunk before
+/// it, its own end, and the chunk after it, then values from `[chunk + 24]`.
+///
+/// - `stone.region_begin` returns the mark of a new region, where its first value goes, after
+///   taking the thread's first chunk of [`REGION_CHUNK`] bytes if it has none
+/// - `stone.region_enum` returns a new enum value with tag `rdi`, kinds `rsi`, and `rdx` slots
+///   from the running region, for the caller to fill in, as `stone.enum_new` does; its count is
+///   [`IMMORTAL`], so no release frees it, and its allocator header is 0, as a value's in a frame
+/// - `stone.region_end` goes back to the chunk of the mark `rdi`, which then is where the next
+///   value goes
+///
+/// A chunk is twice the size of the one before it, up to [`REGION_CHUNK_MOST`] bytes. Chunks
+/// stay linked for the thread's next regions, as the allocator keeps the blocks it frees, so a
+/// statement that runs over and over takes memory once, and its pages are there the next time.
+/// They come from the allocator without counting in `stone.live`.
+pub fn region_runtime(r#gen: &mut dyn AssemblyGenerator) {
+    r#gen.emit("\t.bss");
+    r#gen.emit("\t.p2align\t3");
+    for label in [
+        "stone.region_next",
+        "stone.region_limit",
+        "stone.region_chunk",
+    ] {
+        r#gen.emit(&format!("{label}:"));
+        r#gen.emit("\t.zero\t8");
+    }
+    r#gen.emit("\t.text");
+
+    r#gen.emit("stone.region_begin:");
+    r#gen.emit("\tmov\trax, QWORD PTR [rip + stone.region_next]");
+    r#gen.emit("\ttest\trax, rax");
+    r#gen.emit("\tjnz\t.Lregion_begun");
+    r#gen.emit(&format!("\tmov\tedi, {REGION_CHUNK}"));
+    r#gen.emit("\tcall\t.Lregion_take");
+    r#gen.emit(".Lregion_begun:");
+    r#gen.emit("\tret");
+
+    // the value's allocator header, its count, its tag, its kinds, and its slots
+    r#gen.emit("stone.region_enum:");
+    r#gen.emit("\tmov\trcx, rdx");
+    r#gen.emit("\tshl\trcx, 3");
+    r#gen.emit("\tadd\trcx, 32");
+    r#gen.emit("\tmov\trax, QWORD PTR [rip + stone.region_next]");
+    r#gen.emit("\tadd\trcx, rax");
+    r#gen.emit("\tcmp\trcx, QWORD PTR [rip + stone.region_limit]");
+    r#gen.emit("\tja\t.Lregion_grow");
+    r#gen.emit("\tmov\tQWORD PTR [rip + stone.region_next], rcx");
+    r#gen.emit("\tmov\tQWORD PTR [rax], 0");
+    r#gen.emit(&format!("\tmovabs\trcx, {IMMORTAL}"));
+    r#gen.emit("\tmov\tQWORD PTR [rax + 8], rcx");
+    r#gen.emit("\tmov\tQWORD PTR [rax + 16], rdi");
+    r#gen.emit("\tmov\tQWORD PTR [rax + 24], rsi");
+    r#gen.emit("\tadd\trax, 16");
+    r#gen.emit("\tret");
+    // the chunk is full, so the region goes on in the next, one an earlier region took if there
+    // is one, else a new one twice the size
+    r#gen.emit(".Lregion_grow:");
+    r#gen.emit("\tmov\trax, QWORD PTR [rip + stone.region_chunk]");
+    r#gen.emit("\tmov\trcx, QWORD PTR [rax + 16]");
+    r#gen.emit("\ttest\trcx, rcx");
+    r#gen.emit("\tjz\t.Lregion_grow_new");
+    r#gen.emit("\tmov\tQWORD PTR [rip + stone.region_chunk], rcx");
+    r#gen.emit("\tmov\trax, QWORD PTR [rcx + 8]");
+    r#gen.emit("\tmov\tQWORD PTR [rip + stone.region_limit], rax");
+    r#gen.emit("\tlea\trax, [rcx + 24]");
+    r#gen.emit("\tmov\tQWORD PTR [rip + stone.region_next], rax");
+    r#gen.emit("\tjmp\tstone.region_enum");
+    r#gen.emit(".Lregion_grow_new:");
+    r#gen.emit("\tpush\trdi");
+    r#gen.emit("\tmov\trdi, QWORD PTR [rip + stone.region_limit]");
+    r#gen.emit("\tsub\trdi, rax");
+    r#gen.emit("\tadd\trdi, rdi");
+    r#gen.emit(&format!("\tcmp\trdi, {REGION_CHUNK_MOST}"));
+    r#gen.emit("\tjbe\t.Lregion_grow_size");
+    r#gen.emit(&format!("\tmov\tedi, {REGION_CHUNK_MOST}"));
+    r#gen.emit(".Lregion_grow_size:");
+    r#gen.emit("\tcall\t.Lregion_take");
+    r#gen.emit("\tpop\trdi");
+    r#gen.emit("\tjmp\tstone.region_enum");
+
+    // the mark is in the chunk the region is in, or the chunk before it is tried
+    r#gen.emit("stone.region_end:");
+    r#gen.emit("\tmov\trax, QWORD PTR [rip + stone.region_chunk]");
+    r#gen.emit("\tlea\trcx, [rax + 24]");
+    r#gen.emit("\tcmp\trdi, rcx");
+    r#gen.emit("\tjb\t.Lregion_end_back");
+    r#gen.emit("\tcmp\trdi, QWORD PTR [rip + stone.region_limit]");
+    r#gen.emit("\tjbe\t.Lregion_end_found");
+    r#gen.emit(".Lregion_end_back:");
+    r#gen.emit("\tmov\trax, QWORD PTR [rax]");
+    r#gen.emit("\tmov\tQWORD PTR [rip + stone.region_chunk], rax");
+    r#gen.emit("\tmov\trcx, QWORD PTR [rax + 8]");
+    r#gen.emit("\tmov\tQWORD PTR [rip + stone.region_limit], rcx");
+    r#gen.emit("\tjmp\tstone.region_end");
+    r#gen.emit(".Lregion_end_found:");
+    r#gen.emit("\tmov\tQWORD PTR [rip + stone.region_next], rdi");
+    r#gen.emit("\tret");
+
+    // takes a new chunk of rdi bytes after the one the region is in, the last there is,
+    // clobbering rax, rcx, and rdx
+    r#gen.emit(".Lregion_take:");
+    r#gen.emit("\tcall\tstone.mem_alloc");
+    r#gen.emit("\tmov\trcx, QWORD PTR [rip + stone.region_chunk]");
+    r#gen.emit("\tmov\tQWORD PTR [rax], rcx");
+    r#gen.emit("\ttest\trcx, rcx");
+    r#gen.emit("\tjz\t.Lregion_take_first");
+    r#gen.emit("\tmov\tQWORD PTR [rcx + 16], rax");
+    r#gen.emit(".Lregion_take_first:");
+    r#gen.emit("\tmov\tQWORD PTR [rax + 16], 0");
+    r#gen.emit("\tlea\trcx, [rax + rdi]");
+    r#gen.emit("\tmov\tQWORD PTR [rax + 8], rcx");
+    r#gen.emit("\tmov\tQWORD PTR [rip + stone.region_chunk], rax");
+    r#gen.emit("\tmov\tQWORD PTR [rip + stone.region_limit], rcx");
+    r#gen.emit("\tadd\trax, 24");
+    r#gen.emit("\tmov\tQWORD PTR [rip + stone.region_next], rax");
+    r#gen.emit("\tret");
+}
+
 /// Emits the routines for enum values, which are objects of [`memory_runtime`] laid out as their
 /// tag at `[p]`, how each of their slots is counted at `[p + 8]`, two bits per slot as a list's
 /// `kinds` (see [`list_runtime`]), and the slots from `[p + 16]`:
@@ -729,6 +850,9 @@ pub fn enum_runtime(
     r#gen.emit("\tcall\tstone.free_list");
     r#gen.emit("\tjmp\t.Lfree_enum_slot");
     r#gen.emit(".Lfree_enum_storage:");
+    // a value made in a frame, whose allocator header is 0, has no memory to give back
+    r#gen.emit("\tcmp\tQWORD PTR [rbx - 16], 0");
+    r#gen.emit("\tje\t.Lfree_enum_next");
     r#gen.emit("\tlea\trax, [rbx - 8]");
     r#gen.emit("\tcall\tstone.mem_free");
     r#gen.emit("\tdec\tQWORD PTR [rip + stone.live]");
@@ -2112,9 +2236,15 @@ pub fn map_runtime(r#gen: &mut dyn AssemblyGenerator, strings: bool, tasks: bool
 ///   `stone.list_new`.
 /// - `stone.list_sort_int`, `stone.list_sort_float`, and `stone.list_sort_str` sort list `rdi`
 ///   (see [`sort_runtime`]).
+/// - `stone.list_reserve` gives list `rdi` room for more appends (see [`list_reserve`]).
+/// - `stone.slots_eq` and `stone.floats_eq` compare the slots of lists `rdi` and `rsi`, of one
+///   length, for `==` (see [`slots_eq`]).
+/// - `stone.byte_list_new`, `stone.byte_list_append`, and `stone.byte_list_reserve` make, grow,
+///   and give room to a list of bytes (see [`byte_lists`]).
 ///
 /// [`LIST_ROUTINES`]: crate::codegen::context::LIST_ROUTINES
 pub fn list_methods(r#gen: &mut dyn AssemblyGenerator, labels: &[&str], threaded: bool) {
+    byte_lists(r#gen, labels);
     sort_runtime(r#gen, labels);
     if labels.contains(&"stone.list_slice") {
         list_slice(r#gen);
@@ -2127,6 +2257,15 @@ pub fn list_methods(r#gen: &mut dyn AssemblyGenerator, labels: &[&str], threaded
     }
     if labels.contains(&"stone.list_extend") {
         list_extend(r#gen);
+    }
+    if labels.contains(&"stone.list_reserve") {
+        list_reserve(r#gen);
+    }
+    if labels.contains(&"stone.slots_eq") {
+        slots_eq(r#gen, false);
+    }
+    if labels.contains(&"stone.floats_eq") {
+        slots_eq(r#gen, true);
     }
     if labels.contains(&"stone.list_reuse") {
         r#gen.emit("stone.list_reuse:");
@@ -2233,6 +2372,219 @@ fn list_insert(r#gen: &mut dyn AssemblyGenerator) {
     r#gen.emit("\tpop\tr12");
     r#gen.emit("\tpop\trbx");
     r#gen.emit("\tpop\trbp");
+    r#gen.emit("\tret");
+}
+
+/// Emits `stone.list_reserve`, which takes the list in `rdi`, a number of turns in `rsi`, and the
+/// slots each turn appends in `rdx`, and returns the list in `rax`, unique, with room for that
+/// many more slots. A count that is not positive, or past 2^32, reserves nothing and leaves the
+/// list as it is, so a loop that never runs touches nothing.
+fn list_reserve(r#gen: &mut dyn AssemblyGenerator) {
+    r#gen.emit("stone.list_reserve:");
+    r#gen.emit("\tmov\trax, rdi");
+    r#gen.emit("\ttest\trsi, rsi");
+    r#gen.emit("\tjle\t.Llist_reserve_done");
+    r#gen.emit("\tmov\trcx, rsi");
+    r#gen.emit("\tshr\trcx, 32");
+    r#gen.emit("\tjnz\t.Llist_reserve_done");
+    // made unique as a change would make it, by `stone.list_copy`, which takes and returns rax
+    r#gen.emit("\tcmp\tQWORD PTR [rax - 8], 1");
+    r#gen.emit("\tje\t.Llist_reserve_unique");
+    r#gen.emit("\tpush\trsi");
+    r#gen.emit("\tpush\trdx");
+    r#gen.emit("\tcall\tstone.list_copy");
+    r#gen.emit("\tpop\trdx");
+    r#gen.emit("\tpop\trsi");
+    r#gen.emit(".Llist_reserve_unique:");
+    r#gen.emit("\timul\trsi, rdx");
+    r#gen.emit("\tadd\trsi, QWORD PTR [rax]");
+    r#gen.emit("\tcmp\trsi, QWORD PTR [rax + 8]");
+    r#gen.emit("\tjle\t.Llist_reserve_done");
+    // rbx holds the list while its block grows to exactly the room asked for
+    r#gen.emit("\tpush\trbp");
+    r#gen.emit("\tmov\trbp, rsp");
+    r#gen.emit("\tpush\trbx");
+    r#gen.emit("\tand\trsp, -16");
+    r#gen.emit("\tmov\trbx, rax");
+    r#gen.emit("\tmov\tQWORD PTR [rbx + 8], rsi");
+    r#gen.emit("\tshl\trsi, 3");
+    r#gen.emit("\tmov\trdi, QWORD PTR [rbx + 16]");
+    r#gen.emit("\tcall\tstone.mem_realloc");
+    r#gen.emit("\tmov\tQWORD PTR [rbx + 16], rax");
+    r#gen.emit("\tmov\trax, rbx");
+    r#gen.emit("\tlea\trsp, [rbp - 8]");
+    r#gen.emit("\tpop\trbx");
+    r#gen.emit("\tpop\trbp");
+    r#gen.emit(".Llist_reserve_done:");
+    r#gen.emit("\tret");
+}
+
+/// Emits the routines of a list of bytes that `labels` names. The optimizer's `bytes` pass makes
+/// one of a list that never leaves its function and only ever holds values from 0 to 255, such
+/// as a sieve's `is_prime`. It has the header of a list whose elements are not counted, but its
+/// `len` and `cap` count bytes, and its `data` holds one byte for each element.
+///
+/// - `stone.byte_list_new` returns a list of `rdi` bytes, whose values the caller fills in, from
+///   `stone.list_new` (whose `rsi` is the kinds, 0), with its room counted in bytes.
+/// - `stone.byte_list_append` appends the low byte of `rsi` to list `rdi`, doubling its room when
+///   full. Appending is generated inline, and calls this only to grow.
+/// - `stone.byte_list_reserve` takes the list in `rdi`, a number of turns in `rsi`, and the bytes
+///   each turn appends in `rdx`, and returns the list in `rax` with room for that many more,
+///   like `stone.list_reserve` (see [`list_reserve`]), but without making it unique, since
+///   nothing else ever refers to it.
+fn byte_lists(r#gen: &mut dyn AssemblyGenerator, labels: &[&str]) {
+    if labels.contains(&"stone.byte_list_new") {
+        r#gen.emit("stone.byte_list_new:");
+        r#gen.emit("\tcall\tstone.list_new");
+        r#gen.emit("\tshl\tQWORD PTR [rax + 8], 3");
+        r#gen.emit("\tret");
+    }
+    if labels.contains(&"stone.byte_list_append") {
+        r#gen.emit("stone.byte_list_append:");
+        r#gen.emit("\tpush\trbp");
+        r#gen.emit("\tmov\trbp, rsp");
+        r#gen.emit("\tpush\trbx");
+        r#gen.emit("\tpush\tr12");
+        r#gen.emit("\tand\trsp, -16");
+        r#gen.emit("\tmov\trbx, rdi");
+        r#gen.emit("\tmov\tr12, rsi");
+        r#gen.emit("\tmov\trax, QWORD PTR [rbx]");
+        r#gen.emit("\tcmp\trax, QWORD PTR [rbx + 8]");
+        r#gen.emit("\tjl\t.Lbyte_list_append_store");
+        r#gen.emit("\tmov\trsi, QWORD PTR [rbx + 8]");
+        r#gen.emit("\tshl\trsi, 1");
+        r#gen.emit("\tmov\tQWORD PTR [rbx + 8], rsi");
+        r#gen.emit("\tmov\trdi, QWORD PTR [rbx + 16]");
+        r#gen.emit("\tcall\tstone.mem_realloc");
+        r#gen.emit("\tmov\tQWORD PTR [rbx + 16], rax");
+        r#gen.emit(".Lbyte_list_append_store:");
+        r#gen.emit("\tmov\trax, QWORD PTR [rbx]");
+        r#gen.emit("\tmov\trdx, QWORD PTR [rbx + 16]");
+        r#gen.emit("\tmov\tBYTE PTR [rdx + rax], r12b");
+        r#gen.emit("\tinc\tQWORD PTR [rbx]");
+        r#gen.emit("\txor\trax, rax"); // append returns none
+        r#gen.emit("\tlea\trsp, [rbp - 16]");
+        r#gen.emit("\tpop\tr12");
+        r#gen.emit("\tpop\trbx");
+        r#gen.emit("\tpop\trbp");
+        r#gen.emit("\tret");
+    }
+    if labels.contains(&"stone.byte_list_reserve") {
+        r#gen.emit("stone.byte_list_reserve:");
+        r#gen.emit("\tmov\trax, rdi");
+        r#gen.emit("\ttest\trsi, rsi");
+        r#gen.emit("\tjle\t.Lbyte_list_reserve_done");
+        r#gen.emit("\tmov\trcx, rsi");
+        r#gen.emit("\tshr\trcx, 32");
+        r#gen.emit("\tjnz\t.Lbyte_list_reserve_done");
+        r#gen.emit("\timul\trsi, rdx");
+        r#gen.emit("\tadd\trsi, QWORD PTR [rax]");
+        r#gen.emit("\tcmp\trsi, QWORD PTR [rax + 8]");
+        r#gen.emit("\tjle\t.Lbyte_list_reserve_done");
+        // rbx holds the list while its block grows to exactly the room asked for
+        r#gen.emit("\tpush\trbp");
+        r#gen.emit("\tmov\trbp, rsp");
+        r#gen.emit("\tpush\trbx");
+        r#gen.emit("\tand\trsp, -16");
+        r#gen.emit("\tmov\trbx, rax");
+        r#gen.emit("\tmov\tQWORD PTR [rbx + 8], rsi");
+        r#gen.emit("\tmov\trdi, QWORD PTR [rbx + 16]");
+        r#gen.emit("\tcall\tstone.mem_realloc");
+        r#gen.emit("\tmov\tQWORD PTR [rbx + 16], rax");
+        r#gen.emit("\tmov\trax, rbx");
+        r#gen.emit("\tlea\trsp, [rbp - 8]");
+        r#gen.emit("\tpop\trbx");
+        r#gen.emit("\tpop\trbp");
+        r#gen.emit(".Lbyte_list_reserve_done:");
+        r#gen.emit("\tret");
+    }
+}
+
+/// Emits `stone.slots_eq`, or `stone.floats_eq` when `float`, which take two lists of the same
+/// length in `rdi` and `rsi` and return in `rax` 1 if every slot of one equals the same slot of
+/// the other, else 0: compared by their bits, or as floats, so nan equals nothing and -0.0
+/// equals 0.0. They compare four slots at a time, two vectors whose results are combined so one
+/// test serves both (`pcmpeqb` and `pand`, or `cmppd` not equal and `por`), then a pair, then
+/// the last slot alone, stopping at the first group that differs, and clobber `rcx`, `rdx`,
+/// `r8`, and `xmm0` to `xmm2`.
+fn slots_eq(r#gen: &mut dyn AssemblyGenerator, float: bool) {
+    let name = if float { "floats_eq" } else { "slots_eq" };
+    // compares the pair of slots `at` slots past `rcx` into `into`, using `with` as well
+    let compare = |r#gen: &mut dyn AssemblyGenerator, into: &str, with: &str, at: usize| {
+        let offset = if at == 0 {
+            String::new()
+        } else {
+            format!(" + {}", at * 8)
+        };
+        r#gen.emit(&format!(
+            "\tmovupd\t{into}, XMMWORD PTR [rdi + rcx * 8{offset}]"
+        ));
+        r#gen.emit(&format!(
+            "\tmovupd\t{with}, XMMWORD PTR [rsi + rcx * 8{offset}]"
+        ));
+        r#gen.emit(&match float {
+            // a lane is set where the two differ or either is nan
+            true => format!("\tcmppd\t{into}, {with}, 4"),
+            // a byte is set where the two are the same
+            false => format!("\tpcmpeqb\t{into}, {with}"),
+        });
+    };
+    // jumps to the end that returns 0 unless the pair compared into xmm0 is equal
+    let test = |r#gen: &mut dyn AssemblyGenerator| {
+        if float {
+            r#gen.emit("\tmovmskpd\tr8d, xmm0");
+            r#gen.emit("\ttest\tr8d, r8d");
+        } else {
+            r#gen.emit("\tpmovmskb\tr8d, xmm0");
+            r#gen.emit("\tcmp\tr8d, 65535");
+        }
+        r#gen.emit(&format!("\tjne\t.L{name}_differ"));
+    };
+    r#gen.emit(&format!("stone.{name}:"));
+    r#gen.emit("\tmov\trdx, QWORD PTR [rdi]");
+    r#gen.emit("\tmov\trdi, QWORD PTR [rdi + 16]");
+    r#gen.emit("\tmov\trsi, QWORD PTR [rsi + 16]");
+    r#gen.emit("\txor\tecx, ecx");
+    r#gen.emit("\tmov\trax, rdx");
+    r#gen.emit("\tand\trax, -4");
+    r#gen.emit(&format!("\tjz\t.L{name}_pair"));
+    r#gen.emit(&format!(".L{name}_fours:"));
+    compare(r#gen, "xmm0", "xmm1", 0);
+    compare(r#gen, "xmm1", "xmm2", 2);
+    r#gen.emit(match float {
+        true => "\tpor\txmm0, xmm1",
+        false => "\tpand\txmm0, xmm1",
+    });
+    test(r#gen);
+    r#gen.emit("\tadd\trcx, 4");
+    r#gen.emit("\tcmp\trcx, rax");
+    r#gen.emit(&format!("\tjl\t.L{name}_fours"));
+    r#gen.emit(&format!(".L{name}_pair:"));
+    r#gen.emit("\tmov\trax, rdx");
+    r#gen.emit("\tsub\trax, rcx");
+    r#gen.emit("\tcmp\trax, 2");
+    r#gen.emit(&format!("\tjl\t.L{name}_last"));
+    compare(r#gen, "xmm0", "xmm1", 0);
+    test(r#gen);
+    r#gen.emit("\tadd\trcx, 2");
+    r#gen.emit(&format!(".L{name}_last:"));
+    r#gen.emit("\tcmp\trcx, rdx");
+    r#gen.emit(&format!("\tjge\t.L{name}_equal"));
+    if float {
+        r#gen.emit("\tmovsd\txmm0, QWORD PTR [rdi + rcx * 8]");
+        r#gen.emit("\tmovsd\txmm1, QWORD PTR [rsi + rcx * 8]");
+        r#gen.emit("\tucomisd\txmm0, xmm1");
+        r#gen.emit(&format!("\tjp\t.L{name}_differ"));
+    } else {
+        r#gen.emit("\tmov\tr8, QWORD PTR [rdi + rcx * 8]");
+        r#gen.emit("\tcmp\tr8, QWORD PTR [rsi + rcx * 8]");
+    }
+    r#gen.emit(&format!("\tjne\t.L{name}_differ"));
+    r#gen.emit(&format!(".L{name}_equal:"));
+    r#gen.emit("\tmov\teax, 1");
+    r#gen.emit("\tret");
+    r#gen.emit(&format!(".L{name}_differ:"));
+    r#gen.emit("\txor\teax, eax");
     r#gen.emit("\tret");
 }
 
@@ -3255,9 +3607,56 @@ pub fn string_methods(
     .iter()
     .any(|label| uses(label))
     {
-        // returns where the string in rsi first appears in the one in rdi, or 0, like strstr
+        // returns where the string in rsi first appears in the one in rdi, or 0, like strstr; it
+        // looks for the pattern's first byte, or the text's end, 16 bytes at a time, reading only
+        // aligned blocks so a read never crosses into a page the text does not reach, and checks
+        // the rest of the pattern at each such byte. It changes only rax, rcx, rdx, rdi, and xmm0
+        // to xmm3, so callers keep what they hold in r8 and r9
         r#gen.emit("stone.str_find:");
-        r#gen.emit("\txor\tecx, ecx");
+        r#gen.emit("\tmovzx\tedx, byte ptr [rsi]");
+        r#gen.emit("\ttest\tedx, edx");
+        r#gen.emit("\tjz\t.Lstr_find_found");
+        // xmm1 holds the first byte in every lane, xmm2 zeros
+        r#gen.emit("\tmov\trax, 72340172838076673"); // 0x0101010101010101
+        r#gen.emit("\timul\trdx, rax");
+        r#gen.emit("\tmovq\txmm1, rdx");
+        r#gen.emit("\tpunpcklqdq\txmm1, xmm1");
+        r#gen.emit("\tpxor\txmm2, xmm2");
+        r#gen.emit(".Lstr_find_scan:");
+        r#gen.emit("\tmov\trax, rdi");
+        r#gen.emit("\tand\trax, -16");
+        r#gen.emit("\tmovapd\txmm0, xmmword ptr [rax]");
+        r#gen.emit("\tmovapd\txmm3, xmm0");
+        r#gen.emit("\tpcmpeqb\txmm0, xmm1");
+        r#gen.emit("\tpcmpeqb\txmm3, xmm2");
+        r#gen.emit("\tpor\txmm0, xmm3");
+        r#gen.emit("\tpmovmskb\tedx, xmm0");
+        // drops the block's bytes before rdi
+        r#gen.emit("\tmov\tecx, edi");
+        r#gen.emit("\tand\tecx, 15");
+        r#gen.emit("\tshr\tedx, cl");
+        r#gen.emit("\ttest\tedx, edx");
+        r#gen.emit("\tjz\t.Lstr_find_block");
+        r#gen.emit("\tbsf\tedx, edx");
+        r#gen.emit("\tadd\trdi, rdx");
+        r#gen.emit("\tjmp\t.Lstr_find_candidate");
+        r#gen.emit(".Lstr_find_block:");
+        r#gen.emit("\tadd\trax, 16");
+        r#gen.emit("\tmovapd\txmm0, xmmword ptr [rax]");
+        r#gen.emit("\tmovapd\txmm3, xmm0");
+        r#gen.emit("\tpcmpeqb\txmm0, xmm1");
+        r#gen.emit("\tpcmpeqb\txmm3, xmm2");
+        r#gen.emit("\tpor\txmm0, xmm3");
+        r#gen.emit("\tpmovmskb\tedx, xmm0");
+        r#gen.emit("\ttest\tedx, edx");
+        r#gen.emit("\tjz\t.Lstr_find_block");
+        r#gen.emit("\tbsf\tedx, edx");
+        r#gen.emit("\tlea\trdi, [rax + rdx]");
+        // rdi is at the text's end, or at a byte equal to the pattern's first
+        r#gen.emit(".Lstr_find_candidate:");
+        r#gen.emit("\tcmp\tbyte ptr [rdi], 0");
+        r#gen.emit("\tje\t.Lstr_find_none");
+        r#gen.emit("\tmov\tecx, 1");
         r#gen.emit(".Lstr_find_compare:");
         r#gen.emit("\tmovzx\tedx, byte ptr [rsi + rcx]");
         r#gen.emit("\ttest\tedx, edx");
@@ -3267,10 +3666,8 @@ pub fn string_methods(
         r#gen.emit("\tinc\trcx");
         r#gen.emit("\tjmp\t.Lstr_find_compare");
         r#gen.emit(".Lstr_find_next:");
-        r#gen.emit("\tcmp\tbyte ptr [rdi], 0");
-        r#gen.emit("\tje\t.Lstr_find_none");
         r#gen.emit("\tinc\trdi");
-        r#gen.emit("\tjmp\tstone.str_find");
+        r#gen.emit("\tjmp\t.Lstr_find_scan");
         r#gen.emit(".Lstr_find_found:");
         r#gen.emit("\tmov\trax, rdi");
         r#gen.emit("\tret");
@@ -3715,7 +4112,7 @@ fn str_replace(r#gen: &mut dyn AssemblyGenerator) {
     r#gen.emit("\tpop\trbp");
     r#gen.emit("\tret");
     // returns the first match of r12 at or after rdi, or 0, changing only rax, rcx, rdx, rsi,
-    // and rdi; an empty text matches at the first byte that starts a character, or the end
+    // rdi, and xmm0 to xmm3; an empty text matches at the first byte that starts a character, or the end
     r#gen.emit(".Lstr_replace_next:");
     r#gen.emit("\ttest\tr15, r15");
     r#gen.emit("\tjz\t.Lstr_replace_boundary");

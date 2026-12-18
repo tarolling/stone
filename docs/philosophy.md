@@ -73,16 +73,32 @@ What stone already infers:
   it cannot stop a program by surprise.
 - **Memory management.** Compiled programs count references, with no garbage collector. The
   compiler places every retain and release, decides which parameters are only borrowed, and
-  skips counting where it can prove a count would not matter.
+  skips counting where it can prove a count would not matter: a variable that only reads an
+  element of a list, or a list the caller lends, holds it without a count of its own while
+  nothing could free it. An enum value a function makes, reads, and lets go of, never storing
+  it, passing it to a call, or returning it, lives in the function's frame rather than on the
+  heap. A tree that a call builds for one statement, which the rest of the statement only reads,
+  is made in a region that the statement's end gives back at once, rather than node by node.
+  A list that never leaves its function and only ever holds numbers from 0 to 255, as a sieve's
+  flags do, keeps a byte for each element rather than eight.
 - **What to include.** Imports run nothing, and a function is compiled into a program only if
   the program can reach it, whether it comes from a library or from the program's own file, and
   runtime routines are compiled in only if what is left calls them.
 
 What it should infer next:
 
-- **Where values live.** Values that never escape a function should live on its stack. An
-  update to a value nothing else refers to already happens in place; see
-  [value semantics](#value-semantics).
+- **Where values live.** Closures and trait values, which are passed to their own code, and
+  values passed to functions that only read them, should live on the stack too. The summaries
+  regions use already say which parameters a function only reads. An update to a value nothing else
+  refers to already happens in place; see [value semantics](#value-semantics).
+- **What a call could free.** Counts are left out only where no call runs, since nothing yet says
+  what a callee could let go of. Summaries of that would let checking a tree in `binary_trees`
+  read each node without counting it.
+- **Layouts beyond one function.** A list kept in bytes stays in the function that made it,
+  since the code a list is passed to knows only slots of eight. A list's header could say how
+  wide its elements are, so one could be passed along.
+- **Fixed sizes.** When a program's lists have a size the compiler can prove, as `nbody`'s five
+  bodies, it could pack whole turns of a loop into the two lanes of a vector, as Rust does.
 
 Status: packages apply the same idea to versions. A `stone.toml` gives each dependency only the
 oldest version it works with, and stone uses the newest version anything in the program asks
@@ -338,6 +354,20 @@ in registers as its tag and its values side by side, as a tuple is, once its typ
 known, so `some(x)` allocates nothing and a function returns an `option[int]` in two registers;
 the compiler decides this for each type, boxing one that would be wider than eight values or
 make a list's element or a boxed variant hold more than 32.
+A boxed value that never leaves the function that makes it, never stored, passed to a call, or
+returned, lives in that function's frame instead: a loop that builds a tree node and matches it
+makes each turn's node in the same room, once the last turn's is gone, and its count and releases
+stay, so letting go of it still releases what it holds. Such a loop, whose node holds two leaves
+that are still allocated, runs about 1.25 times as fast.
+A call that builds a value from numbers alone, as `make(depth)` builds a tree in `binary_trees`,
+makes everything its result reaches, so when the statement that calls it only reads the result,
+through functions that let nothing of it outlive them, and then lets go of it, the call runs a
+copy of the function that takes each node from a region by moving a pointer along, and the
+statement's end gives the region back in one step. Each node there counts as a string literal
+does, so no release frees it, and nothing is counted while the tree is built. Regions nest, as
+calls do, and keep their memory for the next statement, so a loop that builds and checks a tree
+on each turn takes its memory once. `binary_trees` runs about 1.5 times as fast. The tuned Rust
+version is still faster, since checking a tree in stone still counts each node it reads.
 The same arithmetic on lists is the first code stone writes for GPUs: a build for Linux or
 Windows (`--no-gpu` opts out) turns each such expression into a kernel that computes every
 element exactly as the processor does, rounding each float operation on its own and flagging a
@@ -361,9 +391,19 @@ finds by the same liveness that moves values. One planner, written in stone (`gp
 these decisions on both systems. A program starts the GPU's driver only for arithmetic worth the
 GPU, which takes a fifth of a second the first time. A cheaper start, reaching the GPU from
 tasks, and AMD GPUs are future work.
-Vector code beyond arithmetic on lists (searching strings, comparing lists, summing them),
-splitting a value's live range around calls, and removing reference counts it can prove
-redundant beyond moves at last use are future work.
+A loop that sums a list of ints adds it a vector at a time, and `==` compares lists of ints,
+bools, or floats a vector of slots at a time: ints wrap, so a sum added in any order is the same
+to the last bit, while a sum of floats stays in order, since adding floats in another order
+rounds differently. Searching a string (`find`, `in`, `count`, `replace`, and `split` with a
+separator) looks for the pattern's first byte 16 bytes at a time and compares the rest only where
+that byte appears. A variable that holds an element of a list it only reads, as a `for`
+loop's variable does, counts nothing while nothing runs that could free the element, and neither
+does a loop's hold on a list the function borrowed. A value that lives across calls, and so
+keeps one of the few registers calls leave alone or goes to memory, gets a copy of its own in a
+loop that calls nothing, so the loop keeps it in any register, a float in a vector register;
+where the copies would push other values the loop reads into memory instead, it stays as it
+was. Counting less where calls happen, which needs to know what each callee could free, is
+future work.
 
 Proofs are how stone means to reach C's speed without giving up a check: the facts that make an
 access safe are the same ones that let the compiler drop its check, so the language keeps every
@@ -386,12 +426,24 @@ their lengths once before it and runs a copy with no checks. The same facts, wit
 index and an element's width, prove that two elements never share a slot (in
 `for j in range(i + 1, n)`, `j - i >= 1`), so a loop that changes one element in place keeps its
 slots in registers from start to end, as C compilers do. In `nbody`, which this was meant for, the
-time goes to its square roots and divisions rather than to memory: Rust computes two turns at
-once, which these proofs allow next. The other next steps: reserving room for appends a loop's
-count bounds,
-allocating values that never escape a statement from a region freed at once (`binary_trees`),
-and choosing smaller layouts, such as bytes for a list that only holds 0 and 1, from what the
-facts show.
+time goes to its square roots and divisions rather than to memory. A loop of one block whose
+next turn needs nothing the turn before it changes computes two turns at once while two are
+left, when both turns' floats fit in registers: the next turn's work up to its square root moves
+above the stores of the turn before, which write other fields than it reads, and the two square
+roots run as one instruction, then the two divisions, each rounded on its own, so a long loop of
+them runs about 1.4 times as fast. `nbody` gains nothing from it: two of its turns hold more
+floats than there are registers, and its loops turn at most four times. Rust is faster there
+because its bodies are a fixed array of five, so it unrolls all ten pairs and computes every
+step of them two at a time, which stone could do next by packing whole turns into two lanes
+when it knows how many bodies there are. A loop whose test bounds how many times it turns, and
+that appends to a list on every turn, gives the list room for all of it before it starts, so it
+is never reallocated as it fills, and appending to the list itself no longer stops the loop from
+making it unique once, before it, rather than on every turn. A list the facts show only ever
+holds numbers from 0 to 255, constants, comparisons, or remainders and masks they bound, and
+that never leaves its function, keeps a byte for each element rather than a slot of eight, so
+`sieve`'s flags take 5 MB rather than 40 and its loops touch an eighth of the memory; a loop
+summing them adds sixteen at a time. `sieve` runs in 110 ms rather than 176, of which starting
+the program takes about 90, so its work is about 4.5 times as fast.
 
 Proving all this costs time at build time, which the programmer should pay once. Status: every
 function the optimizer finishes is kept in a cache in stone's home directory, keyed by its code

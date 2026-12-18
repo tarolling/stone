@@ -27,10 +27,16 @@ pub const LIST_ROUTINES: &[&str] = &[
     "stone.list_pop",
     "stone.list_insert",
     "stone.list_extend",
+    "stone.list_reserve",
+    "stone.slots_eq",
+    "stone.floats_eq",
     "stone.list_reuse",
     "stone.list_sort_int",
     "stone.list_sort_float",
     "stone.list_sort_str",
+    "stone.byte_list_new",
+    "stone.byte_list_append",
+    "stone.byte_list_reserve",
 ];
 
 /// The runtime routines behind maps, which each backend's `builtins::map_runtime` emits when the
@@ -401,6 +407,15 @@ pub const SMALL_MAP: i64 = 3;
 
 /// The size of each region the allocator maps to cut small blocks from.
 pub const HEAP_REGION: i64 = 1 << 20;
+
+/// The bytes of the first chunk a thread's regions take values from (see the optimizer's
+/// `regions` pass), which fit the allocator's largest class with its header and stay for the
+/// thread's next region. Each chunk after it is twice the size of the one before, up to
+/// [`REGION_CHUNK_MOST`].
+pub const REGION_CHUNK: i64 = (1 << LARGEST_CLASS) - 8;
+
+/// The most bytes a chunk of a region takes.
+pub const REGION_CHUNK_MOST: i64 = 4 << 20;
 
 /// `sort` puts lists of up to this many elements in order by insertion, which beats
 /// partitioning them further.
@@ -1131,6 +1146,7 @@ impl Context {
                 // rem_pio2_large is for `math.sin` of a constant, still makes its lists
                 "stone.list_new",
                 "stone.list_new_wide",
+                "stone.byte_list_new",
             ])
     }
 

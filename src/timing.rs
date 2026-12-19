@@ -1,6 +1,6 @@
-//! How long each phase of a build takes, and how often the optimizer's cache served a function,
-//! which `stone build` prints to stderr when the `STONE_TIME` environment variable is set to
-//! anything but `0`.
+//! How long each phase of a build takes, and how often the build cache served each kind of entry
+//! it holds, which `stone build` prints to stderr when the `STONE_TIME` environment variable is
+//! set to anything but `0`.
 //!
 //! Each phase adds its time to a total kept per thread ([`time`], [`add`]), as do counts
 //! ([`count`]), and [`report`] takes the totals in the order each first appeared. A phase that

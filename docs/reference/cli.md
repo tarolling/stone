@@ -246,6 +246,11 @@ returning a number never below zero), so:
 - The functions of the prelude and of modules such as `json` are shared by every program, so a
   new program that uses `json` builds as fast as an old one.
 
+The same cache keeps each file's parse, each library's checked form, and each function's machine
+code, so a build after editing only the entry file parses and checks only that file and
+assembles only the functions whose code changed, and editing a library checks it and the files
+that use it again.
+
 A function's code as lowered includes everything it depends on: the functions inlined into it,
 the constants it reads, and how the types it uses are laid out. So a change anywhere that changes
 how a function compiles is a change to that function, and the executable is always the one a
@@ -259,11 +264,12 @@ into a few files. Once the directory holds 64 MiB (`STONE_CACHE_SIZE`
 changes this, as in `STONE_CACHE_SIZE=16M`), builds delete the files written longest ago,
 starting with old versions of stone, while the entries builds still use move to new files.
 
-`--no-cache` optimizes every function again and keeps nothing, as does setting `STONE_CACHE=off`.
-With `STONE_CACHE_VERIFY` set, every function the cache gives is also optimized again and must
-match, else the build fails with `compiler bug`. `STONE_TIME=1` prints how long each phase of a
-build took, and how many functions came from the cache (`cache hits`) and how many were
-optimized (`cache misses`).
+`--no-cache` parses, checks, optimizes, and assembles everything again and keeps nothing, as does
+setting `STONE_CACHE=off`. With `STONE_CACHE_VERIFY` set, everything the cache gives is also done
+again and must match, else the build fails with `compiler bug`. `STONE_TIME=1` prints how long
+each phase of a build took, and how many functions came from the cache (`cache hits`) and how
+many were optimized (`cache misses`), and the same for files parsed (`parse cache`), libraries
+checked (`check cache`), and chunks of machine code (`asm cache`).
 
 ## `stone clean [PATH] [--cache]`
 

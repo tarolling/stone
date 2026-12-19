@@ -99,7 +99,8 @@ fn order(span: &Span) -> (usize, usize, usize, usize) {
 impl Inference {
     /// Notes how long each list is as checking bodies starts, then readies the facts of each
     /// cached file: a file whose facts name a type parameter the program lacks is checked after
-    /// all.
+    /// all, and recorded, so the cache's entry for it is replaced. `STONE_TIME` counts the first
+    /// as `check cache hits` and the second as `check cache misses`.
     pub(super) fn start_bodies(&mut self) {
         self.marks = Marks {
             symbols: self.symbols.len(),
@@ -124,10 +125,19 @@ impl Inference {
                 .iter()
                 .map(|(span, name)| declared.get(&(*span, name.as_str())).copied())
                 .collect();
-            if let Some(params) = params {
-                self.skipped.insert(file);
-                ready.push((file, facts, params));
+            match params {
+                Some(params) => {
+                    self.skipped.insert(file);
+                    ready.push((file, facts, params));
+                }
+                None => {
+                    self.recording.insert(file);
+                    crate::timing::count("check cache misses", 1);
+                }
             }
+        }
+        if !ready.is_empty() {
+            crate::timing::count("check cache hits", ready.len() as u64);
         }
         self.ready = ready;
     }

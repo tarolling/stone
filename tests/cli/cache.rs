@@ -425,3 +425,21 @@ fn a_cache_turned_off_is_never_written() {
     assert!(built.status.success());
     assert_eq!(size_of(&cache), 0);
 }
+
+#[test]
+fn a_run_that_fails_to_check_keeps_what_it_parsed_and_checked() {
+    let cache = cache_dir("run-error");
+    let dir = cache.parent().unwrap().join("run-error-program");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("util.stn"), UTIL).unwrap();
+    std::fs::write(dir.join("main.stn"), "use util\nprint(util.sum(1))\n").unwrap();
+    let ran = Command::new(env!("CARGO_BIN_EXE_stone"))
+        .arg("run")
+        .arg(dir.join("main.stn"))
+        .env("STONE_CACHE_DIR", &cache)
+        .env("STONE_CACHE", "on")
+        .output()
+        .unwrap();
+    assert!(!ran.status.success());
+    assert!(size_of(&cache) > 0, "the failed run wrote no cache");
+}

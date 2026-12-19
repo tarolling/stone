@@ -4,8 +4,8 @@
 //! It uses the IR codec's [`Writer`] and [`Reader`]: a table of the strings the file holds, then
 //! its statements, every number a LEB128 varint. A span is written without the file it is in when
 //! that is the file being encoded, and [`decode`] gives it the file it is asked to, so a file
-//! keeps one encoding wherever it loads among a program's files. A span in another file (one
-//! stone makes up, in file 0) is written with its file.
+//! keeps one encoding wherever it loads among a program's files. A parse holds no span in another
+//! file, since the lexer puts every token in its own, but one would be written with its file.
 //!
 //! For example, `x = 1` encodes in about 20 bytes, and decoding them for file 3 gives the
 //! statement back with every span in file 3.

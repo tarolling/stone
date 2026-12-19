@@ -2833,3 +2833,15 @@ fn no_variable_takes_a_constants_name() {
         5,
     );
 }
+
+#[test]
+fn a_file_with_the_preludes_text_is_parsed_as_a_file_not_as_the_prelude() {
+    let dir = std::env::temp_dir().join(format!("stone-parse-key-{}", std::process::id()));
+    let cache = crate::codegen::cache::Cache::open(&dir, u64::MAX, false);
+    let (_, _, errors) = parse_cached(PRELUDE, FileId::PRELUDE, Some(&cache));
+    assert!(errors.is_empty(), "{errors:?}");
+    // only the prelude may name a variant `none`, so the prelude's parse must not serve this file
+    let (_, _, errors) = parse_cached(PRELUDE, FileId(3), Some(&cache));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!errors.is_empty());
+}

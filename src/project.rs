@@ -1721,10 +1721,12 @@ impl Loader<'_> {
 /// may have.
 pub const PRELUDE_MODULE: &str = "prelude";
 
-/// Returns the key the cache keeps the parse of a file holding `source` under, which is the same
-/// wherever the file loads among a program's files.
-pub fn parse_key(source: &str) -> crate::codegen::cache::segment::Key {
-    crate::codegen::cache::key("parse", &[source.as_bytes()])
+/// Returns the key the cache keeps the parse of `source`, the text of the file `file`, under. It is
+/// the same wherever the file loads among a program's files, but the prelude's is not another
+/// file's with the same text, since only the prelude may name a variant `none`.
+pub fn parse_key(source: &str, file: FileId) -> crate::codegen::cache::segment::Key {
+    let prelude = [u8::from(file == FileId::PRELUDE)];
+    crate::codegen::cache::key("parse", &[source.as_bytes(), &prelude])
 }
 
 /// Lexes and parses `source`, the text of the file `file`, returning its parse, lex errors, and
@@ -1739,7 +1741,7 @@ pub fn parse_cached(
     let Some(cache) = cache else {
         return parse_source(source, file);
     };
-    let key = parse_key(source);
+    let key = parse_key(source, file);
     if let Some(cached) = cache
         .get(&key)
         .and_then(|bytes| crate::ast::codec::decode(&bytes, file))

@@ -165,3 +165,27 @@ fn damaged_facts_decode_to_nothing_rather_than_panic() {
         let _ = decode(&damaged, file, &id);
     }
 }
+
+#[test]
+fn cached_facts_naming_an_undeclared_type_parameter_are_checked_and_recorded_again() {
+    let util = "pub fn first[T](xs: list[T]) -> T:\n    ret xs[0]\n";
+    let mut sources = MapSources::default();
+    sources.insert("util.stn", util);
+    let main = "use util\nprint(util.first([1, 2]))\n";
+    let linked = crate::project::link(Path::new("main.stn"), main, &sources);
+    let file = linked.sources.find(Path::new("util.stn")).unwrap();
+    let recorded =
+        TypeChecker::new().analyze_cached(&linked.module, HashMap::new(), HashSet::from([file]));
+    let mut stale = recorded.facts[&file].clone();
+    assert!(!stale.params.is_empty());
+    stale.params[0].1 = "U".to_string();
+    let full = TypeChecker::new().analyze(&linked.module);
+    let again = TypeChecker::new().analyze_cached(
+        &linked.module,
+        HashMap::from([(file, stale)]),
+        HashSet::new(),
+    );
+    assert_eq!(difference(&full, &again), None);
+    // the file was checked in full, so the facts it gives replace the ones the cache had
+    assert_eq!(again.facts.get(&file), Some(&recorded.facts[&file]));
+}

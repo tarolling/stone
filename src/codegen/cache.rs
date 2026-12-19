@@ -1,5 +1,7 @@
-//! The optimizer's cache: optimized functions kept on disk, shared by every program a user
-//! builds, so a build optimizes only the functions whose code is new to it.
+//! The build cache: what builds did, kept on disk and shared by every program a user builds, so
+//! a build does again only what is new to it. It keeps optimized functions, each file's parse
+//! ([`crate::project::parse_cached`]), each library's checked form ([`crate::checker::facts`]),
+//! and chunks of machine code (`asm::cache`).
 //!
 //! The optimizer looks each function up by a key made from its lowered IR and what it learns from
 //! its callees (see [`crate::codegen::ir::opt`]), so a function whose code did not change is
@@ -13,7 +15,7 @@
 //! - A build reads every segment's index of its identity's directory, the newest segment winning
 //!   a key two hold, and reads an entry's bytes only when it needs them, keeping each segment it reads open
 //!   until the build ends.
-//! - At its end, a build that optimized anything writes one new segment of what it optimized,
+//! - At its end, a build that did anything new writes one new segment of what it did,
 //!   through a `.partial` file renamed into place, so builds that run at once never write the
 //!   same file. An entry it found in a segment last written more than [`PROMOTE_AGE`] ago is
 //!   copied into the new segment too, so entries in use move to new segments and old segments

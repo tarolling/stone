@@ -94,8 +94,9 @@ enum Command {
         /// Use only packages already downloaded.
         #[arg(long)]
         offline: bool,
-        /// Optimizes every function again, rather than taking the ones an earlier build
-        /// optimized from the cache in stone's home directory (as `STONE_CACHE=off` does).
+        /// Parses, checks, optimizes, and assembles everything again, rather than taking what
+        /// an earlier build did from the cache in stone's home directory (as `STONE_CACHE=off`
+        /// does).
         #[arg(long)]
         no_cache: bool,
     },
@@ -104,9 +105,9 @@ enum Command {
         /// A program's entry file or directory, whose `build` directory to remove. Defaults to
         /// the current directory.
         path: Option<PathBuf>,
-        /// Empties the cache of optimized functions every build shares instead (in stone's
-        /// home directory, or `STONE_CACHE_DIR`), and removes what programs measured of this
-        /// machine's GPU.
+        /// Empties the cache every build shares instead (in stone's home directory, or
+        /// `STONE_CACHE_DIR`), of parses, checked libraries, optimized functions, and machine
+        /// code, and removes what programs measured of this machine's GPU.
         #[arg(long, conflicts_with = "path")]
         cache: bool,
     },
@@ -219,7 +220,7 @@ enum ExecutionMode {
         /// Whether Windows executables start with no console.
         windows_gui: bool,
         offline: bool,
-        /// Whether to optimize every function again rather than use the optimizer's cache.
+        /// Whether to do everything again rather than use the build cache.
         no_cache: bool,
     },
     Check {
@@ -250,7 +251,7 @@ enum ExecutionMode {
     Tree(Option<PathBuf>),
     Clean {
         path: Option<PathBuf>,
-        /// Whether to empty the optimizer's cache instead of a build directory.
+        /// Whether to empty the build cache instead of a build directory.
         cache: bool,
     },
     Fmt {
@@ -947,7 +948,8 @@ fn read(file: &str) -> Option<String> {
 /// Loads, links, and checks the program whose entry file is `file`, linked with the modules
 /// written in stone named in `required` too, then runs `action` on its module, printing any
 /// error to stderr and returning the exit code. Loading takes the parse and checked form of each
-/// file an earlier build kept from `cache`, which `action` is then given.
+/// file an earlier build kept from `cache`, which `action` is then given, or which is finished
+/// here if the program does not load.
 ///
 /// Diagnostics are rendered with the path of the file they are in, the line, and a caret under
 /// the problem, while other errors, such as runtime errors, are printed as `file: error: message`.
@@ -984,7 +986,13 @@ fn with_program_cached(
                 Err(err) => err,
             }
         }
-        Err(diagnostics) => Box::new(diagnostics),
+        Err(diagnostics) => {
+            // the files that parsed and the libraries that checked are kept for the next build
+            if let Some(cache) = cache {
+                cache.finish();
+            }
+            Box::new(diagnostics)
+        }
     };
     if let Some(Exit(status)) = err.downcast_ref::<Exit>() {
         return ExitCode::from(*status);

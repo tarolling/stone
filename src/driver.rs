@@ -222,9 +222,6 @@ fn check_with(
             }
         }
     }
-    if !cached.is_empty() {
-        crate::timing::count("check cache hits", cached.len() as u64);
-    }
     if !missed.is_empty() {
         crate::timing::count("check cache misses", missed.len() as u64);
     }
@@ -569,7 +566,16 @@ pub fn compile_for_cached(
         &[],
         cache.as_ref(),
     );
-    let checked = loaded?;
+    let checked = match loaded {
+        Ok(checked) => checked,
+        Err(diagnostics) => {
+            // the files that parsed and the libraries that checked are kept for the next build
+            if let Some(cache) = cache {
+                cache.finish();
+            }
+            return Err(diagnostics.into());
+        }
+    };
     let built = compile_with(
         &checked,
         &sources,
